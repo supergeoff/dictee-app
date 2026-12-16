@@ -87,8 +87,8 @@ object RecordingPipeline {
                 step(PipelineStage.VTT, PipelineStatus.RUNNING, label)
             }
             rank != null && !inSynthesis -> step(PipelineStage.VTT, PipelineStatus.WAITING, "En attente", waitingReason)
-            vttError?.phase in setOf(TranscriptionPhase.SUBMITTING, TranscriptionPhase.UNKNOWN_SUBMISSION) -> step(PipelineStage.VTT, PipelineStatus.ERROR, "Envoi incertain", "La demande a peut-être été reçue. Relance impossible sans risque de double soumission.")
-            vttError != null && isLocalTranscriptionAbandon(vttError) -> step(PipelineStage.VTT, PipelineStatus.ERROR, "Contexte incomplet", "La relance est indisponible car le contexte de transcription est incomplet.")
+            vttError?.phase in setOf(TranscriptionPhase.SUBMITTING, TranscriptionPhase.UNKNOWN_SUBMISSION) -> step(PipelineStage.VTT, PipelineStatus.ERROR, "Envoi incertain", "La demande a peut-être été reçue. Vérifie le serveur, puis abandonne cet envoi pour pouvoir relancer.")
+            vttError != null && isLocalTranscriptionAbandon(vttError) -> step(PipelineStage.VTT, PipelineStatus.ERROR, "Contexte incomplet", "Le contexte de transcription est incomplet. Abandonne cette tâche pour pouvoir relancer.")
             vttError != null -> step(PipelineStage.VTT, PipelineStatus.ERROR, "Erreur", vttError.suspensionReason ?: vttError.error ?: "Transcription impossible.")
             errors[Step.TRANSCRIBE] != null && !hasVtt -> step(PipelineStage.VTT, PipelineStatus.ERROR, "Erreur", errors[Step.TRANSCRIBE])
             automaticWaiting != null -> step(PipelineStage.VTT, PipelineStatus.WAITING, "À configurer", automaticWaiting.reason)
@@ -121,7 +121,7 @@ object RecordingPipeline {
         val drive = when {
             input.busy.sending == r.name -> step(PipelineStage.DRIVE, PipelineStatus.RUNNING, "Envoi")
             errors[Step.SEND] != null -> step(PipelineStage.DRIVE, PipelineStatus.ERROR, "Erreur", errors[Step.SEND])
-            input.local.driveEnabled && input.drive != null && destination != null && DriveSync.isComplete(r, input.local.driveSendChoice, destination, input.drive.entries, input.documentHashes, input.local.driveReceipts) ->
+            input.local.driveEnabled && input.drive != null && destination != null && DriveSync.isComplete(r, input.local.driveSendFormats, destination, input.drive.entries, input.documentHashes, input.local.driveReceipts) ->
                 step(PipelineStage.DRIVE, PipelineStatus.DONE, "Sur Drive")
             !input.local.driveEnabled -> step(PipelineStage.DRIVE, PipelineStatus.TODO, "Désactivé")
             else -> step(PipelineStage.DRIVE, PipelineStatus.TODO, "À faire")
@@ -141,7 +141,10 @@ object RecordingPipeline {
             !hasMp3 && input.local.driveEnabled && Recordings.toSendCurrent(listOf(r), input.drive, input.local, input.documentHashes).isNotEmpty() ->
                 button(PipelineAction.SEND, "Envoyer sur Drive")
             !hasMp3 -> null
-            vttError != null && vttError.suspended && (vttError.phase in setOf(TranscriptionPhase.SUBMITTING, TranscriptionPhase.UNKNOWN_SUBMISSION) || isLocalTranscriptionAbandon(vttError)) -> button(PipelineAction.RETRY_VTT, "Relance indisponible", enabled = false)
+            // Une tâche bloquée s'abandonne par l'annulation, qui la termine sans appel au serveur quand l'envoi n'a pas d'identifiant.
+            vttError != null && vttError.suspended && vttError.phase in setOf(TranscriptionPhase.SUBMITTING, TranscriptionPhase.UNKNOWN_SUBMISSION) ->
+                button(PipelineAction.CANCEL_VTT, "Abandonner cet envoi", secondary = true)
+            vttError != null && isLocalTranscriptionAbandon(vttError) -> button(PipelineAction.CANCEL_VTT, "Abandonner la tâche", secondary = true)
             vtt.status == PipelineStatus.ERROR -> button(PipelineAction.RETRY_VTT, "Réessayer le VTT")
             !hasVtt && !hasMd -> button(PipelineAction.CREATE_VTT_AND_MD, "Créer le VTT et le MD")
             !hasVtt -> button(PipelineAction.CREATE_VTT, "Créer le VTT")

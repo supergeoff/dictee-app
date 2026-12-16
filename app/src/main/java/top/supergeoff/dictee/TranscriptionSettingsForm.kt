@@ -95,6 +95,8 @@ class TranscriptionSettingsForm(
 internal fun transcriptionCancellationMessage(task: TranscriptionTask?): String = when {
     task?.phase == TranscriptionPhase.SYNTHESIZING ->
         "L'arrêt du traitement et de la facturation côté serveur ne peut pas être garanti."
+    task != null && task.serverId == null && task.phase in setOf(TranscriptionPhase.SUBMITTING, TranscriptionPhase.UNKNOWN_SUBMISSION) ->
+        "Cet envoi sera abandonné sans appel au serveur. Si le serveur a reçu la demande, une relance lancera une seconde transcription."
     task != null && isLocalTranscriptionAbandon(task) ->
         "Cette tâche sera abandonnée localement, sans appel au serveur. L'arrêt côté serveur n'est pas confirmé."
     else -> "Si cette tâche est partagée avec d'autres clients du serveur, elle sera annulée pour eux aussi."

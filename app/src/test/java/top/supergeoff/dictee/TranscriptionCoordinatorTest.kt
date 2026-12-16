@@ -364,6 +364,27 @@ class TranscriptionCoordinatorTest {
         }
     }
 
+    @Test fun `abandoning an uncertain submission ends it without server call and permits a new transcription`() = runBlocking {
+        val uncertain = task(phase = TranscriptionPhase.UNKNOWN_SUBMISSION).copy(suspended = true,
+            suspensionReason = "Résultat de l'envoi inconnu. Vérifie la tâche avant de la relancer.")
+        store.save(LocalState(transcriptionTasks = listOf(uncertain)))
+        val repository = LocalStateRepository(store)
+        val client = FakeClient()
+        val next = task(id = "local-2")
+        val scheduled = mutableListOf<String>()
+        val coordinator = TranscriptionCoordinator(repository, client, TranscriptionSettingsManager(repository, credentials),
+            RecoverySafety(repository), verifyAudio = { true }, prepare = { listOf(next) }, schedule = { scheduled += it })
+        assertTrue(coordinator.start(setOf(uncertain.recordingName)).isEmpty())
+        coordinator.requestCancel(uncertain.localId)
+        val abandoned = store.load().transcriptionTasks.single()
+        assertEquals(TranscriptionPhase.CANCELLED, abandoned.phase)
+        assertFalse(abandoned.suspended)
+        assertTrue(abandoned.error!!.contains("pas être confirmé"))
+        assertEquals(0, client.submissions + client.reads + client.cancels)
+        assertEquals(listOf("local-2"), coordinator.start(setOf(uncertain.recordingName)))
+        assertEquals(listOf("local-2"), scheduled)
+    }
+
     @Test fun `local abandon retains metadata and permits explicit new transcription`() = runBlocking {
         val original = tracking().copy(progress = 0.4, error = "ancienne erreur")
         store.save(LocalState(transcriptionTasks = listOf(original)))
