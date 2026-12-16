@@ -260,17 +260,31 @@ class RecordingPipelineTest {
         assertFalse(cancellingPresentation.button!!.enabled)
     }
 
-    @Test fun uncertainSubmissionCannotBeRetried() {
-        val uncertain = task(TranscriptionPhase.UNKNOWN_SUBMISSION, suspended = true)
-        val presentation = result(input(r = recording(FileKind.MP3), tasks = listOf(uncertain)))
-        assertFalse(presentation.button!!.enabled)
-        assertTrue(presentation.reason!!.text.contains("risque"))
+    @Test fun uncertainSubmissionCannotBeRetriedButCanBeAbandoned() {
+        for (phase in listOf(TranscriptionPhase.UNKNOWN_SUBMISSION, TranscriptionPhase.SUBMITTING)) {
+            val uncertain = task(phase, suspended = true)
+            val presentation = result(input(r = recording(FileKind.MP3), tasks = listOf(uncertain)))
+            assertEquals(PipelineAction.CANCEL_VTT, presentation.button!!.action)
+            assertEquals("Abandonner cet envoi", presentation.button!!.label)
+            assertTrue(presentation.button!!.enabled)
+            assertEquals("Envoi incertain", presentation.steps.single { it.stage == PipelineStage.VTT }.label)
+            assertTrue(presentation.reason!!.text.contains("abandonne"))
+        }
     }
 
-    @Test fun suspendedTaskWithIncompleteContextCannotBeRetried() {
+    @Test fun abandonedUncertainSubmissionCanBeCreatedAgain() {
+        val abandoned = task(TranscriptionPhase.CANCELLED, error = "arrêt non confirmé")
+        val presentation = result(input(r = recording(FileKind.MP3), tasks = listOf(abandoned)))
+        assertEquals(PipelineStatus.TODO, status(input(r = recording(FileKind.MP3), tasks = listOf(abandoned)), PipelineStage.VTT))
+        assertTrue(presentation.button!!.enabled)
+        assertTrue(presentation.button!!.action in setOf(PipelineAction.CREATE_VTT, PipelineAction.CREATE_VTT_AND_MD))
+    }
+
+    @Test fun suspendedTaskWithIncompleteContextCannotBeRetriedButCanBeAbandoned() {
         val invalid = task(suspended = true).copy(encryptedKeyRef = "")
         val presentation = result(input(r = recording(FileKind.MP3), tasks = listOf(invalid)))
-        assertFalse(presentation.button!!.enabled)
+        assertEquals(PipelineAction.CANCEL_VTT, presentation.button!!.action)
+        assertEquals("Abandonner la tâche", presentation.button!!.label)
         assertTrue(presentation.reason!!.text.contains("contexte"))
     }
 
