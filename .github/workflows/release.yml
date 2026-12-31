@@ -1,7 +1,7 @@
 name: release
 
 # Les tests se jouent pendant le développement. Ils sont rejoués une seule fois ici, au tag v*, avant la publication.
-# Lancé à la main, le workflow fait un essai : il teste et construit, sans rien publier.
+# Lancé à la main, le workflow fait un essai : il teste, construit et signe, sans rien publier.
 on:
   push:
     tags: ['v*']
@@ -23,12 +23,7 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Tests et essai de construction
-        if: github.ref_type != 'tag'
-        run: ./gradlew --no-daemon testDebugUnitTest assembleRelease
-
       - name: Tests, construction et contrôle de la signature
-        if: github.ref_type == 'tag'
         env:
           KEYSTORE_BASE64: ${{ secrets.DICTEE_KEYSTORE_BASE64 }}
           DICTEE_KEYSTORE: ${{ runner.temp }}/dictee.keystore
@@ -41,7 +36,7 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$DICTEE_KEYSTORE"
           unset KEYSTORE_BASE64
           trap 'rm -f "$DICTEE_KEYSTORE"' EXIT
-          scripts/release.sh "$GITHUB_REF_NAME"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then scripts/release.sh "$GITHUB_REF_NAME"; else scripts/release.sh; fi
 
       - name: Publier la release
         if: github.ref_type == 'tag'
