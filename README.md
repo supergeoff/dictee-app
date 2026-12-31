@@ -80,6 +80,10 @@ Le même script se lance sur une machine, avec les variables que décrit `script
 
 La clé de signature doit rester la même d'une version à l'autre : Android refuse une mise à jour signée par une autre clé, et l'identifiant OAuth de Google Cloud est lié à l'empreinte SHA-1 de cette clé. Le trousseau doit aussi être sauvegardé hors de la machine de publication. Ni le trousseau ni ses mots de passe n'entrent dans le dépôt.
 
+## Maquettes
+
+Les écrans de l'application se trouvent dans [design/dictee-app.bleed](design/dictee-app.bleed), qui s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi, et un changement d'écran se reporte dans ce fichier.
+
 ## Protocole
 
 Le protocole Bluetooth du boîtier est décrit dans [docs/protocole-v05.md](docs/protocole-v05.md). La spécification du produit se trouve dans [docs/specification.md](docs/specification.md).
