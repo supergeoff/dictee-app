@@ -149,8 +149,9 @@ apk="app/build/outputs/apk/release/app-release.apk"
 info "Contrôle de la signature"
 certs="$("$apksigner" verify --print-certs "$apk" 2>&1)" \
   || fail "apksigner refuse l'APK :"$'\n'"$certs"
-sha1="$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-1 digest: //p' | head -n 1)"
-[ -n "$sha1" ] || fail "L'empreinte SHA-1 du certificat est introuvable dans la sortie d'apksigner."
+# Le début de la ligne change selon la version d'apksigner : « Signer #1 », « V3 Signer: »…
+sha1="$(printf '%s\n' "$certs" | sed -n '/^Source Stamp/d; s/^.*[Ss]igner.* certificate SHA-1 digest: //p' | head -n 1)"
+[ -n "$sha1" ] || fail "L'empreinte SHA-1 du certificat est introuvable dans la sortie d'apksigner :"$'\n'"$certs"
 sha1_display="$(format_sha1 "$sha1")"
 info "Empreinte SHA-1 du certificat : $sha1_display"
 if [ -n "$expected_sha1" ] && [ "$sha1" != "$expected_sha1" ]; then
