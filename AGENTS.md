@@ -8,8 +8,14 @@ Dictée est une application Android en Kotlin et Jetpack Compose, avec un seul m
 - `./gradlew testDebugUnitTest` lance les tests unitaires.
 - `./gradlew assembleDebug` compile l'APK de la variante debug.
 - `./gradlew assembleRelease` compile l'APK de la variante release dans `app/build/outputs/apk/release/`. Il est signé quand `DICTEE_KEYSTORE`, `DICTEE_KEYSTORE_PASSWORD` et `DICTEE_KEY_ALIAS` sont définis, et il reste non signé (`app-release-unsigned.apk`) sinon.
-- `scripts/release.sh --dry-run` construit et contrôle l'APK signé sans rien publier. Sans option, le script crée le tag `v<version>` et la release GitHub. La section « Publier une version » du `README.md` décrit les variables et les étapes.
+- `scripts/release.sh` teste, construit et contrôle l'APK signé sans rien publier. Un tag `v<version>` lance le workflow `release`, qui l'appelle puis publie la release GitHub (section « Publier une version » du `README.md`).
 - `./gradlew lint` lance le lint Android, qui échoue sur une erreur.
+
+## Règle des tests
+
+- Pendant le développement : `./gradlew testDebugUnitTest`.
+- Avant la production, un seul rejeu automatique : le tag `v*` lance les tests avant la publication, et un échec l'arrête.
+- Rien d'autre : aucun contrôle sur les pull requests, aucun rejeu ailleurs.
 
 ## Conventions
 

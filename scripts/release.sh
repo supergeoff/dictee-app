@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Construit, contrôle et publie une release GitHub de Dictée.
+# Teste, construit et contrôle l'APK de release de Dictée. Le workflow release le lance
+# au tag v*, puis publie la release GitHub.
 #
-# Usage : scripts/release.sh [--dry-run] [-- arguments Gradle]
+# Usage : scripts/release.sh [v<version>] [-- arguments Gradle]
 #
-# Le script lit la version dans app/build.gradle.kts, construit l'APK de release
-# signé avec le trousseau désigné par l'environnement, contrôle sa signature, puis
-# crée le tag v<version> et la release GitHub. Avec --dry-run, il s'arrête après
-# la construction et le contrôle, avant toute création de tag. Gradle est lancé sans
-# daemon et reçoit seul les mots de passe, que le script efface dès qu'il a fini.
+# Le script lit la version dans app/build.gradle.kts et refuse un tag qui en porte une autre.
+# Il construit l'APK signé avec le trousseau désigné par l'environnement, contrôle sa signature,
+# puis écrit l'APK et les notes dans build/release/. Il ne crée ni tag ni release. Gradle est
+# lancé sans daemon et reçoit seul les mots de passe, que le script efface dès qu'il a fini.
 #
 # Variables d'environnement :
 #   DICTEE_KEYSTORE           chemin du trousseau, absolu ou relatif au dossier d'appel (obligatoire)
@@ -40,11 +40,11 @@ usage() {
   awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
 }
 
-dry_run=0
+asked_tag=""
 gradle_args=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --dry-run) dry_run=1 ;;
+    v*) asked_tag="$1" ;;
     -h | --help)
       usage
       exit 0
@@ -85,6 +85,7 @@ version="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)".*/\1/p' app/build.gr
 version_format='^[0-9]+\.[0-9]+\.[0-9]+$'
 [[ "$version" =~ $version_format ]] || fail "versionName « $version » n'a pas la forme X.Y.Z."
 tag="v$version"
+[ -z "$asked_tag" ] || [ "$asked_tag" = "$tag" ] || fail "Le tag $asked_tag ne porte pas la version $version de app/build.gradle.kts."
 info "Version $version, tag $tag"
 
 # Retrouve apksigner dans la plus récente version stable des build-tools du SDK Android.
@@ -106,9 +107,6 @@ find_apksigner() {
 }
 
 command -v git > /dev/null || fail "git est introuvable."
-if [ "$dry_run" -eq 0 ]; then
-  command -v gh > /dev/null || fail "gh (GitHub CLI) est introuvable."
-fi
 
 # Contrôles avant toute construction.
 if [ -n "$(git status --porcelain)" ]; then
@@ -130,24 +128,6 @@ if [ -n "${DICTEE_EXPECTED_SHA1:-}" ]; then
   [ "${#expected_sha1}" -eq 40 ] || fail "DICTEE_EXPECTED_SHA1 doit compter 40 chiffres hexadécimaux."
 else
   warn "DICTEE_EXPECTED_SHA1 n'est pas défini : la clé de signature n'est pas contrôlée. Une mauvaise clé empêche la mise à jour des installations existantes et l'accès à Drive, car l'identifiant OAuth de Google Cloud est lié à l'empreinte SHA-1 de la clé."
-fi
-
-if git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
-  fail "Le tag $tag existe déjà en local."
-fi
-remote_status=0
-git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null 2>&1 || remote_status=$?
-case "$remote_status" in
-  0) fail "Le tag $tag existe déjà sur origin." ;;
-  2) ;;
-  *) fail "Impossible d'interroger origin pour vérifier le tag $tag." ;;
-esac
-
-# Contrôles propres à la publication, faits avant la construction.
-if [ "$dry_run" -eq 0 ]; then
-  [ -n "$(git branch -r --contains HEAD 2> /dev/null)" ] \
-    || fail "Le commit courant n'est pas sur origin. Poussez la branche avant de publier."
-  gh auth status > /dev/null 2>&1 || fail "gh n'est pas connecté à GitHub (gh auth login)."
 fi
 
 apksigner="$(find_apksigner)"
@@ -180,26 +160,5 @@ fi
 mkdir -p build/release
 asset="build/release/dictee-$version.apk"
 cp "$apk" "$asset"
+printf '%s\n' "Dictée $version. Téléchargez dictee-$version.apk, puis autorisez l'installation depuis votre navigateur ou votre gestionnaire de fichiers. Empreinte SHA-1 du certificat de signature : $sha1_display." > "build/release/notes-$version.md"
 info "APK prêt : $asset"
-
-if [ "$dry_run" -eq 1 ]; then
-  info "Mode --dry-run : arrêt avant la création du tag $tag."
-  exit 0
-fi
-
-# Publication.
-info "Création et envoi du tag $tag"
-git tag "$tag"
-if ! git push origin "refs/tags/$tag"; then
-  git tag -d "$tag" > /dev/null
-  fail "L'envoi du tag $tag a échoué. Le tag local a été retiré."
-fi
-
-notes_file="build/release/notes-$version.md"
-printf '%s\n' "Dictée $version. Téléchargez dictee-$version.apk, puis autorisez l'installation depuis votre navigateur ou votre gestionnaire de fichiers. Empreinte SHA-1 du certificat de signature : $sha1_display." > "$notes_file"
-info "Création de la release GitHub"
-gh release create "$tag" "$asset" --verify-tag --title "Dictée $version" --notes-file "$notes_file" || {
-  retry="gh release create $tag $(printf '%q' "$PWD/$asset") --verify-tag --title \"Dictée $version\" --notes-file $(printf '%q' "$PWD/$notes_file")"
-  fail "Le tag $tag est envoyé, mais la release n'a pas été créée."$'\n'"Vérifiez d'abord si elle existe à moitié : gh release view $tag"$'\n'"Sinon, reprenez avec :"$'\n'"  $retry"
-}
-info "Release $tag publiée"

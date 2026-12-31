@@ -61,26 +61,22 @@ Pour l'APK debug, l'empreinte se lit avec `keytool -list -v -keystore ~/.android
 
 ## Publier une version
 
-La publication demande un trousseau de signature que la personne qui publie conserve hors du dépôt. Elle passe par `scripts/release.sh`, qui lit les variables d'environnement suivantes :
+Une version se publie par un tag. Le workflow `release` de GitHub Actions lance alors `scripts/release.sh`, qui joue les tests, construit l'APK et contrôle sa signature, puis il publie la release. Un échec arrête la publication.
 
-| Variable | Contenu |
+1. Augmenter `versionCode` et `versionName` dans `app/build.gradle.kts`, puis fusionner sur `main`. Android refuse une mise à jour dont le `versionCode` n'est pas supérieur à celui de la version installée.
+2. Pousser le tag : `git tag v<version>`, puis `git push origin v<version>`. Un tag qui ne porte pas la version du code est refusé.
+
+La signature vient des réglages du dépôt GitHub (Settings, Secrets and variables, Actions) :
+
+| Réglage | Contenu |
 | --- | --- |
-| `DICTEE_KEYSTORE` | Chemin du trousseau de signature, au format PKCS12 ou JKS. Le script résout un chemin relatif depuis le dossier où il est lancé, alors que Gradle lancé seul le résout depuis le dossier `app` |
-| `DICTEE_KEYSTORE_PASSWORD` | Mot de passe du trousseau |
-| `DICTEE_KEY_ALIAS` | Alias de la clé dans le trousseau |
-| `DICTEE_KEY_PASSWORD` | Mot de passe de la clé. Absente, la variable prend la valeur de `DICTEE_KEYSTORE_PASSWORD`, ce qui convient à un trousseau PKCS12, dont la clé a le mot de passe du trousseau. Elle ne sert qu'à un trousseau JKS dont la clé a son propre mot de passe |
-| `DICTEE_EXPECTED_SHA1` | Empreinte SHA-1 attendue du certificat de signature. Facultative, mais le script avertit quand elle manque |
+| Secret `DICTEE_KEYSTORE_BASE64` | Le trousseau de signature (PKCS12 ou JKS), encodé en base64 |
+| Secret `DICTEE_KEYSTORE_PASSWORD` | Mot de passe du trousseau |
+| Secret `DICTEE_KEY_ALIAS` | Alias de la clé dans le trousseau |
+| Secret `DICTEE_KEY_PASSWORD` | Mot de passe de la clé, seulement s'il diffère de celui du trousseau |
+| Variable `DICTEE_EXPECTED_SHA1` | Empreinte SHA-1 attendue du certificat. Facultative, mais le script avertit quand elle manque |
 
-Si l'une des trois premières variables manque, `./gradlew assembleRelease` réussit mais produit un APK non signé, `app-release-unsigned.apk`.
-
-Les étapes sont les suivantes :
-
-1. Augmenter `versionCode` et `versionName` dans `app/build.gradle.kts`, puis valider et pousser la modification. Android refuse une mise à jour dont le `versionCode` n'est pas supérieur à celui de la version installée.
-2. Exporter les variables ci-dessus dans le shell.
-3. Lancer `scripts/release.sh --dry-run`. Le script lance les tests, construit l'APK de release, contrôle sa signature avec `apksigner` et affiche l'empreinte SHA-1 du certificat. Il laisse l'APK dans `build/release/dictee-<version>.apk` et s'arrête avant de créer le tag.
-4. Lancer `scripts/release.sh` sans option. Le script refait les mêmes contrôles, crée le tag `v<version>`, le pousse sur `origin` et crée la release GitHub avec l'APK joint.
-
-Le script s'arrête avec un message et un code de sortie non nul si l'arbre git est modifié, si le trousseau est absent ou incomplet, si le tag `v<version>` existe déjà en local ou sur `origin`, si `versionName` n'a pas la forme `X.Y.Z`, ou si l'empreinte du certificat diffère de `DICTEE_EXPECTED_SHA1`. Une publication sans option demande aussi que le commit courant soit déjà sur `origin` et que `gh` soit installé et connecté. Le script cherche `apksigner` dans la version stable la plus récente des build-tools du SDK Android que désigne `ANDROID_HOME`, `ANDROID_SDK_ROOT` ou `local.properties`. Il lance Gradle sans daemon, ne transmet les mots de passe qu'à Gradle et les efface dès que Gradle a fini. Si la création de la release échoue après l'envoi du tag, il affiche la commande à relancer. Les arguments placés après `--` sont transmis à Gradle.
+Le même script se lance sur une machine, avec les variables que décrit `scripts/release.sh --help`, pour obtenir un APK signé dans `build/release/` sans rien publier. Sans ces variables, `./gradlew assembleRelease` produit un APK non signé.
 
 La clé de signature doit rester la même d'une version à l'autre : Android refuse une mise à jour signée par une autre clé, et l'identifiant OAuth de Google Cloud est lié à l'empreinte SHA-1 de cette clé. Le trousseau doit aussi être sauvegardé hors de la machine de publication. Ni le trousseau ni ses mots de passe n'entrent dans le dépôt.
 

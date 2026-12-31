@@ -1,0 +1,52 @@
+name: release
+
+# Les tests se jouent pendant le développement. Ils sont rejoués une seule fois ici, au tag v*, avant la publication.
+# Lancé à la main, le workflow fait un essai : il teste et construit, sans rien publier.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Tests et essai de construction
+        if: github.ref_type != 'tag'
+        run: ./gradlew --no-daemon testDebugUnitTest assembleRelease
+
+      - name: Tests, construction et contrôle de la signature
+        if: github.ref_type == 'tag'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DICTEE_KEYSTORE_BASE64 }}
+          DICTEE_KEYSTORE: ${{ runner.temp }}/dictee.keystore
+          DICTEE_KEYSTORE_PASSWORD: ${{ secrets.DICTEE_KEYSTORE_PASSWORD }}
+          DICTEE_KEY_ALIAS: ${{ secrets.DICTEE_KEY_ALIAS }}
+          DICTEE_KEY_PASSWORD: ${{ secrets.DICTEE_KEY_PASSWORD }}
+          DICTEE_EXPECTED_SHA1: ${{ vars.DICTEE_EXPECTED_SHA1 }}
+        run: |
+          [ -n "$KEYSTORE_BASE64" ] || { echo "::error::Le secret DICTEE_KEYSTORE_BASE64 manque."; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$DICTEE_KEYSTORE"
+          unset KEYSTORE_BASE64
+          trap 'rm -f "$DICTEE_KEYSTORE"' EXIT
+          scripts/release.sh "$GITHUB_REF_NAME"
+
+      - name: Publier la release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" "build/release/dictee-$version.apk" --verify-tag --title "Dictée $version" --notes-file "build/release/notes-$version.md"
