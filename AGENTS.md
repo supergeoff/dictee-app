@@ -15,7 +15,7 @@ Dictée est une application Android en Kotlin et Jetpack Compose, avec un seul m
 
 - Pendant le développement : `./gradlew testDebugUnitTest`.
 - Avant la production, un seul rejeu automatique : le tag `v*` lance les tests avant la publication, et un échec l'arrête.
-- Rien d'autre : aucun contrôle sur les pull requests, aucun rejeu ailleurs.
+- Sur une pull request, seul le contrôle de sécurité `securite` tourne (https://github.com/supergeoff/ci). Aucun test n'y est rejoué, ni ailleurs.
 
 ## Conventions
 
