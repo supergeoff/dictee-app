@@ -8,7 +8,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 
 /**
- * Parcours nominal tâche 25, rejoué hors téléphone : un VTT existe, « Créer le MD » puis « Refaire le MD »
+ * Parcours nominal, rejoué hors téléphone : un VTT existe, « Créer le MD » puis « Refaire le MD »
  * écrivent le MD sans jamais envoyer le MP3 à la transcription.
  */
 class MdCreationFlowTest {

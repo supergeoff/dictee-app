@@ -19,7 +19,7 @@ fun boxSettingsStatusText(hasStatus: Boolean, fresh: Boolean): String? = when {
     else -> null
 }
 
-/** Les quatre choix de réduction du bruit, dans l'ordre du sélecteur (libellés de la conception tâche 9). */
+/** Les quatre choix de réduction du bruit, dans l'ordre du sélecteur. */
 val BOX_NOISE_CHOICES: List<Pair<NoiseReduction, String>> = listOf(
     NoiseReduction.DESACTIVE to "Coupée",
     NoiseReduction.FAIBLE to "Faible",

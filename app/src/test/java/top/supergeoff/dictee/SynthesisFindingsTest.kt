@@ -13,11 +13,11 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 
 /**
- * Preuves tâche 25, une par constat du brief. Les tests en forme finale (constats 3, 4 et 9) échouent tant que
+ * Preuves, une par constat relevé. Les tests en forme finale (constats 3, 4 et 9) échouent tant que
  * le défaut existe : leur échec est la preuve. Les tests de caractérisation (constats 5, 6, 7, 8 et 10)
  * décrivent le comportement actuel et sont inversés avec la correction.
  */
-class Dic25FindingsTest {
+class SynthesisFindingsTest {
     @get:Rule val tmp = TemporaryFolder()
     private val file get() = File(tmp.root, "state.json")
     private val store get() = LocalStateStore(file)

@@ -8,7 +8,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.File
 
-/** Journalisation tâche 25 : les lignes STT et LLM racontent la vie d'une demande, sans jamais y mettre de clé. */
+/** Journalisation : les lignes STT et LLM racontent la vie d'une demande, sans jamais y mettre de clé. */
 class TranscriptionJournalTest {
     @get:Rule val tmp = TemporaryFolder()
     private val file get() = File(tmp.root, "state.json")

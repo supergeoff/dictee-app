@@ -469,7 +469,7 @@ class TranscriptionCoordinator(
         if (task.phase != TranscriptionPhase.SAVING) return RunOutcome.Resume
         try {
             // En reprise serveur seulement, un VTT égal peut être celui déjà promu avant la panne.
-            // Les tâches tâche 4 sans synthèse et avec remplacement gardent leur parcours d'origine.
+            // Les anciennes tâches sans synthèse et avec remplacement gardent leur parcours d'origine.
             val alreadySaved = known == null && (task.synthesis != null || !task.replaceVtt) && try {
                 withContext(Dispatchers.IO) {
                     val phone = phoneStore(task.folderUri)

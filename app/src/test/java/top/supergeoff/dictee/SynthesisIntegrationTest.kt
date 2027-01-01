@@ -564,7 +564,7 @@ class SynthesisIntegrationTest {
     @Test fun missingVttOnlyReconciliationSuspendsOnReadFailure() = runBlocking { assertReconciliationStreamFailure(true, false) }
     @Test fun missingVttOnlyReconciliationSuspendsOnCloseFailure() = runBlocking { assertReconciliationStreamFailure(true, true) }
 
-    @Test fun historicalVttOnlyTaskWithoutReplaceFieldKeepsDic4SavePath() = runBlocking {
+    @Test fun historicalVttOnlyTaskWithoutReplaceFieldKeepsLegacySavePath() = runBlocking {
         val phone = MemoryStore().apply { files["Note-20261111120000.mp3"] = "audio".toByteArray() }
         val initial = missingSavingTask(phone, hasMd = false).copy(synthesis = null, replaceVtt = true)
         val stateFile = File(tmp.root, "state.json")
@@ -577,7 +577,7 @@ class SynthesisIntegrationTest {
         val repo = LocalStateRepository(store)
         var writes = 0
         val coordinator = TranscriptionCoordinator(repo, resumeClient(), TranscriptionSettingsManager(repo, credentials), RecoverySafety(repo),
-            verifyAudio = { true }, phoneStore = { error("tâche 4 ne consulte pas le dossier en reprise") }, saveVtt = { _, _, promote -> promote { writes++ } })
+            verifyAudio = { true }, phoneStore = { error("Une tâche historique ne consulte pas le dossier en reprise") }, saveVtt = { _, _, promote -> promote { writes++ } })
         assertEquals(RunOutcome.Finished, coordinator.runBounded("id"))
         assertEquals(1, writes)
         assertEquals(TranscriptionPhase.COMPLETED, store.load().transcriptionTasks.single().phase)
