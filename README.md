@@ -10,7 +10,7 @@ L'application réunit les enregistrements du boîtier, du téléphone et de Driv
 
 ## État
 
-La version actuelle est la 0.14.0. La récupération par Bluetooth, le stockage dans un dossier du téléphone, l'envoi vers Google Drive, l'écoute, le journal, la transcription en VTT et la synthèse en MD sont disponibles. [docs/specification.md](docs/specification.md) décrit le produit.
+La version actuelle est la 0.15.0. La récupération par Bluetooth, le stockage dans un dossier du téléphone, l'envoi vers Google Drive, l'écoute, le journal, la transcription en VTT et la synthèse en MD sont disponibles. [docs/specification.md](docs/specification.md) décrit le produit.
 
 ## Matériel
 
@@ -38,11 +38,11 @@ Désinstaller l'application efface ses données internes : le nom et l'adresse d
 
 L'application est écrite en [Blood](https://github.com/anomalyco/blood). La construction demande :
 
-- Blood 0.0.28, qui doit être la version par défaut : `blood toolchain default 0.0.28` ;
+- Blood 0.0.30, qui doit être la version par défaut : `blood toolchain default 0.0.30` ;
 - un JDK 17, que [mise](https://mise.jdx.dev) installe d'après `mise.toml` ;
 - le SDK Android 35 avec ses build-tools 35.0.0, désigné par `ANDROID_HOME` ;
 - le NDK 27.2.12479018, désigné par `ANDROID_NDK_HOME` ;
-- Clang 16 ou plus récent, dont Blood se sert pour lier les programmes ;
+- Clang 16 ou plus récent (18 sur une machine arm64), dont Blood se sert pour lier les programmes ;
 - les commandes `git`, `curl`, `openssl`, `zip` et `unzip`.
 
 ```sh

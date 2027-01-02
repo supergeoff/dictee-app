@@ -18,8 +18,8 @@ pub struct FieldSetup {
     pub name: str
     pub value: str = ""
     pub placeholder: str = ""
-    pub keyboard: ui.android.Keyboard = .Text
-    pub action: ui.android.ReturnKey = .Done
+    pub keyboard: ui.Keyboard = .Text
+    pub action: ui.ReturnKey = .Done
     pub submit: Option<screens.Act> = .None
 }
 

@@ -22,6 +22,17 @@ Variables d'environnement :
   DICTEE_EXPECTED_SHA1      empreinte SHA-1 attendue du certificat (facultative)
 """
 
+/// What a version changes, for its notes: nothing for a version not listed here.
+priv fn changes(version: str) -> str {
+    if version != "0.15.0" { return "" }
+    """
+
+
+- Les écrans sont dessinés avec le design system Stack UI : couleurs claires et sombres, boutons, interrupteurs, segments, avis et lignes de liste changent d'aspect. Les champs de saisie ont un contour, et les messages courts s'affichent sur la couleur principale.
+- L'application est construite avec Blood 0.0.30.
+"""
+}
+
 /// A check that failed: the message goes to the user after « Erreur : ».
 struct Refused { message: str }
 
@@ -194,7 +205,7 @@ priv fn steps(asked: str, test_args: Vec<str>) needs { Machine } fails { Refused
     let asset = "$OUT/release/dictee-$version.apk"
     try { std.sys.Fs.make_dir_all("$OUT/release")? } catch { std.sys.IoError {} => fail Refused { message: "$OUT/release ne se crée pas." } }
     if !ok(quiet("cp", [APK, asset.clone()])?) { fail Refused { message: "L'APK ne se copie pas dans $asset." } }
-    let notes = "Dictée $version. Téléchargez dictee-$version.apk, puis autorisez l'installation depuis votre navigateur ou votre gestionnaire de fichiers. Empreinte SHA-1 du certificat de signature : $sha1.\n"
+    let notes = "Dictée $version. Téléchargez dictee-$version.apk, puis autorisez l'installation depuis votre navigateur ou votre gestionnaire de fichiers. Empreinte SHA-1 du certificat de signature : $sha1.${changes(version)}\n"
     try { write("Notes", "$OUT/release/notes-$version.md", std.bytes.of_str(notes).view_of())? } catch { Failed {} => fail Refused { message: "Les notes ne s'écrivent pas." } }
     info("APK prêt : $asset")
 }
