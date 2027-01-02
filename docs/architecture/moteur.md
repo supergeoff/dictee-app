@@ -45,7 +45,7 @@ Un tour du moteur passe par `World.turn` (`world.blood`) : il fournit les couche
 | `startup.blood` | ouverture de l'état, premières lignes du journal |
 | `now.blood` | horloge du téléphone |
 
-Les fichiers `*_tests.blood` sont les tests.
+Les fichiers `*_tests.blood` sont les tests. Les fichiers `verify*_tests.blood` ajoutent des propriétés tirées au hasard à graine fixe (`pkg/verify`, dépendance de test) : trames et réception d'un MP3 du boîtier, relecture de `state.json`, VTT et noms des locuteurs, lecture d'une réponse HTTP, file de transcription avec arrêts, annulations et échecs.
 
 ## Android
 

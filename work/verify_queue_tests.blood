@@ -1,0 +1,261 @@
+namespace work
+
+/// What the next call of the server does, and what it saw.
+priv struct Turn {
+    word: str = "lost"
+    /// The user cancels while the call is in flight.
+    cancel: bool = false
+    /// The application dies before the answer is saved.
+    die: bool = false
+    /// The application dies once the VTT is written, before the state says so.
+    die_after_file: bool = false
+    /// Every submission, as "task word".
+    submits: Vec<str> = []
+    /// Tasks whose server identifier was answered to a living application.
+    accepted: Vec<str> = []
+}
+
+priv shareable service Server {
+    fn arm(word: str, cancel: bool, die: bool, die_after_file: bool);
+    fn turn() -> (str, bool, bool, bool);
+    fn submitted(id: str);
+    fn accepted_task(id: str);
+    fn submits() -> Vec<str>;
+    fn accepted_tasks() -> Vec<str>;
+}
+
+priv layer Server.Chaos: Server {
+    let held: std.sync.Shared<std.sync.Mutex<Turn>> = std.sync.Shared.new_mutex<Turn>(Turn {})
+
+    fn arm(word: str, cancel: bool, die: bool, die_after_file: bool) {
+        std.sync.Shared.with_mutex(held, { mut t =>
+            t.word = word.clone()
+            t.cancel = cancel
+            t.die = die
+            t.die_after_file = die_after_file
+        })
+    }
+    fn turn() -> (str, bool, bool, bool) {
+        std.sync.Shared.with_mutex(held, { mut t => (t.word.clone(), t.cancel, t.die, t.die_after_file) })
+    }
+    fn submitted(id: str) {
+        std.sync.Shared.with_mutex(held, { mut t => t.submits.push("$id ${t.word}") })
+    }
+    fn accepted_task(id: str) {
+        std.sync.Shared.with_mutex(held, { mut t => t.accepted.push(id.clone()) })
+    }
+    fn submits() -> Vec<str> { std.sync.Shared.with_mutex(held, { mut t => t.submits.clone() }) }
+    fn accepted_tasks() -> Vec<str> { std.sync.Shared.with_mutex(held, { mut t => t.accepted.clone() }) }
+}
+
+priv fn dead() -> model.Failed { model.Failed { why: .Other, message: "arrêt" } }
+
+priv fn answered(word: str) -> ServerTask fails { model.Failed } {
+    if word == "lost" { fail model.Failed { why: .Network, message: "perdu" } }
+    if word == "gone" { fail model.Failed { why: .Http { code: 404 }, message: "absent" } }
+    let status: ServerStatus = if word == "queued" { .Queued } else if word == "cancelled" { .Cancelled } else { .Completed }
+    let output: Option<Vec<u8>> = .None
+    if status == .Completed { output = .Some(std.bytes.of_str(QUEUE_VTT)) }
+    ServerTask { id: "srv-1", status, progress: .None, output }
+}
+
+/// A server that answers as armed. The user may cancel, or the application die, during any call.
+priv layer Stt.Chaos: Stt needs { Server, state.DiskFake, state.Disk, state.Alerts, model.Bell, model.Log, std.sys.Fs, Coordinated } {
+    fn submit(task: model.TranscriptionTask) -> SubmitResult fails { model.Failed } {
+        Server.submitted(task.local_id)
+        let (word, cancel, die, _) = Server.turn()
+        if cancel { Coordinated.cancel(task.local_id)? }
+        if die { state.DiskFake.fail_with(.Some(dead())) }
+        if word == "busy" { fail model.Failed { why: .Http { code: 503 }, message: "occupé" } }
+        if word == "direct" { return SubmitResult.DirectVtt { bytes: std.bytes.of_str(QUEUE_VTT) } }
+        let server = answered(word)?
+        if !die { Server.accepted_task(task.local_id) }
+        SubmitResult.Accepted { task: server }
+    }
+    fn get(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } {
+        let (word, cancel, die, _) = Server.turn()
+        // The server knows a task by the identifier it gave.
+        if task.server_id != .Some("srv-1") { fail model.Failed { why: .Network, message: "identifiant inconnu" } }
+        if cancel { Coordinated.cancel(task.local_id)? }
+        if die { state.DiskFake.fail_with(.Some(dead())) }
+        answered(word)?
+    }
+    fn cancel(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } {
+        let (word, _, die, _) = Server.turn()
+        if die { state.DiskFake.fail_with(.Some(dead())) }
+        answered(if word == "lost" { "lost" } else { "cancelled" })?
+    }
+    fn r#test(settings: model.TranscriptionSettings) fails { model.Failed } {}
+}
+
+/// The queue of the life under way, for a cancellation that lands during a call.
+priv shareable service Coordinated {
+    fn enter(move c: Coordinator);
+    fn leave();
+    fn cancel(id: str) fails { model.Failed };
+}
+
+priv fn release_held(move queue: std.sync.Shared<std.sync.Mutex<Option<Coordinator>>>) {
+    std.sync.Shared.release_mutex_with(move queue) { move left => drop_queue(left) }
+}
+
+priv layer Coordinated.Held: Coordinated needs { state.Disk, state.Alerts, model.Bell, model.Log, std.sys.Fs } {
+    let queue: std.sync.Shared<std.sync.Mutex<Option<Coordinator>>> = std.sync.Shared.new_mutex<Option<Coordinator>>(.None)
+    defer release_held(move queue)
+
+    fn enter(move c: Coordinator) {
+        drop_queue(std.sync.Shared.with_mutex(queue, { mut held => std.mem.replace(mut held, .Some(c)) }))
+    }
+    fn leave() {
+        drop_queue(std.sync.Shared.with_mutex(queue, { mut held => std.mem.replace(mut held, .None) }))
+    }
+    fn cancel(id: str) fails { model.Failed } {
+        match std.sync.Shared.with_mutex(queue, { mut held => std.mem.replace(mut held, .None) }) {
+            .Some(c) => {
+                let done = try c.persist_cancel(id)
+                drop_queue(std.sync.Shared.with_mutex(queue, { mut held => std.mem.replace(mut held, .Some(c)) }))
+                done?
+            }
+            .None => ()
+        }
+    }
+}
+
+priv layer Told.Chaos: Told needs { Server, state.DiskFake } {
+    fn files_promoted(folder_uri: str) fails { model.Failed } {
+        let (_, _, _, die) = Server.turn()
+        if die { state.DiskFake.fail_with(.Some(dead())) }
+    }
+    fn result(notice: model.ProcessingResultNotice) {}
+    fn launch() {}
+}
+
+priv const AUDIO: str = "Note-20261111090000.mp3"
+priv const TEXT: str = "Note-20261111090000.vtt"
+
+priv fn last_active() -> Option<model.TranscriptionTask> needs { state.DiskFake } {
+    let found: Option<model.TranscriptionTask> = .None
+    for t in state.DiskFake.stored().transcription_tasks {
+        if !t.phase.is_terminal() { found = .Some(t.clone()) }
+    }
+    found
+}
+
+/// No MP3 leaves twice for one task, unless the server said it was busy.
+priv fn sent_once(submits: Vec<str>) -> bool {
+    let closed: Set<str> = Set.new()
+    for line in submits {
+        let parts = line.split(" ")
+        if closed.contains(parts[0]) { return false }
+        if parts[1] != "busy" { let _ = closed.insert(parts[0].clone()) }
+    }
+    true
+}
+
+/// One phone: a random life, then a calm one where every server answer arrives.
+priv fn lived(mut t: std.Tape, mut rt: verify.ReachTracker) -> str
+needs { state.Disk, state.DiskFake, state.Alerts, model.Bell, model.Log, model.Now, model.NowFake, model.Ids, model.Folder,
+        model.FolderFake, model.Keys, std.sys.Fs, std.tasks.Tasks, Server, Coordinated, Stt, Llm, Schedule, Told }
+fails { model.Failed } {
+    model.FolderFake.put("f", AUDIO, std.bytes.of_str("audio"))
+    let key = model.Keys.save(.Transcription, "t")?
+    state.DiskFake.put(model.LocalState {
+        phone_tree_uri: .Some("f"),
+        transcription_settings: model.TranscriptionSettings { base_url: "https://stt.invalid/v1", credential_ref: .Some(key) },
+    })
+    let words = ["queued", "done", "direct", "busy", "lost", "gone"]
+    let steps = 4 + t.pick(20)
+    let step: u64 = 0
+    let calm: u64 = 0
+    let problem = ""
+    // Each turn of this loop is one run of the application.
+    while problem.is_empty() && calm < 12 {
+        state.DiskFake.fail_with(.None)
+        let repo = state.Repo.open()
+        let safety = state.RecoverySafety.new(repo.share())
+        let c = Coordinator.new(repo, safety, "/queue")
+        defer c.release()
+        Coordinated.enter(c.share())
+        defer Coordinated.leave()
+        Server.arm("lost", false, false, false)
+        let _ = try c.reconcile()
+        let alive = true
+        while alive && problem.is_empty() && calm < 12 {
+            let quiet = step >= steps
+            let action = if quiet { 0 } else { t.pick(9) }
+            if quiet { calm += 1 } else { step += 1 }
+            let active = last_active()
+            let fate = if quiet { 99 } else { t.pick(12) }
+            let word: str = if quiet { "done" } else { words[t.pick(words.len())].clone() }
+            Server.arm(word, fate == 0, fate == 1, fate == 2)
+            if !quiet && t.pick(12) == 0 {
+                model.FolderFake.fail_next(if t.bool() { "prepare" } else { "promote" },
+                    model.Failed { why: .Phone, message: "dossier" })
+            }
+            match action {
+                5 => if active is .Some(a) {
+                    rt.reachable("cancelled")
+                    let _ = try c.persist_cancel(a.local_id)
+                }
+                6 => { alive = false }
+                7 => if active is .Some(a) {
+                    let _ = try c.start(.Some([a.recording_name]), .Missing, true)
+                } else {
+                    let _ = try c.start(.None, if t.bool() { .Missing } else { .RedoVttAndMd }, false)
+                }
+                8 => model.NowFake.advance(120_000)
+                _ => {
+                    if active is .Some(a) {
+                        if quiet {
+                            model.NowFake.advance(120_000)
+                            if a.suspended { let _ = try c.start(.Some([a.recording_name]), .Missing, true) }
+                        }
+                        let _ = try c.run_bounded(a.local_id)
+                    } else if !quiet {
+                        let _ = try c.start(.None, .Missing, false)
+                    }
+                }
+            }
+            if fate == 1 || fate == 2 {
+                if state.DiskFake.stored().transcription_tasks.len() > 0 { rt.reachable("died") }
+                alive = false
+            }
+            if !sent_once(Server.submits()) { problem = "un MP3 est parti deux fois" }
+        }
+    }
+    if !problem.is_empty() { return problem }
+    for task in state.DiskFake.stored().transcription_tasks {
+        if !Server.accepted_tasks().contains(task.local_id) { continue }
+        if task.phase is .Cancelled | .CancelRequested { continue }
+        if task.phase == .Failed { continue }
+        if !(task.phase is .Completed | .Synthesizing) || model.FolderFake.content("f", TEXT).is_none() {
+            return "le résultat d'une tâche acceptée n'est pas écrit"
+        }
+        rt.reachable("delivered")
+    }
+    ""
+}
+
+/// Fresh doubles for one phone.
+priv fn phone(mut t: std.Tape, mut rt: verify.ReachTracker) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Server.Chaos, Coordinated.Held, Schedule.Scripted, Llm.Scripted } {
+    provide { Stt.Chaos, Told.Chaos } {
+        lived(mut t, mut rt) catch { model.Failed { message, .. } => message.clone() }
+    }
+    }
+    }
+}
+
+test "stops, cancellations and failures in any order: no MP3 sent twice, no accepted result lost" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let proof = verify.simulate("queue", verify.CampaignOptions { seed: 6, trials: 600 }) { mut t, mut rt =>
+            rt.expect(.Reachable, "died")
+            rt.expect(.Reachable, "cancelled")
+            rt.expect(.Reachable, "delivered")
+            let problem = phone(mut t, mut rt)
+            if problem.is_empty() { verify.Check.Pass } else { verify.Check.Fail { op: "queue", kind: .Custom(problem.clone()), detail: problem } }
+        }
+        proof.assert_ok()
+    }
+}

@@ -1,0 +1,101 @@
+namespace state
+
+priv fn any_task(mut t: std.Tape, i: u64) -> model.TranscriptionTask {
+    let phase: model.TranscriptionPhase = match t.pick(10) {
+        0 => .Pending
+        1 => .Submitting
+        2 => .UnknownSubmission
+        3 => .Tracking
+        4 => .CancelRequested
+        5 => .Saving
+        6 => .Completed
+        7 => .Failed
+        8 => .Cancelled
+        _ => .Synthesizing
+    }
+    let task = model.TranscriptionTask {
+        local_id: "id$i", recording_name: t.utf8(14), mp3_name: t.utf8(14), vtt_name: t.utf8(14), folder_uri: t.utf8(20),
+        mp3_sha256: "hash", server_address: "https://example.invalid/v1", encrypted_key_ref: "ref", language: "fr",
+        model: "model", phase,
+    }
+    task.suspended = t.bool()
+    task.replace_vtt = t.bool()
+    task.subject_attempted = t.bool()
+    task.glossary = t.utf8(30)
+    task.submit_attempts = t.pick(4).to_u32().to_i32()
+    if t.bool() { task.server_id = .Some(t.utf8(10)) }
+    if t.bool() { task.error = .Some(t.utf8(30)) }
+    if t.bool() { task.suspension_reason = .Some(t.utf8(30)) }
+    if t.bool() { task.progress = .Some(t.pick(1_000_001).to_f64() / 1_000_000.0) }
+    if t.bool() { task.next_attempt_at_millis = .Some(t.draw<i64>()) }
+    if t.bool() {
+        task.synthesis = .Some(model.SynthesisWork {
+            phase: if t.bool() { .Ready } else { .Suspended }, md_name: t.utf8(14), replace_md: t.bool(),
+            context: .Some(model.SynthesisContext {
+                base_url: "https://example.invalid/v1", credential_ref: "k", model: t.utf8(8), prompt_template: t.utf8(40),
+                metadata: model.PromptMetadata { r#type: t.utf8(8), date: "d", duree: "1 min" },
+                system_prompt: if t.bool() { .Some(t.utf8(20)) } else { .None }, vtt_sha256: .None,
+            }),
+            attempts: 1, next_attempt_at_millis: .None, staged_sha256: .None, suspension_reason: .None,
+        })
+    }
+    task
+}
+
+priv fn any_state(mut t: std.Tape) -> model.LocalState {
+    let s = model.LocalState { drive_enabled: t.bool(), auto_process_after_recovery: t.bool() }
+    if t.bool() { s.device_name = .Some(t.utf8(20)) }
+    if t.bool() { s.phone_tree_uri = .Some(t.utf8(30)) }
+    if t.bool() { s.drive_account = .Some(t.utf8(20)) }
+    for _ in 0..t.pick(3) { s.box_list.push(model.Entry { name: t.utf8(14), size: t.draw<i64>(), flag: 1 }) }
+    for _ in 0..t.pick(3) { with_error(mut s, t.utf8(8), .Send, t.utf8(20)) }
+    for _ in 0..t.pick(3) { s.recording_subjects.insert(t.utf8(8), t.utf8(20)) }
+    for _ in 0..t.pick(3) { s.speaker_names.push(model.SpeakerName { name: t.utf8(12), last_used_at: t.draw<i64>() }) }
+    for _ in 0..t.pick(2) {
+        s.drive_receipts.push(model.DriveReceipt {
+            destination: model.DriveDestination { account: t.utf8(8), folder_id: t.utf8(8) },
+            file_name: t.utf8(14), drive_file_id: t.utf8(8), sha256: "abc",
+        })
+    }
+    s.transcription_settings.glossary = t.utf8(40)
+    s.synthesis_settings.model = t.utf8(8)
+    for i in 0..t.pick(4) { s.transcription_tasks.push(any_task(mut t, i)) }
+    s
+}
+
+priv fn reread(mut t: std.Tape) -> bool {
+    let s = any_state(mut t)
+    // Some states are refused at writing (a running task without its context): nothing is written then.
+    let text = encode_state(s) catch { model.Failed { .. } => {
+        t.reject()
+        return true
+    } }
+    let back = try decode_state(text)
+    if back is .Err(_) { return false }
+    // Reading may suspend a task, never lose one: a second trip is then exact.
+    if back is .Ok(first) {
+        let again = encode_state(first) catch { model.Failed { .. } => return false }
+        let second = try decode_state(again)
+        if second != .Ok(first.clone()) { return false }
+        let expected = s.clone()
+        for task in mut expected.transcription_tasks {
+            if !is_safe_stored_task_context(task) { return first.transcription_tasks.len() == s.transcription_tasks.len() }
+        }
+        if first != expected { return false }
+    }
+
+    let cut = text[..text.floor_char_boundary(t.pick(text.len()))].clone()
+    if (try decode_state(cut)).is_ok() { return false }
+    let junk = t.utf8(80)
+    if (try decode_state(junk)).is_ok() { return false }
+    // One byte changed: any answer, never a trap.
+    let bytes = std.bytes.of_str(text)
+    let _ = try bytes.replace(t.pick(bytes.len()), t.pick(128).to_u8())
+    let changed = try std.text.from_utf8_slice(bytes.view_of())
+    if changed is .Ok(c) { let _ = try decode_state(c) }
+    true
+}
+
+test "a written state is read back equal, a cut or foreign file is an error" {
+    verify.property(seed: 3, trials: 60) { mut t => reread(mut t) }
+}
