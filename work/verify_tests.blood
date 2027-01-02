@@ -1,0 +1,89 @@
+namespace work
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn stamp(ms: u64, hours: bool) -> str {
+    let h = ms / 3_600_000
+    let m = ms / 60_000 % 60
+    let s = ms / 1000 % 60
+    let milli = "${1000 + ms % 1000}"
+    let tail = "${two(m)}:${two(s)}.${milli[1..4]}"
+    if hours || h > 0 { "${two(h)}:$tail" } else { tail }
+}
+
+priv fn cue_line(mut t: std.Tape) -> str {
+    let words = ["bonjour", " ", "é", "🎙", "&", "<", ">", "-", "NOTE", ".", "1", "&amp;", "<v X>"]
+    let out = "x"
+    for _ in 0..t.pick(6) { out.push(words[t.pick(words.len())]) }
+    out
+}
+
+priv struct Written {
+    text: str
+    cues: Vec<model.VttCue>
+}
+
+priv fn write_vtt_text(mut t: std.Tape) -> Written {
+    let eol: str = if t.pick(3) == 0 { "\r\n" } else { "\n" }
+    let text: str = if t.bool() { "\u{FEFF}WEBVTT" } else { "WEBVTT" }
+    text.push("$eol$eol")
+    let cues: Vec<model.VttCue> = []
+    for i in 0..t.pick(6) {
+        if t.pick(4) == 0 { text.push("NOTE <v Z> remarque$eol$eol") }
+        if t.bool() { text.push("$i$eol") }
+        let start = t.pick(400_000_000)
+        let end = start + t.pick(100_000)
+        text.push("${stamp(start, t.bool())} --> ${stamp(end, t.bool())}$eol")
+        let speaker: Option<str> = match t.pick(4) {
+            0 => .Some("A")
+            1 => .Some("B")
+            2 => .Some("SPEAKER_00")
+            _ => .None
+        }
+        let lines: Vec<str> = []
+        for _ in 0..1 + t.pick(3) { lines.push(cue_line(mut t)) }
+        if speaker is .Some(name) { text.push("<v $name>") }
+        for line in lines { text.push("${line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}$eol") }
+        text.push(eol)
+        cues.push(model.VttCue { start_ms: start.to_i64(), end_ms: end.to_i64(), text: std.text.join(lines, "\n"), speaker })
+    }
+    Written { text, cues }
+}
+
+priv fn there_and_back(mut t: std.Tape) -> bool {
+    let written = write_vtt_text(mut t)
+    let bytes = std.bytes.of_str(written.text)
+    try {
+        if parse_vtt(bytes.view_of())? != written.cues { return false }
+        let names = ["Marie", "Paul D.", "Élodie", "Jo$1\\", "A", "B"]
+        let renames: Vec<SpeakerRename> = []
+        let back: Vec<SpeakerRename> = []
+        for label in speaker_labels(bytes.view_of())? {
+            if t.bool() { continue }
+            let .Some(held) = label.original else { return false }
+            let original = held.clone()
+            let to = names[t.pick(names.len())].clone()
+            renames.push(SpeakerRename { label: label.clone(), to: to.clone() })
+            back.push(SpeakerRename { label: model.SpeakerLabel { current: to, original: .Some(original.clone()) }, to: original })
+        }
+        let renamed = rename_speakers_in_vtt(bytes.view_of(), renames)?
+        let cues = parse_vtt(renamed.view_of())?
+        if cues.len() != written.cues.len() { return false }
+        for i in 0..cues.len() {
+            let want = written.cues[i].clone()
+            if want.speaker.clone() is .Some(name) {
+                for r in renames {
+                    if r.label.current == name { want.speaker = .Some(r.to.clone()) }
+                }
+            }
+            if cues[i] != want { return false }
+        }
+        rename_speakers_in_vtt(renamed.view_of(), back)? == bytes
+    } catch {
+        model.Failed { .. } => false
+    }
+}
+
+test "a VTT keeps its cues, and renaming a speaker then going back restores the file" {
+    verify.property(seed: 4, trials: 120) { mut t => there_and_back(mut t) }
+}

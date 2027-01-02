@@ -7,4 +7,5 @@ Package {
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

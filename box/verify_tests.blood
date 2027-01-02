@@ -1,0 +1,109 @@
+namespace box
+
+priv fn noise(mut t: std.Tape, command: u8) -> Event {
+    match t.pick(3) {
+        0 => live_audio(t.bytes(40))
+        1 => raw_reply(t.bytes(12))
+        _ => reply(command, t.bytes(20))
+    }
+}
+
+test "the frames of both directions are decoded back, any bytes never trap" {
+    verify.property(seed: 1, trials: 150) { mut t =>
+        let cmd = t.pick(256).to_u8()
+        let payload = t.bytes(255)
+        let sent = build_frame(cmd, payload.view_of()) catch { model.Failed { .. } => return false }
+        // The box writes the same frame with its CRC the other way round.
+        let end = sent.len() - 2
+        let back = sent[..end].to_vec()
+        back.push(sent[end + 1])
+        back.push(sent[end])
+        let bytes = device_frame(cmd, payload.view_of())
+        if back != bytes || parse_frame(bytes.view_of()) != .Some(DeviceFrame { cmd, payload: payload.clone() }) { return false }
+
+        // Damaged frames and bytes of no frame at all: refused or read as exactly what they are.
+        let odd = if t.bool() { t.bytes(40) } else { bytes.clone() }
+        if !odd.is_empty() {
+            for _ in 0..t.pick(3) { let _ = try odd.replace(t.pick(odd.len()), t.pick(256).to_u8()) }
+            if t.bool() { odd = odd[..t.pick(odd.len())].to_vec() }
+            // A good CRC again, so that only the other checks can refuse it.
+            if odd.len() >= 2 && t.bool() {
+                let crc = crc16(odd[..odd.len() - 2])
+                let _ = try odd.replace(odd.len() - 2, crc.to_u8())
+                let _ = try odd.replace(odd.len() - 1, (crc >> 8).to_u8())
+            }
+        }
+        if parse_frame(odd.view_of()) is .Some(read) && device_frame(read.cmd, read.payload.view_of()) != odd { return false }
+        let loose = t.bytes(60)
+        let _ = try list_item(loose.view_of())
+        let _ = try parse_status(loose.view_of())
+        let _ = file_size(loose.view_of())
+        let _ = new_record_name(loose.view_of())
+        true
+    }
+}
+
+/// One `0x0b` exchange: the source cut anywhere, other notifications between, and maybe one fault.
+priv fn exchange(mut t: std.Tape, data: Vec<u8>, fault: u64) -> Vec<Event> {
+    let pieces: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + 1 + t.pick(400), data.len())
+        pieces.push(data[at..end].to_vec())
+        at = end
+    }
+    let hit = t.pick(pieces.len())
+    let size: Vec<u8> = [0]
+    for shift in [24u64, 16, 8, 0] { size.push((data.len() >> shift).to_u8()) }
+    let out: Vec<Event> = [reply(CMD_FILE, size)]
+    for i in 0..pieces.len() {
+        if t.pick(4) == 0 { out.push(noise(mut t, CMD_NEW_RECORD)) }
+        let n = Notification { channel: .FileAudio, bytes: pieces[i].clone(), source: "0011204a" }
+        let sound = Event { what: .Notify(n) }
+        if i == hit && fault == 1 { out.push(cut()) }
+        if i == hit && fault == 2 { sound.delay_ms = SILENCE_TIMEOUT_MS + 1 }
+        if i == hit && fault == 3 { continue }
+        if i == hit && fault == 4 { out.push(sound.clone()) }
+        out.push(sound)
+    }
+    out.push(reply(CMD_FILE, [2]))
+    out
+}
+
+priv fn recovered(mut t: std.Tape) -> bool {
+    let data: Vec<u8> = [0xff, 0xf3]
+    let more = t.bytes(1500)
+    for b in more { data.push(b) }
+    provide { std.sys.MemFs } {
+    provide { model.Now.Memory, model.Log.Memory } {
+        try {
+            std.sys.Fs.make_dir_all("/d")?
+            let tries = 1 + t.pick(4)
+            for i in 0..tries {
+                // The last try has no fault.
+                let fault = if i + 1 == tries { 0 } else { t.pick(5) }
+                let events = exchange(mut t, data, fault)
+                let result = provide { Link.Memory } {
+                    LinkFake.on(CMD_FILE, events)
+                    download("20260101120000", 1, "/d", { _, _ => () })?
+                }
+                if std.sys.Fs.exists("/d/20260101120000.mp3.part")? { return false }
+                match result {
+                    .Ok { path, .. } => { return std.sys.Fs.read(path)? == data }
+                    .Failed { .. } => {
+                        if fault == 0 || std.sys.Fs.exists("/d/20260101120000.mp3")? { return false }
+                    }
+                }
+            }
+            false
+        } catch {
+            model.Failed { .. } => false
+            std.sys.IoError { .. } => false
+        }
+    }
+    }
+}
+
+test "an MP3 recovered through cuts and retries is the source, or the failure is said" {
+    verify.property(seed: 2, trials: 100) { mut t => recovered(mut t) }
+}

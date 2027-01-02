@@ -1,0 +1,56 @@
+namespace net
+
+/// A 200 answer around `body`, with its length or in chunks of any size.
+priv fn wire(mut t: std.Tape, body: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if t.pick(3) == 0 { out.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    out.push_str("HTTP/1.1 200 OK\r\n")
+    if t.bool() {
+        out.push_str("Content-Length: ${body.len()}\r\n\r\n")
+        out.push_bytes(body.view_of())
+    } else {
+        out.push_str("Transfer-Encoding: chunked\r\n\r\n")
+        let at: u64 = 0
+        while at < body.len() {
+            let end = std.num.min(at + 1 + t.pick(700), body.len())
+            let size = std.text.fmt_hex_u64(end - at, 1)
+            out.push_str(if t.pick(4) == 0 { "$size;x=1\r\n" } else { "$size\r\n" })
+            out.push_bytes(body[at..end])
+            out.push_str("\r\n")
+            at = end
+        }
+        out.push_str("0\r\n\r\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_in_pieces(mut t: std.Tape) -> bool needs { Http, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let body = t.bytes(2000)
+    let all = wire(mut t, body)
+    // Half of the answers stop before their end.
+    let cut = t.bool()
+    let end = if cut { t.pick(all.len()) } else { all.len() }
+    let pieces: Vec<Piece> = []
+    let at: u64 = 0
+    while at < end {
+        let next = if pieces.len() >= 8 { end } else { std.num.min(at + 1 + t.pick(if t.bool() { 12 } else { 900 }), end) }
+        pieces.push(Piece { wait_ms: 1, bytes: all[at..next].to_vec() })
+        at = next
+    }
+    let exchange = try run(local("GET"), .None, pieces.view_of())
+    match exchange {
+        .Ok(got) => match got.0 {
+            .Ok(response) => response.code == 200 && response.body == body
+            .Err(_) => cut
+        }
+        .Err(_) => false
+    }
+}
+
+test "a response read in any pieces gives the same body, a cut one is never accepted short" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            verify.property(seed: 5, trials: 60) { mut t => read_in_pieces(mut t) }
+        }
+    }
+}
