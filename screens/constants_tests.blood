@@ -11,7 +11,7 @@ test "each weight binds its own value of the axis, and a style takes the face of
         assert bound[i].face == face && bound[i].path == path && bound[i].weight == weight
     }
     let k = screens.Kit.new(false)
-    for s in [BODY, CAPTION, CONTROL, TITLE_MODAL] { assert weight_of(bound, k.font(s).face) == .Some(s.weight) }
+    for s in [BODY, CAPTION, CONTROL, TITLE_MODAL] { assert weight_of(bound, k.font(s).face) == .Some(s.style.weight) }
 }
 
 priv fn weight_of(bound: Vec<screens.Bound>, face: u8) -> Option<u16> { bound.find({ b => b.face == face }).map({ move b => b.weight }) }

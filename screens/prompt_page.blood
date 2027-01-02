@@ -33,13 +33,13 @@ fn prompt_page(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
         caption(mut v, k, "intro", "Ces instructions et le format attendu sont envoyés dans le message system. Le VTT complet est envoyé séparément dans le message user.")
         variable_buttons(mut v, k, enabled)
         caption(mut v, k, "values", "Les valeurs sont tirées de l’enregistrement et du VTT. Les intervenants sont les étiquettes du VTT, pas des identités déduites.")
-        para(mut v, k, "label", PROMPT_FIELD, LABEL, k.t.text)
+        para(mut v, k, "label", PROMPT_FIELD, LABEL, k.stack.palette.foreground)
         prompt_editor(s, mut v, k, draft.reacts())
-        button(mut v, k, "reset", screens.Button { label: "Rétablir le prompt par défaut", kind: .Secondary, enabled },
+        button(mut v, k, "reset", screens.Button { label: "Rétablir le prompt par défaut", look: .Secondary, enabled },
             .Settings { msg: .ResetPrompt })
         caption(mut v, k, "next", "Le nouveau prompt sera utilisé pour les prochaines synthèses. Les tâches déjà lancées gardent leurs instructions.")
         if draft.message is .Some(m) {
-            v.col("message", ui.Box {}) { mut v => para(mut v, k, "text", m, BODY_SM, k.t.text) }
+            v.col("message", ui.Box {}) { mut v => para(mut v, k, "text", m, BODY_SM, k.stack.palette.foreground) }
             v.describe_live_polite()
         }
         let saving = draft.running is .Some(.Service) || draft.running is .Some(.Prompt)
@@ -49,10 +49,10 @@ fn prompt_page(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
 }
 
 priv fn variable_buttons(mut v: ui.View<screens.Act>, k: screens.Kit, enabled: bool) {
-    let font = k.font(MONO)
+    let font = k.stack.texts.button
     let widths = [v.measure_text(name, font) + 36.0 for name in VARIABLES]
     wrapped(mut v, "variables", ui.Box { gap: 8.0 }, widths.view_of(), v.width() - 32.0 - k.insets.left - k.insets.right) { mut v, i =>
-        button(mut v, k, "variable$i", screens.Button { label: VARIABLES[i].clone(), kind: .Secondary, mono: true, enabled },
+        button(mut v, k, "variable$i", screens.Button { label: VARIABLES[i].clone(), look: .Secondary, enabled },
             .Settings { msg: .InsertVariable { variable: VARIABLES[i].clone() } })
     }
 }
@@ -71,7 +71,7 @@ priv fn prompt_editor(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.
     let full = std.num.max<f32>(k.line_box(BODY) + (count - 1u64).to_f32() * type_.line_height + 2.0 * pad.top, EDITOR_MIN)
     // No higher than what the bars, the title and the keyboard leave: its text then scrolls inside, and the native
     // editor keeps its caret in sight.
-    let title = std.num.max<f32>(TOUCH, k.line_box(TITLE_SECTION)) + 14.0
+    let title = std.num.max<f32>(stack_ui.TOUCH_TARGET, k.line_box(TITLE_SECTION)) + 14.0
     let room = v.height() - k.insets.top - k.insets.bottom - title
     let height = std.num.min<f32>(full, std.num.max<f32>(room, k.line_box(BODY) + 2.0 * pad.top))
     if enabled {
@@ -85,9 +85,8 @@ priv fn prompt_editor(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.
         }
         return
     }
-    let k = k.dimmed(k.t.background, DISABLED_ALPHA)
-    let box = v.style(ui.Style { bg: .Some(screens.color(k.t.field)), border: .Some(screens.color(k.t.input)), border_w: 1.0,
-        radius: screens.RADIUS, pad })
+    let box = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.field_bg)), border: .Some(stack_ui.color(stack_ui.over(k.stack.palette.input, k.stack.palette.field_bg))), border_w: 1.0,
+        opacity: stack_ui.OPACITY_DISABLED, radius: stack_ui.RADIUS_MD, pad })
     v.col("prompt-editor", ui.Box { min_h: EDITOR_MIN, style: box }) { mut v => prompt_text(mut v, k, e.value) }
     v.describe_label(PROMPT_FIELD)
     v.describe(ui.DISABLED, e.value)
@@ -96,7 +95,7 @@ priv fn prompt_editor(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.
 /// The lines of the prompt, which the field tells itself.
 priv fn prompt_text(mut v: ui.View<screens.Act>, k: screens.Kit, shown: str) {
     if shown == "" { return }
-    let style = text_style(mut v, k, BODY, k.t.text)
+    let style = text_style(mut v, k, BODY, k.stack.palette.foreground)
     v.text_box("lines", shown, .Fill, .Hug, style)
     v.decorative()
 }

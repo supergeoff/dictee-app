@@ -100,10 +100,10 @@ test "each text is one node, told as a text without a state; an icon keeps its d
         }
         let s = on_page(screens.Model { dark: false }, [])
         let settings = reader_nodes(mut s, 4_000_000_000u64)
-        for name in ["Boîtier", "Transcription", "Synthèse", "Journal", "Version", "Clair", "Système"] {
+        for name in ["Boîtier", "Transcription", "Synthèse", "Journal", "Clair", "Système"] {
             assert ("$name", told(settings, "$name")) == ("$name", (1u64, true))
         }
-        assert marked(settings, "Système") == " Sélectionné" && marked(settings, "Clair") == " Non sélectionné"
+        assert (nodes_of(s, "Système")[0u64].flags & ui.CHECKED) != 0u8 && (nodes_of(s, "Clair")[0u64].flags & ui.CHECKED) == 0u8
         assert marked(settings, "Journal") == "fr "
     }
 }
@@ -169,18 +169,15 @@ test "the position is told in percent, 0 and 100 for the ends alone" {
     assert told_percent(0.999) == 99 && told_percent(1.0) == 100
 }
 
-priv fn untitled(move s: screens.Screen) -> bool needs { ui.WindowHost } {
-    let nodes = reader_nodes(mut s, 90u64 * SEC)
+priv fn headings(move s: screens.Screen) -> Vec<str> needs { ui.WindowHost } {
     // 5 is a heading for `BloodAccessibility`.
-    nodes.len() > 3u64 && !nodes.any({ n => n.role == 5u32 })
+    [n.label.clone() for n in reader_nodes(mut s, 90u64 * SEC) if n.role == 5u32]
 }
 
-test "no text is told as a heading" {
+test "the titles of groups are the only headings" {
     provide { ui.WindowHost } {
-        assert untitled(opened(full()))
-        assert untitled(on_page(configured(), []))
-        assert untitled(on_page(configured(), ["Transcription"]))
-        assert untitled(speakers_open())
-        assert untitled(open_sheet(sheet_model(), spoken()))
+        assert headings(opened(full())) == ["AUJOURD'HUI", "JEUDI 8 JANVIER"]
+        assert headings(on_page(configured(), ["Transcription"])) == ["TRANSCRIPTION"]
+        assert headings(open_sheet(sheet_model(), spoken())).is_empty()
     }
 }

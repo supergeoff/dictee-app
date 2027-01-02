@@ -13,7 +13,7 @@ priv fn alike(a: simd<f16, 4>, b: simd<f16, 4>) -> bool {
 
 /// How many quads have this size and this colour.
 fn fills(s: screens.Screen, w: f32, h: f32, ink: u32) -> u64 {
-    let c = screens.color(ink)
+    let c = stack_ui.color(ink)
     let probe = ui.engine.quad(ui.Rect.zero(), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, c, c, 0.0, 0.0, 0.0, 1.0)
     let out: u64 = 0
     for q in s.surface.inner.shell.core.fb.quads {
@@ -71,24 +71,19 @@ test "Relancer is touched on 48 dp, its line drawn under its text" {
         let s = tall(searching(screens.BoxSearch { phase: .Done }))
         let k = screens.Kit.new(false)
         let link = at(s, "Relancer")
-        assert near(link.h, TOUCH)
+        assert near(link.h, stack_ui.TOUCH_TARGET)
         // Drawn over the box of the text.
-        assert fills(s, link.w, k.font(LABEL).size_pt / 18.0, k.t.text) == 1u64
+        assert fills(s, link.w, k.font(LABEL).size_pt / 18.0, k.stack.palette.foreground) == 1u64
     }
 }
 
-test "the snackbar is the one of Material: its colours, light and dark, 14 dp letters on lines of 20" {
+test "the snackbar is 48 dp high on the ink of the page, light and dark" {
     provide { ui.WindowHost } {
-        for (dark, ground, ink) in [(false, 0xFF322F35u32, 0xFFF5EFF7u32), (true, 0xFFE6E0E9u32, 0xFF322F35u32)] {
+        for dark in [false, true] {
             let m = notice_model()
             m.dark = dark
             let s = tall(move m)
-            assert fills(s, 376.0, 48.0, ground) == 1u64
-            let k = screens.kit(s.shown)
-            assert k.t.on_notice == ink && near(k.font(SNACKBAR).size_pt, 14.0) && near(k.font(SNACKBAR).line_height, 20.0)
-            // The font of the phone: a face to which the page binds no font.
-            assert k.font(SNACKBAR).face == SYSTEM_FACE && k.font(BODY).face != SYSTEM_FACE
-            for f in FACES { assert f.face != SYSTEM_FACE }
+            assert fills(s, 376.0, 48.0, screens.Kit.new(dark).stack.palette.primary) == 1u64
         }
     }
 }
@@ -98,7 +93,7 @@ test "the handle of a sheet is opaque, 48 dp high to the touch, and closes it as
         let s = tall(searching(screens.BoxSearch { phase: .Done }))
         let k = screens.Kit.new(false)
         let grip = at(s, "Poignée de déplacement")
-        assert near(grip.w, 36.0) && near(grip.h, 48.0) && fills(s, 36.0, 4.0, k.t.text_secondary) == 1u64
+        assert near(grip.w, 36.0) && near(grip.h, 48.0) && fills(s, 36.0, 4.0, k.stack.palette.muted_foreground) == 1u64
         assert near(at(s, "Fermer la feuille").w, 400.0)
         let _ = taken(mut s)
         press(mut s, "Poignée de déplacement", 20u64 * SEC)

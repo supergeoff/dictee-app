@@ -7,7 +7,7 @@ Les pages de l'application, dessinées avec `ui`. Un composant est une fonction 
 - `list_page.blood`, `record_page.blood`, `settings_page.blood` : chaque responsable remplit son `ListMsg`/`ListModel` (ou `Record…`, `Settings…`) et ses fonctions `*_draw`, `*_update`, `*_overlays`, `*_back`, `*_takes_back`, `*_left`. Des fichiers `list_*.blood`, `record_*.blood`, `settings_*.blood` s'ajoutent sans toucher aux fichiers communs.
 - Une demande au moteur : ajouter un cas à `screens.Msg` (`draw.blood`) puis `s.sent.push(...)`. `host/view.blood` transmet le message au moteur, qui le traite dans `flows_jobs.blood` (`ask_screen`).
 - Navigation : `.Open { from: at.visit, page, name }` et `.Back`. Seul le sommet empile ou dépile.
-- Le clavier : Tab, les flèches et le focus sont ceux de `ui`. Un contrôle qui réagit prend son style par `k.pressable` ou `k.ringed`, qui dessinent l’anneau de focus. `reveal_focus` (`screen.blood`) amène à l’écran le contrôle qui prend le focus, ou quand la fenêtre change au-dessus du clavier : `ui` ne le fait pas sur Android.
+- Le clavier : Tab, les flèches et le focus sont ceux de `ui`. Un contrôle qui réagit prend son style par `k.ringed`, qui dessine l’anneau de focus. `reveal_focus` (`screen.blood`) amène à l’écran le contrôle qui prend le focus, ou quand la fenêtre change au-dessus du clavier : `ui` ne le fait pas sur Android.
 - Une rangée glissante : `swipe_row(mut v, k, key, nom, id, s.gesture.offset(id), toucher, appui_long, glissement) { mut v => recording_row(...) }`.
 
 - Aucun état n’est rendu à Android : un brouillon ou une position peut être perdu s’il recrée l’activité ou ferme l’application. La rotation, le thème, la taille de police, la langue, l’écran partagé, le pliage et le clavier physique ne recréent pas l’activité (`configChanges`) et ne perdent rien ; `density` n’y est pas : `BloodView` ne relit la densité qu’à un changement de surface.
@@ -15,11 +15,13 @@ Les pages de l'application, dessinées avec `ui`. Un composant est une fonction 
 
 ## Écrire un écran
 
-Dessiner avec les composants (`header`, `top_bar`, `button`, `card`, `list_row`, `field`, `dialog`, `sheet`, `menu`…) ; les valeurs viennent de `s.model` et du modèle de la page, les couleurs de `k.t`, les styles de texte de `TITLE_MODAL`, `BODY`, etc.
+Dessiner avec les composants (`header`, `top_bar`, `button`, `card`, `list_row`, `field`, `dialog`, `sheet`, `menu`…) ; les valeurs viennent de `s.model` et du modèle de la page, les couleurs de `k.stack.palette`, les styles de texte de `TITLE_MODAL`, `BODY`, etc. (`theme.blood`), les rayons et les hauteurs de `stack_ui`.
+
+Le bouton, l’interrupteur, les segments, l’avis, la ligne de liste et ses textes, le trait, le titre de groupe et le paragraphe sont ceux du paquet `stack_ui`, en densité `.Touch`. `components.blood`, `controls.blood` et `rows.blood` y ajoutent ce qu’il n’a pas : l’appui long, l’anneau de focus de l’application et un seul nœud pour TalkBack. Les autres composants (champ, feuille, dialogue, menu, onglets, pastilles, lecteur, icônes) sont propres à l’application et prennent les mêmes jetons.
 
 ## Comportement
 
-L’aspect est celui de Stack UI ; le comportement est celui de `ui` et `ui.android`, sans recherche d’identité avec l’ancienne application.
+L’aspect est celui de Stack UI ; le comportement est celui de `ui` et `ui.android`.
 
 - Une ligne de texte a la hauteur de sa police (`k.line_box`). Un texte trop long passe à la ligne ou finit par « … » ; un bouton, une pastille de filtre et un segment passent à la ligne.
 - Les filtres de la liste et du journal se rangent sur une ou plusieurs lignes, sans glissement.
@@ -30,8 +32,8 @@ L’aspect est celui de Stack UI ; le comportement est celui de `ui` et `ui.andr
 - Un dialogue tient entre les barres du système et au-dessus du clavier ; plus haut, il défile d’un bloc, titre et boutons compris. Deux boutons qui ne tiennent pas côte à côte passent l’un sous l’autre, la confirmation en haut.
 - La page se réduit au-dessus du clavier, sauf l’accueil et la fiche (`draw.blood`).
 - Tirer la liste au-delà de 160 dp de doigt relit le boîtier (`pull.blood`). Glisser une tuile de 56 dp puis la lâcher déclenche l’action de ce côté ; la tuile revient en 300 ms (`gesture.blood`).
-- Ce qui est désactivé s’efface d’un bloc (`Kit.dimmed`).
-- Un message court est un snackbar dans la police du téléphone (`SYSTEM_FACE`). Seules la liste et la fiche en montrent un.
+- Ce qui est désactivé s’efface d’un bloc, à l’opacité de `stack_ui`.
+- Un message court est un snackbar sur la couleur principale. Seules la liste et la fiche en montrent un.
 - La clé secrète : `ui.android` n’a qu’un éditeur natif et lui retire le masque avant de changer son texte. Avant que la clé qu’il tient change (autre champ, autre valeur, lettres plus grandes), une image ne lui donne donc aucun champ : `BloodView` le vide alors sous son masque, puis l’image suivante le rouvre (`secret.blood`). `droid.field_typed` retire la dernière lettre qu’Android laisse voir après chaque frappe.
 - Un texte glissé depuis une autre application est refusé par toute la fenêtre (`Around`).
 - Retour : `BloodView` ne l’entend que si elle a le focus, que le `TextView` de la synthèse prend dès qu’on le touche. `MainActivity.onBackPressed` rend donc à la page tout Retour que personne n’a pris ; la vue le refuse quand rien ne peut se fermer, et l’application quitte.

@@ -19,12 +19,12 @@ priv fn record_bar(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.Re
     v.row("bar", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 10.0 } }) { mut v =>
         icon_button(mut v, k, "back", .Back, "Retour", .Back)
         v.col("texts", ui.Box { gap: 2.0 }) { mut v =>
-            let style = text_style(mut v, k, TITLE_ITEM, k.t.text)
+            let style = text_style(mut v, k, TITLE_ITEM, k.stack.palette.foreground)
             v.text_box("title", view.title, .Fill, .Fixed { pt: k.line_box(TITLE_ITEM) }, style)
             as_text(mut v)
             v.row("state", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                label(mut v, k, "duration", view.duration, CAPTION, k.t.text_secondary)
-                label(mut v, k, "badge", view.presentation.badge, CAPTION_STRONG, badge_ink(k.t, view.presentation.badge))
+                label(mut v, k, "duration", view.duration, CAPTION, k.stack.palette.muted_foreground)
+                label(mut v, k, "badge", view.presentation.badge, CAPTION_STRONG, badge_ink(k.stack.palette, view.presentation.badge))
             }
         }
         icon_button(mut v, k, "more", .More, "Plus d'actions", .Record { msg: .Menu { open: true } })
@@ -32,7 +32,7 @@ priv fn record_bar(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.Re
 }
 
 priv fn hint(mut v: ui.View<screens.Act>, k: screens.Kit, key: str) {
-    para(mut v, k, key, HINT, CAPTION, k.t.text_secondary)
+    para(mut v, k, key, HINT, CAPTION, k.stack.palette.muted_foreground)
 }
 
 /// What the one button of the card does.
@@ -56,8 +56,8 @@ priv fn actions(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, v
     let sends = false
     if view.presentation.button is .Some(b) {
         sends = b.action == .Send || b.action == .RetrySend
-        let kind: screens.ButtonKind = if b.secondary { .Secondary } else { .Primary }
-        let face = screens.Button { label: b.label.clone(), kind, enabled: b.enabled, fill: true }
+        let look: stack_ui.Look = if b.secondary { .Secondary } else { .Primary }
+        let face = screens.Button { label: b.label.clone(), look, enabled: b.enabled, fill: true }
         let tap = action_of(s, view, b.action, visit)
         if sends {
             long_button(mut v, k, "action", face, tap, choose.clone())
@@ -68,7 +68,7 @@ priv fn actions(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, v
     }
     if view.can_choose_formats && !sends {
         v.col("drive", ui.Box { align: .Start }) { mut v =>
-            long_button(mut v, k, "send", screens.Button { label: "Envoyer sur Drive", kind: .Secondary, enabled: !s.model.sending },
+            long_button(mut v, k, "send", screens.Button { label: "Envoyer sur Drive", look: .Secondary, enabled: !s.model.sending },
                 ask(.Send { names: .Some([view.name.clone()]), customize: false }), choose.clone())
         }
         hint(mut v, k, "drive-hint")
@@ -78,28 +78,27 @@ priv fn actions(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, v
 priv fn missing_mp3(mut v: ui.View<screens.Act>, k: screens.Kit) {
     card(mut v, k, "missing") { mut v =>
         v.col("pad", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
-            para(mut v, k, "text", "Le MP3 n'est pas encore sur le téléphone.", BODY, k.t.text_secondary)
+            para(mut v, k, "text", "Le MP3 n'est pas encore sur le téléphone.", BODY, k.stack.palette.muted_foreground)
         }
     }
 }
 
-priv fn mono_small() -> screens.Type { screens.Type { sp: 12.0, line: 1.33, weight: 400u16, mono: true } }
 
 priv fn file_line(mut v: ui.View<screens.Act>, k: screens.Kit, name: str, folder: Option<str>) {
     card(mut v, k, "file") { mut v =>
         v.row("line", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, top: 10.0, bottom: 10.0 } }) { mut v =>
             row_icon(mut v, k, "icon", .File)
             v.col("texts", ui.Box {}) { mut v =>
-                let style = text_style(mut v, k, mono_small(), k.t.text)
-                v.text_box("name", name, .Fill, .Fixed { pt: k.line_box(mono_small()) }, style)
+                let style = text_style(mut v, k, MONO_SM, k.stack.palette.foreground)
+                v.text_box("name", name, .Fill, .Fixed { pt: k.line_box(MONO_SM) }, style)
                 as_text(mut v)
                 if folder is .Some(path) {
-                    let style = text_style(mut v, k, CAPTION, k.t.text_secondary)
+                    let style = text_style(mut v, k, CAPTION, k.stack.palette.muted_foreground)
                     v.text_box("folder", path, .Fill, .Fixed { pt: k.line_box(CAPTION) }, style)
                     as_text(mut v)
                 }
             }
-            v.col("present", ui.Box { w: .Hug }) { mut v => icon(mut v, "check", .Check, 16.0, k.t.text_secondary) }
+            v.col("present", ui.Box { w: .Hug }) { mut v => icon(mut v, "check", .Check, 16.0, k.stack.palette.muted_foreground) }
         }
     }
 }
@@ -111,18 +110,18 @@ priv fn tabs(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
             let tab = both[i]
             let name = if tab == .Synthesis { "Synthèse" } else { "Transcription" }
             let chosen = s.record.tab == tab
-            let style = v.style(ui.Style { pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) })
+            let style = v.style(ui.Style { pressed_bg: .Some(stack_ui.color(k.stack.palette.accent)) })
             // `SecondaryTabRow`: the label 16 dp from the sides, in the middle of 48 dp, or of 20 sp more than its
             // height, over a line of 3 dp or the divider of 1. The highest tab sets the height of both.
             let above = ui.android.scaled_size(k.curve.view_of(), 20.0) / 2.0
-            v.stack_ix(i, ui.Box { w: .Fill, h: .Fill, min_h: TOUCH, style }) { mut v =>
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Fill, min_h: stack_ui.TOUCH_TARGET, style }) { mut v =>
                 v.col("face", ui.Box { h: .Fill, align: .Center, justify: .Center,
                     pad: ui.Insets { left: 16.0, right: 16.0, top: above, bottom: above } }) { mut v =>
-                    label(mut v, k, "label", name, CONTROL, k.t.text)
+                    label(mut v, k, "label", name, CONTROL, k.stack.palette.foreground)
                     v.decorative()
                 }
                 v.col("foot", ui.Box { h: .Fill, justify: .End }) { mut v =>
-                    let line = v.style(ui.Style { bg: .Some(screens.color(if chosen { k.t.primary } else { k.t.border })) })
+                    let line = v.style(ui.Style { bg: .Some(stack_ui.color(if chosen { k.stack.palette.primary } else { stack_ui.over(k.stack.palette.border, k.stack.palette.background) })) })
                     v.rect("line", ui.Box { h: .Fixed { pt: if chosen { 3.0 } else { 1.0 } }, style: line })
                 }
             }
@@ -149,16 +148,16 @@ priv fn synthesis_tab(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens
                 .Read { document } => {
                     // The TextView of Android lies here.
                     v.rect(DOCUMENT_KEY, ui.Box { h: .Fixed { pt: std.num.max<f32>(height, 1.0) } })
-                    para(mut v, k, "provenance", provenance_line(document), CAPTION, k.t.text_secondary)
+                    para(mut v, k, "provenance", provenance_line(document), CAPTION, k.stack.palette.muted_foreground)
                 }
-                .Unreadable => para(mut v, k, "error", "Le fichier MD n'est pas lisible.", BODY, k.t.destructive),
+                .Unreadable => para(mut v, k, "error", "Le fichier MD n'est pas lisible.", BODY, k.stack.palette.destructive),
                 .Reading => if view.md_present {
-                    para(mut v, k, "reading", "Lecture…", CAPTION, k.t.text_secondary)
+                    para(mut v, k, "reading", "Lecture…", CAPTION, k.stack.palette.muted_foreground)
                 } else {
-                    para(mut v, k, "none", "La synthèse reste à créer", ROW_TITLE, k.t.text)
+                    para(mut v, k, "none", "La synthèse reste à créer", ROW_TITLE, k.stack.palette.foreground)
                     let next = if view.has_vtt { "Le VTT présent sera utilisé sans retranscrire l'audio." }
                         else { "La synthèse pourra être créée lorsque le VTT sera disponible." }
-                    para(mut v, k, "next", next, CAPTION, k.t.text_secondary)
+                    para(mut v, k, "next", next, CAPTION, k.stack.palette.muted_foreground)
                 },
             }
         }
@@ -182,13 +181,13 @@ pub fn record_sheet(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Ki
             missing_mp3(mut v, k)
         }
         if view.document is .Read { document } && document.status == .Stale {
-            notice(mut v, k, "stale", "Cette synthèse utilise l'ancien VTT. Le MD précédent reste lisible jusqu'à son remplacement.", false, .None)
+            stack_ui.notice(mut v, k.stack, "stale", "Cette synthèse utilise l'ancien VTT. Le MD précédent reste lisible jusqu'à son remplacement.", .Neutral, { mut _v => })
         }
         tabs(s, mut v, k)
         match s.record.tab {
             .Synthesis => synthesis_tab(mut v, k, view, s.record.document_height),
             .Transcript => if view.has_vtt { transcript_tab(mut v, k, view, player) }
-                else { notice(mut v, k, "no-vtt", "La transcription n'est pas encore disponible.", false, .None) },
+                else { stack_ui.notice(mut v, k.stack, "no-vtt", "La transcription n'est pas encore disponible.", .Neutral, { mut _v => }) },
         }
     }
 }
@@ -201,7 +200,7 @@ pub fn record_menu(s: screens.Shown, mut v: ui.View<screens.Act>, view: screens.
     // Under its button, which stands in the middle of a bar that grows with its texts.
     let state = page_width(s, v.vw) - 104.0 - v.measure_text(view.duration, k.font(CAPTION)) - 6.0
     let badge = text_tall(mut v, k, view.presentation.badge, CAPTION_STRONG, std.num.max<f32>(state, 1.0))
-    let bar = std.num.max<f32>(k.line_box(TITLE_ITEM) + 2.0 + std.num.max<f32>(k.line_box(CAPTION), badge), TOUCH)
+    let bar = std.num.max<f32>(k.line_box(TITLE_ITEM) + 2.0 + std.num.max<f32>(k.line_box(CAPTION), badge), stack_ui.TOUCH_TARGET)
     menu(mut v, k, "menu", s.around.insets.top + 4.0 + bar / 2.0 + 20.0, [
         ("Supprimer partout", true, choose(.RequestDeletion { mode: .Everywhere, names: [name.clone()] })),
         ("Libérer l'espace", true, choose(.RequestDeletion { mode: .FreeSpace, names: [name.clone()] })),
@@ -216,6 +215,6 @@ pub fn cancel_dialog(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.
     let d = screens.Dialog { title: "$what ?", confirm: what, destructive: true }
     dialog(mut v, k, "cancel", d, .Record { msg: .Choose { ask: .CancelTranscription { name: view.name.clone() } } },
         .Record { msg: .ConfirmCancel { open: false } }) { mut v =>
-        para(mut v, k, "message", view.cancel_message, CAPTION, k.t.text_secondary)
+        para(mut v, k, "message", view.cancel_message, CAPTION, k.stack.palette.muted_foreground)
     }
 }

@@ -16,14 +16,14 @@ fn sample_controls(mut v: ui.View<screens.Act>, k: screens.Kit) {
     top_bar(mut v, k, "Stockage et Google Drive", .Back) { mut v => icon_button(mut v, k, "more", .More, "Plus d'actions", .Nothing) }
     row_of(mut v, "b1") { mut v =>
         button(mut v, k, "a", screens.Button { label: "Enregistrer" }, .Nothing)
-        button(mut v, k, "b", screens.Button { label: "Annuler", kind: .Secondary }, .Nothing)
-        button(mut v, k, "c", screens.Button { label: "Supprimer", kind: .Danger }, .Nothing)
+        button(mut v, k, "b", screens.Button { label: "Annuler", look: .Secondary }, .Nothing)
+        button(mut v, k, "c", screens.Button { label: "Supprimer", look: .Danger }, .Nothing)
     }
     row_of(mut v, "b2") { mut v =>
-        button(mut v, k, "a", screens.Button { label: "Envoyer", icon: .Some(.Upload), enabled: false }, .Nothing)
-        button(mut v, k, "b", screens.Button { label: "Tout", kind: .Secondary, shape: .Compact }, .Nothing)
-        long_button(mut v, k, "c", screens.Button { label: "Traiter", shape: .Bar }, .Nothing, .Nothing)
-        text_action(mut v, k, "d", "Relancer", .Nothing)
+        button(mut v, k, "a", screens.Button { label: "Envoyer", enabled: false }, .Nothing)
+        button(mut v, k, "b", screens.Button { label: "Tout", look: .Secondary, small: true }, .Nothing)
+        long_button(mut v, k, "c", screens.Button { label: "Traiter", small: true }, .Nothing, .Nothing)
+        button(mut v, k, "d", screens.Button { label: "Relancer", look: .Ghost, small: true }, .Nothing)
     }
     row_of(mut v, "pills") { mut v =>
         filter_pill(mut v, k, "a", "Tous", .Some(12u64), true, true, .Nothing)
@@ -37,18 +37,18 @@ fn sample_controls(mut v: ui.View<screens.Act>, k: screens.Kit) {
     fields.put(screens.FieldSetup { name: "Adresse", placeholder: "https://exemple.invalid" })
     fields.put(screens.FieldSetup { name: "Clé", value: "secret", keyboard: .Password })
     field(mut v, k, fields, "Adresse", 0.0) { mut _v => }
-    let shown = screens.Kit { focused: "Clé", ..screens.Kit.new(k.dark) }
-    field(mut v, shown, fields, "Clé", 16.0) { mut v => icon(mut v, "x", .Close, 16.0, k.t.text_secondary) }
+    let shown = screens.Kit { focused: "Clé", ..screens.Kit.new(k.stack.dark) }
+    field(mut v, shown, fields, "Clé", 16.0) { mut v => icon(mut v, "x", .Close, 16.0, k.stack.palette.muted_foreground) }
 }
 
 fn sample_rows(mut v: ui.View<screens.Act>, k: screens.Kit) {
     v.col("cards", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
         section(mut v, k, "s", "Réglages généraux") { mut v =>
             card(mut v, k, "c") { mut v =>
-                list_row(mut v, k, "r1", screens.ListRow { title: "Boîtier", subtitle: .Some("Associé"), tile: .Some(.Recorder) }, .Some(.Nothing)) { mut v => chevron(mut v, k) }
-                divider(mut v, k, "d1")
-                list_row(mut v, k, "r2", screens.ListRow { title: "Adresse", subtitle: .Some("AA:BB:CC:00:11:22"), mono: true }, .None) { mut v => row_icon(mut v, k, "i", .Copy) }
-                divider(mut v, k, "d2")
+                list_row(mut v, k, "r1", screens.ListRow { title: "Boîtier", subtitle: "Associé", tile: .Some(.Recorder) }, .Some(.Nothing)) { mut v => chevron(mut v, k) }
+                stack_ui.divider(mut v, k.stack, "d1")
+                list_row(mut v, k, "r2", screens.ListRow { title: "Adresse", subtitle: "AA:BB:CC:00:11:22" }, .None) { mut v => row_icon(mut v, k, "i", .Copy) }
+                stack_ui.divider(mut v, k.stack, "d2")
                 list_row(mut v, k, "r3", screens.ListRow { title: "Éteint", enabled: false }, .None) { mut v => chevron(mut v, k) }
             }
         }
@@ -57,24 +57,23 @@ fn sample_rows(mut v: ui.View<screens.Act>, k: screens.Kit) {
                 recording_row(mut v, k, "row", screens.RecordingRow { title: "Réunion d'essai", detail: "14:02 · 41 min · 12 Mo",
                     badge: "Sur Drive", steps: [(.Done, "a"), (.Done, "b"), (.Running, "c"), (.Todo, "d")] })
             }
-            divider(mut v, k, "d1")
+            stack_ui.divider(mut v, k.stack, "d1")
             swipe_row(mut v, k, "b", "Appel", 3u64, 90.0, .Nothing, .None, .None, .None) { mut v =>
                 recording_row(mut v, k, "row", screens.RecordingRow { title: "Appel", detail: "09:10 · 3 min", badge: "Erreur",
                     steps: [(.Error, "a"), (.Waiting, "b")], call: true })
             }
-            divider(mut v, k, "d2")
+            stack_ui.divider(mut v, k.stack, "d2")
             swipe_row(mut v, k, "c", "Note", 4u64, -90.0, .Nothing, .None, .None, .None) { mut v =>
                 recording_row(mut v, k, "row", screens.RecordingRow { title: "Note", detail: "08:00", badge: "Prêt", steps: [], selecting: true, checked: true })
             }
         }
-        notice(mut v, k, "n1", "Ton boîtier n'apparaît pas ? Vérifie qu'il est allumé et que DOWAY est fermée.", false, .None)
-        notice(mut v, k, "n2", "Bluetooth indisponible.", true, .Some(("Relancer", .Nothing)))
+        stack_ui.notice(mut v, k.stack, "n1", "Ton boîtier n'apparaît pas ? Vérifie qu'il est allumé et que DOWAY est fermée.", .Neutral, { mut _v => })
     }
     progress_bars(mut v, k, 380.0, .Some(model.Progress { kind: .Recovery, index: 1, total: 3, percent: 40 }),
         .Some(model.Progress { kind: .Send, index: 2, total: 2, percent: -1 }), .None, .None)
     row_of(mut v, "spin") { mut v =>
-        spinner(mut v, "a", 40.0, k.t.primary, -1)
-        spinner(mut v, "b", 14.0, k.t.text_secondary, -1)
+        spinner(mut v, "a", 40.0, k.stack.palette.primary, -1)
+        spinner(mut v, "b", 14.0, k.stack.palette.muted_foreground, -1)
         pull_disc(mut v, k, "r", 1.0, true)
     }
     row_of(mut v, "icons") { mut v =>
@@ -86,7 +85,7 @@ fn sample_rows(mut v: ui.View<screens.Act>, k: screens.Kit) {
                     for i in 0..12u64 {
                         let at = line * 12u64 + i
                         if at < 23u64 {
-                            v.col_ix(i, ui.Box { w: .Hug }) { mut v => icon(mut v, "i", all[at], 24.0, k.t.text) }
+                            v.col_ix(i, ui.Box { w: .Hug }) { mut v => icon(mut v, "i", all[at], 24.0, k.stack.palette.foreground) }
                         }
                     }
                 }
@@ -98,14 +97,14 @@ fn sample_rows(mut v: ui.View<screens.Act>, k: screens.Kit) {
 impl ui.App<screens.Act> for screens.Gallery {
     fn draw(g: screens.Gallery, mut v: ui.View<screens.Act>) {
         let k = screens.Kit.new(g.dark)
-        let back = v.style(ui.Style { bg: .Some(screens.color(k.t.background)) })
+        let back = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.background)) })
         v.stack("g", ui.Box { h: .Fill, style: back }) { mut v =>
             v.col("body", ui.Box { gap: 10.0 }) { mut v =>
                 if g.page == 0u64 { sample_controls(mut v, k) } else { sample_rows(mut v, k) }
             }
             if g.page == 2u64 {
                 dialog(mut v, k, "dlg", screens.Dialog { title: "Envoyer sur Drive", confirm: "Envoyer" }, .Nothing, .Nothing) { mut v =>
-                    para(mut v, k, "t", "3 enregistrement(s)", BODY, k.t.text)
+                    para(mut v, k, "t", "3 enregistrement(s)", BODY, k.stack.palette.foreground)
                     check_row(mut v, k, "c", "VTT", true, .Nothing)
                 }
                 v.col("foot", ui.Box { h: .Fill, justify: .End }) { mut v => snackbar(mut v, k, "Fichiers envoyés") }
@@ -113,7 +112,7 @@ impl ui.App<screens.Act> for screens.Gallery {
             if g.page == 3u64 {
                 menu(mut v, k, "menu", 60.0, [("Supprimer partout", true, .Nothing), ("Refaire le MD", false, .Nothing)], .Nothing)
                 sheet(mut v, k, "sheet", 0.0, .Nothing) { mut v =>
-                    para(mut v, k, "t", "Recherche du boîtier", TITLE_MODAL, k.t.text, true)
+                    para(mut v, k, "t", "Recherche du boîtier", TITLE_MODAL, k.stack.palette.foreground, true)
                     gap(mut v, "g", 0.0, 24.0)
                 }
             }

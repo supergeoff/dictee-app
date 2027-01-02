@@ -19,14 +19,15 @@ fn opened(move model: screens.Model) -> screens.Screen needs { ui.WindowHost } {
     s
 }
 
-/// The centre of the first node of this name in the last frame.
+/// The centre of the first node of this name, or of this state, in the last frame.
 fn find(s: screens.Screen, wanted: str) -> Option<(i32, i32)> {
     let nodes: Vec<ui.engine.A11yNode> = []
     ui.ios.visible(s.surface.inner.window, mut nodes)
     let bytes = s.surface.inner.window.a11y.curr.name_bytes()
     for n in nodes {
-        let at = n.label_at.to_u64()
-        if bytes[at..at + n.label_len.to_u64()] == std.bytes.of_str(wanted).view_of() {
+        let (name, state) = (n.label_at.to_u64(), n.value_at.to_u64())
+        let text = std.bytes.of_str(wanted).view_of()
+        if bytes[name..name + n.label_len.to_u64()] == text || bytes[state..state + n.value_len.to_u64()] == text {
             return .Some(((((n.x + n.w / 2.0) * 16.0).to_i32()), (((n.y + n.h / 2.0) * 16.0).to_i32())))
         }
     }

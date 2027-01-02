@@ -73,7 +73,7 @@ test "the button of the settings keeps 48 dp whatever the name of the device" {
         s.show(move m)
         enlarged(mut s, 2.0, SEC)
         let n = nodes_of(s, "Réglages")[0u64]
-        assert n.w >= TOUCH && n.h >= TOUCH && n.x >= 0.0 && n.x + n.w <= 320.5
+        assert n.w >= stack_ui.TOUCH_TARGET && n.h >= stack_ui.TOUCH_TARGET && n.x >= 0.0 && n.x + n.w <= 320.5
     }
 }
 
@@ -84,7 +84,7 @@ test "the text of a button goes on to a second line" {
         sized(mut s, 320, 6000, 20u64 * SEC)
         enlarged(mut s, 2.0, 30u64 * SEC)
         let n = nodes_of(s, "Rétablir le prompt par défaut")[0u64]
-        assert n.h > TOUCH && n.x >= 0.0 && n.x + n.w <= 320.5
+        assert n.h > stack_ui.TOUCH_TARGET && n.x >= 0.0 && n.x + n.w <= 320.5
     }
 }
 
@@ -119,19 +119,19 @@ test "what is touched is 48 dp high at least" {
     provide { ui.WindowHost } {
         let list = opened(full())
         for name in ["Réglages", "Tout", "Boîtier", "Téléphone", "Drive"] {
-            assert ("$name", nodes_of(list, name)[0u64].h >= TOUCH) == ("$name", true)
+            assert ("$name", nodes_of(list, name)[0u64].h >= stack_ui.TOUCH_TARGET) == ("$name", true)
         }
-        assert nodes_of(list, "MECHEN essai")[0u64].h >= TOUCH
+        assert nodes_of(list, "MECHEN essai")[0u64].h >= stack_ui.TOUCH_TARGET
         let settings = on_page(configured(), [])
-        for name in ["Clair", "Sombre", "Système"] { assert nodes_of(settings, name)[0u64].h >= TOUCH }
+        for name in ["Clair", "Sombre", "Système"] { assert nodes_of(settings, name)[0u64].h >= stack_ui.TOUCH_TARGET }
         let sheet = open_sheet(sheet_model(), ready_view())
         for name in ["Lecture", "Position de lecture"] { for n in nodes_of(sheet, name) { assert n.h == 48.0 } }
         let glossary = on_page(configured(), ["Transcription"])
-        assert nodes_of(glossary, "Retirer Alpha")[0u64].h >= TOUCH
+        assert nodes_of(glossary, "Retirer Alpha")[0u64].h >= stack_ui.TOUCH_TARGET
         let voices = speakers_open()
         for name in ["Écouter un extrait de Speaker 1", "Effacer le nom de Speaker 1"] {
             let n = nodes_of(voices, name)[0u64]
-            assert ("$name", n.w >= TOUCH && n.h >= TOUCH) == ("$name", true)
+            assert ("$name", n.w >= stack_ui.TOUCH_TARGET && n.h >= stack_ui.TOUCH_TARGET) == ("$name", true)
         }
     }
 }

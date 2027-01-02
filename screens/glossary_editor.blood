@@ -6,10 +6,10 @@ fn glossary_editor(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit
     let enabled = draft.initialized && !draft.saving
     let entries = work.glossary_entries(draft.glossary)
     v.col("glossary", ui.Box { gap: 8.0 }) { mut v =>
-        para(mut v, k, "title", "Glossaire complémentaire", LABEL, k.t.text)
+        para(mut v, k, "title", "Glossaire complémentaire", LABEL, k.stack.palette.foreground)
         caption(mut v, k, "help", "Ajoute un terme par ligne, par exemple : Terme (souvent entendu : a, b). Ce vocabulaire complète le glossaire du serveur s’il en possède un, sinon il sert d’indice de vocabulaire.")
         form_field(mut v, k, s.fields, TERM_FIELD, draft.initialized, page_width(s, v.width()) - 32.0)
-        button(mut v, k, "add", screens.Button { label: "Ajouter", kind: .Secondary,
+        button(mut v, k, "add", screens.Button { label: "Ajouter", look: .Secondary,
             enabled: enabled && !model.is_blank(draft.glossary_input) }, .Settings { msg: .AddTerm })
         bubbles(mut v, k, entries, enabled)
         caption(mut v, k, "count", work.glossary_counter(draft.glossary))
@@ -35,17 +35,17 @@ priv fn bubbles(mut v: ui.View<screens.Act>, k: screens.Kit, entries: Vec<str>, 
     let room = v.width() - 32.0 - k.insets.left - k.insets.right
     let widths = [std.num.min<f32>(v.measure_text(e, font) + BUBBLE_CHROME + BUBBLE_GUARD, BUBBLE_MAX) for e in entries]
     wrapped(mut v, "bubbles", ui.Box { gap: 8.0 }, widths.view_of(), room) { mut v, i =>
-        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.secondary)), radius: RADIUS })
+        let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.button_secondary_bg)), radius: stack_ui.RADIUS_MD })
         v.row("bubble$i", ui.Box { w: .Fixed { pt: widths[i] }, align: .Center, style }) { mut v =>
             v.col("text", ui.Box { pad: ui.Insets { left: 12.0, right: 0.0, top: 8.0, bottom: 8.0 } }) { mut v =>
-                para(mut v, k, "value", entries[i], BODY_SM, k.t.text)
+                para(mut v, k, "value", entries[i], BODY_SM, k.stack.palette.foreground)
             }
             let owner = v.scope_id().child("remove")
-            let look = v.style(k.pressable(owner, k.t.secondary, ui.Style { radius: RADIUS }))
-            v.row("remove", ui.Box { w: .Fixed { pt: TOUCH }, h: .Hug, min_h: TOUCH, align: .Center,
+            let look = v.style(k.ringed(owner, ui.Style { radius: stack_ui.RADIUS_MD }))
+            v.row("remove", ui.Box { w: .Fixed { pt: stack_ui.TOUCH_TARGET }, h: .Hug, min_h: stack_ui.TOUCH_TARGET, align: .Center,
                 justify: .Center }) { mut v =>
                 v.col("face", ui.Box { w: .Hug, pad: ui.Insets.all(12.0), style: look }) { mut v =>
-                    label(mut v, k, "cross", "×", BODY, k.t.text_secondary)
+                    label(mut v, k, "cross", "×", BODY, k.stack.palette.muted_foreground)
                     v.decorative()
                 }
             }

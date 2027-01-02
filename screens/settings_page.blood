@@ -280,7 +280,7 @@ priv fn settings_home(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.
         card(mut v, k, "rubrics") { mut v =>
             let pages: [screens.Page; 4] = [.BoxSettings, .StorageSettings, .TranscriptionSettings, .SynthesisSettings]
             for i in 0..pages.len() {
-                if i > 0 { divider(mut v, k, "line$i") }
+                if i > 0 { stack_ui.divider(mut v, k.stack, "line$i") }
                 list_row(mut v, k, "rubric$i", screens.ListRow { title: screens.page_title(pages[i]) },
                     .Some(.Open { from: visit, page: pages[i], name: "" })) { mut v => chevron(mut v, k) }
             }
@@ -290,9 +290,9 @@ priv fn settings_home(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.
             card(mut v, k, "card") { mut v =>
                 list_row(mut v, k, "journal", screens.ListRow { title: "Journal" },
                     .Some(.Open { from: visit, page: .Journal, name: "" })) { mut v => chevron(mut v, k) }
-                divider(mut v, k, "line")
-                list_row(mut v, k, "version", screens.ListRow { title: "Version", weight: .Some(400) }, .None) { mut v =>
-                    label(mut v, k, "value", s.model.version, MONO, k.t.text_secondary)
+                stack_ui.divider(mut v, k.stack, "line")
+                list_row(mut v, k, "version", screens.ListRow { title: "Version" }, .None) { mut v =>
+                    label(mut v, k, "value", s.model.version, MONO, k.stack.palette.muted_foreground)
                 }
             }
         }

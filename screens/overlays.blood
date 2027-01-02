@@ -3,7 +3,7 @@ namespace screens
 
 /// The dimmed veil; `close` is what a tap on it asks for. `alone`, it is what hides the page from a screen reader.
 priv fn veil(mut v: ui.View<screens.Act>, ink: u32, key: str, move close: Option<screens.Act>, alone: bool) {
-    let style = v.style(ui.Style { bg: .Some(screens.color(ink)), overlay: true, blocks_input: alone,
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(ink)), overlay: true, blocks_input: alone,
         fade_enter: true, fade_exit: true })
     v.rect(key, ui.Box { h: .Fill, style })
     if move close is .Some(msg) { v.on_click(msg) }
@@ -22,9 +22,6 @@ pub struct Dialog {
 /// 320 dp, or the window when it is narrower.
 priv fn dialog_width(v: ui.View<screens.Act>) -> f32 { std.num.min<f32>(320.0, v.vw) }
 
-/// The dim of the dialogs: black at 0.6 over the whole window.
-const DIM: u32 = 0x99000000u32
-
 /// The width of the content of a dialog, between its margins of 24 dp.
 fn dialog_room(v: ui.View<screens.Act>) -> f32 { dialog_width(v) - 48.0 }
 
@@ -35,15 +32,15 @@ priv fn dialog_buttons(mut v: ui.View<screens.Act>, font: ui.Font, confirm: str)
 
 /// Whether the two buttons go one above the other.
 priv fn dialog_stacked(mut v: ui.View<screens.Act>, k: screens.Kit, d: screens.Dialog) -> bool {
-    dialog_buttons(mut v, k.font(CONTROL), d.confirm) > dialog_room(v)
+    dialog_buttons(mut v, k.stack.texts.button, d.confirm) > dialog_room(v)
 }
 
 /// The two buttons at the right, or one above the other when they do not fit, the confirmation first.
 priv fn dialog_actions(mut v: ui.View<screens.Act>, k: screens.Kit, d: screens.Dialog, move confirm: screens.Act, move dismiss: screens.Act) {
     let stacked = dialog_stacked(mut v, k, d)
-    let kind: screens.ButtonKind = if d.destructive { .Danger } else { .Primary }
-    let yes = screens.Button { label: d.confirm.clone(), kind, enabled: d.confirm_enabled, raised: true }
-    let no = screens.Button { label: "Annuler", kind: .Secondary, enabled: d.dismiss_enabled, raised: true }
+    let look: stack_ui.Look = if d.destructive { .Danger } else { .Primary }
+    let yes = screens.Button { label: d.confirm.clone(), look, enabled: d.confirm_enabled }
+    let no = screens.Button { label: "Annuler", look: .Secondary, enabled: d.dismiss_enabled }
     if stacked {
         v.col("actions", ui.Box { gap: STACK_GAP, align: .End }) { mut v =>
             button(mut v, k, "confirm", yes, confirm)
@@ -74,7 +71,7 @@ pub fn dialog(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, d: screens.
     let room = std.num.max<f32>(v.vh - k.insets.top - k.insets.bottom - 48.0, 1.0)
     let close: Option<screens.Act> = if d.dismiss_enabled { .Some(dismiss.clone()) } else { .None }
     // Beside the window and not in it: `ui` fades in only what comes under a node that was already there.
-    veil(mut v, DIM, "$key-veil", .None, true)
+    veil(mut v, k.stack.palette.overlay, "$key-veil", .None, true)
     // A tap closes. It tells a reader nothing, which has "Annuler". `ui` still stops Tab on it, where no key acts.
     v.decorative()
     if move close is .Some(msg) {
@@ -85,11 +82,11 @@ pub fn dialog(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, d: screens.
         } })
     }
     v.col(key, ui.Box { h: .Fill, align: .Center, justify: .Center, pad: k.insets }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: RADIUS_CARD, overlay: true,
+        let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)), radius: stack_ui.RADIUS_XL, overlay: true,
             blocks_input: true, fade_enter: true, fade_exit: true, animate: true })
         v.col("window", ui.Box { w: .Fixed { pt: width }, style }) { mut v =>
             v.scroll("all", ui.Box { h: .Hug, max_h: room, pad: ui.Insets.all(24.0) }) { mut v =>
-                para(mut v, k, "title", d.title, TITLE_MODAL, k.t.text)
+                para(mut v, k, "title", d.title, TITLE_MODAL, k.stack.palette.foreground)
                 gap(mut v, "under-title", 0.0, 16.0)
                 if d.content {
                     v.col("content", ui.Box { gap: 8.0 }) { mut v => body(mut v) }
@@ -116,18 +113,18 @@ pub fn menu(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, top: f32, ite
         v.rect("outside", ui.Box { h: .Fill, style: clear })
         v.on_click(close.clone())
         v.row("at", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: std.num.max<f32>(top, 48.0), right: std.num.max<f32>(k.insets.right, 8.0), bottom: 0.0 } }) { mut v =>
-            let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: RADIUS_ELEMENT, border_w: 1.0,
-                border: .Some(screens.color(k.t.border)), overlay: true, blocks_input: true, shadow_blur: RAISED_BLUR,
+            let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)), radius: stack_ui.RADIUS_LG, border_w: 1.0,
+                border: .Some(k.on_card(k.stack.palette.border)), overlay: true, blocks_input: true, shadow_blur: RAISED_BLUR,
                 shadow_dy: RAISED_DY, shadow_alpha: RAISED_ALPHA, fade_enter: true, fade_exit: true, animate: true })
             v.col("menu", ui.Box { w: .Fixed { pt: width }, pad: ui.Insets { left: 0.0, right: 0.0, top: 8.0, bottom: 8.0 }, style }) { mut v =>
                 for i in 0..items.len() {
                     let (name, enabled, msg) = items[i].clone()
                     // 0.38 is the one of Material.
                     let item = v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.38 },
-                        pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) })
-                    v.row_ix(i, ui.Box { min_h: TOUCH, align: .Center,
+                        pressed_bg: .Some(stack_ui.color(k.stack.palette.accent)) })
+                    v.row_ix(i, ui.Box { min_h: stack_ui.TOUCH_TARGET, align: .Center,
                         pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 0.0 }, style: item }) { mut v =>
-                        para(mut v, k, "label", name, ROW_TITLE, k.t.text)
+                        para(mut v, k, "label", name, ROW_TITLE, k.stack.palette.foreground)
                         v.decorative()
                     }
                     if enabled {
@@ -143,7 +140,7 @@ pub fn menu(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, top: f32, ite
     }
 }
 
-/// `BottomSheetDefaults.SheetMaxWidth` of Material 3.
+/// The widest sheet of Material 3.
 const SHEET_MAX: f32 = 640.0
 
 const SHEET_GRIP: str = "Poignée de déplacement"
@@ -154,16 +151,16 @@ pub fn sheet(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, bottom: f32,
     // The whole is what hides the page from a screen reader, so that the veil is told with the sheet.
     let whole = v.style(ui.Style { overlay: true, blocks_input: true })
     v.stack(key, ui.Box { h: .Fill, style: whole }) { mut v =>
-        veil(mut v, k.t.overlay, "veil", .Some(close.clone()), false)
+        veil(mut v, k.stack.palette.overlay, "veil", .Some(close.clone()), false)
         v.describe_label("Fermer la feuille")
         v.col("place", ui.Box { h: .Fill, justify: .End, align: .Center,
             pad: ui.Insets { left: k.insets.left, right: k.insets.right, top: 0.0, bottom: 0.0 } }) { mut v =>
-            let radii = ui.CornerRadii { tl: RADIUS_CARD, tr: RADIUS_CARD, br: 0.0, bl: 0.0 }
-            let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radii: .Some(radii), overlay: true,
+            let radii = ui.CornerRadii { tl: stack_ui.RADIUS_XL, tr: stack_ui.RADIUS_XL, br: 0.0, bl: 0.0 }
+            let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)), radii: .Some(radii), overlay: true,
                 blocks_input: true, animate: true, enter_dy: 320.0, fade_exit: true })
             v.col("sheet", ui.Box { max_w: SHEET_MAX, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom }, style }) { mut v =>
-                v.row("grip", ui.Box { h: .Fixed { pt: TOUCH }, align: .Center, justify: .Center }) { mut v =>
-                    let bar = v.style(ui.Style { bg: .Some(screens.color(k.t.text_secondary)), radius: 2.0 })
+                v.row("grip", ui.Box { h: .Fixed { pt: stack_ui.TOUCH_TARGET }, align: .Center, justify: .Center }) { mut v =>
+                    let bar = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.muted_foreground)), radius: 2.0 })
                     v.row("hold", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fill, align: .Center }) { mut v =>
                         v.rect("handle", ui.Box { h: .Fixed { pt: 4.0 }, style: bar })
                     }
@@ -179,17 +176,14 @@ pub fn sheet(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, bottom: f32,
     }
 }
 
-/// The text of a snackbar of Material, left as it is.
-priv const SNACKBAR: screens.Type = screens.Type { sp: 14.0, line: 20.0 / 14.0, weight: 400u16, tracking: 0.25 / 14.0, system: true }
-
-/// The widest bar of Material: its `ContainerMaxWidth` of 600 dp and the margins around its text.
+/// The widest bar of Material: 600 dp and the margins around its text.
 priv const SNACKBAR_MAX: f32 = 624.0
 
 /// The bar of a message, where it is declared: 48 dp for one line, more with its lines.
 pub fn snackbar_bar(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str) {
-    let style = v.style(ui.Style { bg: .Some(screens.color(k.t.notice)), radius: 4.0, overlay: true })
-    v.col(key, ui.Box { max_w: SNACKBAR_MAX, min_h: TOUCH, justify: .Center, pad: ui.Insets.xy(16.0, 14.0), style }) { mut v =>
-        para(mut v, k, "text", content, SNACKBAR, k.t.on_notice)
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.primary)), radius: 4.0, overlay: true })
+    v.col(key, ui.Box { max_w: SNACKBAR_MAX, min_h: stack_ui.TOUCH_TARGET, justify: .Center, pad: ui.Insets.xy(16.0, 14.0), style }) { mut v =>
+        para(mut v, k, "text", content, BODY_SM, k.stack.palette.primary_foreground)
     }
     v.describe_live_polite()
     // The French word for an alert.

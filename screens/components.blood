@@ -1,10 +1,10 @@
-/// Texts, buttons, badges, header, bars and notices. Each one draws values and sends a Msg.
+/// Texts, buttons, header and bars. Each one draws values and sends a Msg.
 namespace screens
 
 /// The style of a text; `center` centres its lines.
 pub fn text_style(mut v: ui.View<screens.Act>, k: screens.Kit, s: screens.Type, ink: u32, center: bool = false) -> ui.StyleId {
     let align: ui.TextAlign = if center { .Center } else { .Left }
-    v.style(ui.Style { color: .Some(screens.color(ink)), font: k.font(s), text_align: .Some(align) })
+    v.style(ui.Style { color: .Some(stack_ui.color(ink)), font: k.font(s), text_align: .Some(align) })
 }
 
 /// Marks the last node as a text: Android gets the name of a node that tells its
@@ -39,8 +39,7 @@ fn short_label(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: s
 
 /// A text that wraps in the width of its container.
 pub fn para(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, s: screens.Type, ink: u32, center: bool = false) {
-    let style = text_style(mut v, k, s, ink, center)
-    v.text_box(key, content, .Fill, .Hug, style)
+    stack_ui.paragraph(mut v, key, content, k.font(s), ink, center)
     as_text(mut v)
 }
 
@@ -66,108 +65,54 @@ fn underline(mut v: ui.View<screens.Act>, k: screens.Kit, s: screens.Type, ink: 
     // From the baseline of the face: a ninth of the size under it, an eighteenth thick.
     let above = size * (if s.mono { 1.02 } else { 0.95 } + 1.0 / 9.0)
     v.col("under", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: above, bottom: 0.0 } }) { mut v =>
-        let line = v.style(ui.Style { bg: .Some(screens.color(ink)) })
+        let line = v.style(ui.Style { bg: .Some(stack_ui.color(ink)) })
         v.rect("underline", ui.Box { h: .Fixed { pt: size / 18.0 }, style: line })
     }
 }
 
-@derive(Copy, Eq)
-pub enum ButtonKind { Primary, Secondary, Danger }
-
-@derive(Copy, Eq)
-pub enum ButtonShape {
-    /// 44 dp, 18 dp of side padding.
-    Normal,
-    /// 36 dp in a touch target of 48 dp.
-    Compact,
-    /// The collective bar: 44 dp, 4 dp of side padding.
-    Bar,
-}
-
 pub struct Button {
     pub label: str
-    pub kind: screens.ButtonKind = .Primary
-    pub shape: screens.ButtonShape = .Normal
-    pub icon: Option<screens.Icon> = .None
+    pub look: stack_ui.Look = .Primary
+    /// 36 dp in a touch target of 48 dp, and not 44.
+    pub small: bool = false
     pub enabled: bool = true
-    /// On a card, a dialog or a bar: its ground when it is disabled.
-    pub raised: bool = false
     pub fill: bool = false
-    pub mono: bool = false
-    /// Announces the long action "Choisir les formats".
-    pub long: bool = false
 }
 
-pub fn button_colors(t: screens.Theme, kind: screens.ButtonKind) -> (u32, u32, u32) {
-    match kind {
-        .Primary => (t.primary, t.primary_pressed, t.on_primary),
-        .Secondary => (t.secondary, t.secondary_pressed, t.text),
-        .Danger => (t.destructive_surface, t.destructive_pressed, t.destructive),
-    }
-}
-
-/// The face of a button, without its action: the caller adds `on_click` or a gesture to the group `key`.
-priv fn button_face(mut v: ui.View<screens.Act>, k: screens.Kit, b: screens.Button, id: u64, owner: ui.Id) {
-    let k = if b.enabled { k.clone() } else { k.dimmed(if b.raised { k.t.surface } else { k.t.background }, DISABLED_ALPHA) }
-    let (bg, pressed, ink) = button_colors(k.t, b.kind)
-    let compact = b.shape is .Compact
-    let height = if compact { BUTTON_COMPACT } else { BUTTON_HEIGHT }
-    let side: f32 = match b.shape { .Normal => 18.0, .Compact => 14.0, .Bar => 4.0 }
-    let small = !(b.shape is .Normal)
-    let style = v.style(k.ringed(owner, ui.Style {
-        bg: .Some(screens.color(bg)), pressed_bg: .Some(screens.color(pressed)), radius: RADIUS,
-        scale: if k.pressed == id { k.scale } else { 1.0 },
-    }))
-    let width: ui.Sizing = if b.fill { .Fill } else { .Hug }
-    let edge: f32 = match b.shape { .Normal => 10.0, .Compact => 6.0, .Bar => 8.0 }
-    v.row("face", ui.Box { w: width, h: .Hug, min_h: height, gap: 8.0, align: .Center, justify: .Center,
-        pad: ui.Insets { left: side, right: side, top: edge, bottom: edge }, style }) { mut v =>
-        if b.icon is .Some(i) { icon(mut v, "icon", i, 18.0, ink) }
-        let type_ = if b.mono { MONO } else if small { CONTROL_SM } else { CONTROL }
-        // The button names itself: its text is not told twice, and wraps when it lacks room.
-        v.col("text", ui.Box { w: .Hug }) { mut v =>
-            label(mut v, k, "label", b.label, type_, ink)
-            v.decorative()
-        }
-    }
-}
-
-/// A button; `msg` is sent on a tap, and none when it is disabled.
+/// A button of Stack UI on a card or the page; `msg` is sent on a tap, and none when it is disabled.
 pub fn button(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, b: screens.Button, move msg: screens.Act) {
     let width: ui.Sizing = if b.fill { .Fill } else { .Hug }
-    let id = control_id(key, b.label)
-    let owner = v.scope_id().child(key)
-    v.col(key, ui.Box { w: width, min_h: TOUCH, justify: .Center }) { mut v =>
-        button_face(mut v, k, b, id, owner)
+    let style = v.style(k.ringed(v.scope_id().child(key), ui.Style { radius: stack_ui.RADIUS_MD }))
+    v.col(key, ui.Box { w: width, style }) { mut v =>
+        stack_ui.button(mut v, k.stack, "face", b.label, b.look, .Nothing, if b.small { .Small } else { .Normal }, width, b.enabled)
+        only_shown(mut v)
     }
     if !b.enabled {
         told_disabled(mut v, b.label)
         return
     }
-    touch(mut v, id, msg, .None)
+    v.on_click(msg)
     named(mut v, b.label)
+}
+
+/// Leaves the last control of Stack UI to be drawn alone: its text is a second stop for TalkBack, so what is around it
+/// takes the finger, the keyboard and the name.
+fn only_shown(mut v: ui.View<screens.Act>) {
+    v.decorative()
+    v.describe(ui.DISABLED, "")
 }
 
 /// A button that also takes a long press.
 pub fn long_button(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, b: screens.Button, move tap: screens.Act, move long: screens.Act) {
-    let id = control_id(key, b.label)
-    let owner = v.scope_id().child(key)
-    v.col(key, ui.Box { w: if b.fill { .Fill } else { .Hug }, min_h: TOUCH, justify: .Center }) { mut v =>
-        button_face(mut v, k, b, id, owner)
-    }
-    if !b.enabled {
-        told_disabled(mut v, b.label)
-        return
-    }
-    touch(mut v, id, tap, .Some(long), HOLD_FORMATS)
-    named(mut v, b.label)
+    button(mut v, k, key, b, tap.clone())
+    if b.enabled { touch(mut v, control_id(key, b.label), tap, .Some(long), .None, HOLD_FORMATS) }
 }
 
 /// A 48 dp square button holding a 20 dp icon.
 pub fn icon_button(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, which: screens.Icon, what: str, move msg: screens.Act) {
-    let style = v.style(k.pressable(v.scope_id().child(key), 0u32, ui.Style { radius: RADIUS, pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) }))
-    v.row(key, ui.Box { w: .Fixed { pt: TOUCH }, h: .Fixed { pt: TOUCH }, align: .Center, justify: .Center, style }) { mut v =>
-        icon(mut v, "icon", which, 20.0, k.t.text)
+    let style = v.style(k.ringed(v.scope_id().child(key), ui.Style { radius: stack_ui.RADIUS_MD, pressed_bg: .Some(stack_ui.color(k.stack.palette.accent)) }))
+    v.row(key, ui.Box { w: .Fixed { pt: stack_ui.TOUCH_TARGET }, h: .Fixed { pt: stack_ui.TOUCH_TARGET }, align: .Center, justify: .Center, style }) { mut v =>
+        icon(mut v, "icon", which, 20.0, k.stack.palette.foreground)
     }
     v.on_click(msg)
     v.describe_label(what)
@@ -175,36 +120,10 @@ pub fn icon_button(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, which:
 
 /// The 36 dp muted tile of an 18 dp icon, without description.
 pub fn icon_tile(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, which: screens.Icon, ink: u32) {
-    let style = v.style(ui.Style { bg: .Some(screens.color(k.t.muted)), radius: RADIUS })
-    v.row(key, ui.Box { w: .Fixed { pt: ICON_TILE }, h: .Fixed { pt: ICON_TILE }, align: .Center, justify: .Center, style }) { mut v =>
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.muted)), radius: stack_ui.RADIUS_MD })
+    v.row(key, ui.Box { w: .Fixed { pt: stack_ui.ICON_TILE_SIZE }, h: .Fixed { pt: stack_ui.ICON_TILE_SIZE }, align: .Center, justify: .Center, style }) { mut v =>
         icon(mut v, "icon", which, 18.0, ink)
     }
-}
-
-@derive(Copy, Eq)
-pub enum Tone { Neutral, Success, Warning, Destructive }
-
-pub fn tone_colors(t: screens.Theme, tone: screens.Tone) -> (u32, u32) {
-    match tone {
-        .Neutral => (t.muted, t.text_secondary),
-        .Success => (t.success_surface, t.success),
-        .Warning => (t.warning_surface, t.warning),
-        .Destructive => (t.destructive_surface, t.destructive),
-    }
-}
-
-priv fn pill_box(mut v: ui.View<screens.Act>, k: screens.Kit, tone: screens.Tone) -> ui.Box {
-    let (bg, _) = tone_colors(k.t, tone)
-    let style = v.style(ui.Style { bg: .Some(screens.color(bg)), radius: RADIUS_PILL })
-    ui.Box { w: .Hug, min_h: BADGE_HEIGHT, gap: 6.0, align: .Center,
-        pad: ui.Insets { left: 10.0, right: 10.0, top: 3.0, bottom: 3.0 }, style }
-}
-
-priv fn pressable_pill(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, box: ui.Box, tone: screens.Tone) -> ui.Box {
-    let (bg, ink) = tone_colors(k.t, tone)
-    let style = v.style(k.pressable(v.scope_id().child(key), bg,
-        ui.Style { bg: .Some(screens.color(bg)), radius: RADIUS_PILL, pressed_bg: .Some(screens.color(screens.faded(ink, 0.24))) }))
-    ui.Box { style, ..box }
 }
 
 priv const NO_BOX: str = "Aucun boîtier"
@@ -212,16 +131,20 @@ priv const NO_BOX: str = "Aucun boîtier"
 /// The pill of the box: its name, or "Aucun boîtier"; a tap only when a name exists. A long name is cut.
 pub fn device_pill(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, link: model.LinkStatus, name: Option<str>, move tap: screens.Act) {
     let connected = link is .Connected
-    let tone: screens.Tone = if connected { .Success } else { .Neutral }
-    let (_, ink) = tone_colors(k.t, tone)
+    let p = k.stack.palette
+    let (surface, ink) = if connected { (p.success_surface, p.success) } else { (p.muted, p.muted_foreground) }
     let text = if name is .Some(n) { n } else { NO_BOX }
-    let box = pill_box(mut v, k, tone)
-    let box = if name is .Some(_) { pressable_pill(mut v, k, key, box, tone) } else { box }
+    let bg = stack_ui.over(surface, p.background)
+    let look = ui.Style { bg: .Some(stack_ui.color(bg)), radius: stack_ui.RADIUS_PILL }
+    let style = v.style(if name is .Some(_) {
+        k.ringed(v.scope_id().child(key), ui.Style { pressed_bg: .Some(stack_ui.color(stack_ui.over(faded(ink, 0.24), bg))), ..look })
+    } else { look })
+    let box = ui.Box { w: .Hug, min_h: stack_ui.BADGE_HEIGHT, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 3.0), style }
     // A pill in a target of 48 dp.
-    v.col(key, ui.Box { w: .Hug, min_h: if name is .Some(_) { TOUCH } else { 0.0 }, justify: .Center }) { mut v =>
+    v.col(key, ui.Box { w: .Hug, min_h: if name is .Some(_) { stack_ui.TOUCH_TARGET } else { 0.0 }, justify: .Center }) { mut v =>
         v.row("face", box) { mut v =>
-            let dot = v.style(if connected { ui.Style { bg: .Some(screens.color(ink)), radius: 4.0 } }
-                else { ui.Style { border: .Some(screens.color(ink)), border_w: 1.5, radius: 4.0 } })
+            let dot = v.style(if connected { ui.Style { bg: .Some(stack_ui.color(ink)), radius: 4.0 } }
+                else { ui.Style { border: .Some(stack_ui.color(ink)), border_w: 1.5, radius: 4.0 } })
             v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
             short_label(mut v, k, "label", text, CAPTION_STRONG, ink)
             // A pill that is a control carries the name itself.
@@ -239,7 +162,7 @@ pub fn device_pill(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, link: 
 pub fn header(mut v: ui.View<screens.Act>, k: screens.Kit, link: model.LinkStatus, name: Option<str>, move pill: screens.Act, move settings: screens.Act) {
     v.row("header", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 16.0, top: 12.0, right: 8.0, bottom: 12.0 } }) { mut v =>
         brand(mut v, "brand", k)
-        label(mut v, k, "wordmark", "DICTÉE", WORDMARK, k.t.text)
+        label(mut v, k, "wordmark", "DICTÉE", WORDMARK, k.stack.palette.foreground)
         v.row("device", ui.Box { w: .Fill, justify: .End }) { mut v => device_pill(mut v, k, "pill", link, name, pill) }
         icon_button(mut v, k, "settings", .Settings, "Réglages", settings)
     }
@@ -250,7 +173,7 @@ pub fn top_bar(mut v: ui.View<screens.Act>, k: screens.Kit, title: str, move bac
     v.row("bar", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 10.0 } }) { mut v =>
         icon_button(mut v, k, "back", .Back, "Retour", back)
         v.col("title", ui.Box {}) { mut v =>
-            let style = text_style(mut v, k, TITLE_SECTION, k.t.text)
+            let style = text_style(mut v, k, TITLE_SECTION, k.stack.palette.foreground)
             v.text_box("text", title, .Fill, .Fixed { pt: k.line_box(TITLE_SECTION) }, style)
             as_text(mut v)
         }
@@ -258,10 +181,10 @@ pub fn top_bar(mut v: ui.View<screens.Act>, k: screens.Kit, title: str, move bac
     }
 }
 
-/// An uppercase overline, on as many lines as it needs; `tall` is its height where a list counts on it.
+/// The title of a group, in capitals, on as many lines as it needs; `tall` is its height where a list counts on it.
 pub fn section_title(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str, tall: f32 = 0.0) {
-    v.row(key, ui.Box { h: if tall > 0.0 { .Fixed { pt: tall } } else { .Hug }, pad: ui.Insets { left: 4.0, right: 4.0, top: 0.0, bottom: 0.0 } }) { mut v =>
-        para(mut v, k, "text", upper_fr(title), OVERLINE, k.t.text_secondary)
+    v.col(key, ui.Box { h: if tall > 0.0 { .Fixed { pt: tall } } else { .Hug } }) { mut v =>
+        stack_ui.group_title(mut v, k.stack, "text", upper_fr(title))
     }
 }
 
@@ -275,26 +198,4 @@ pub fn upper_fr(s: str) -> str {
         std.text.push_scalar(mut out, up)
     }
     out
-}
-
-/// A notice on the full width, neutral or destructive, with an optional action.
-pub fn notice(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, destructive: bool, move action: Option<(str, screens.Act)>) {
-    let bg = if destructive { k.t.destructive_surface } else { k.t.muted }
-    let style = v.style(if destructive {
-        ui.Style { bg: .Some(screens.color(bg)), radius: RADIUS_ELEMENT, border_w: 1.0,
-            border: .Some(screens.color(screens.faded(k.t.destructive, 0.28))) }
-    } else {
-        ui.Style { bg: .Some(screens.color(bg)), radius: RADIUS_ELEMENT }
-    })
-    let align: ui.Align = if action is .Some(_) { .Center } else { .Start }
-    v.row(key, ui.Box { gap: 12.0, align, pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 14.0 }, style }) { mut v =>
-        let top: f32 = if action is .Some(_) { 0.0 } else { 2.0 }
-        v.col("info", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top, bottom: 0.0 } }) { mut v =>
-            icon(mut v, "icon", .Info, 18.0, if destructive { k.t.destructive } else { k.t.text_secondary })
-        }
-        v.col("body", ui.Box {}) { mut v => para(mut v, k, "text", content, BODY_SM, k.t.text) }
-        if move action is .Some((name, msg)) {
-            button(mut v, k, "action", screens.Button { label: name, kind: .Secondary, shape: .Compact }, msg)
-        }
-    }
 }

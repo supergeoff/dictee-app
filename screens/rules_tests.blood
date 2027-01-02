@@ -37,20 +37,10 @@ test "the theme follows the choice, the system one following the phone" {
     assert screens.resolve_dark(.System, true) && !screens.resolve_dark(.System, false)
 }
 
-test "the palettes are those of the design tokens" {
-    let light = screens.theme(false)
-    let dark = screens.theme(true)
-    assert light.background == 0xFFFFFFFFu32 && light.primary == 0xFF0B0B0Bu32 && light.overlay == 0x800B0B0Bu32
-    assert dark.background == 0xFF0B0B0Bu32 && dark.border == 0x1FFFFFFFu32 && dark.success_surface == 0x294CC38Au32
-}
-
-test "the type scale, its faces and the sizes of the controls" {
+test "each text takes the face of its family" {
     let k = screens.Kit.new(false)
-    let title = k.font(screens.TITLE_MODAL)
-    assert title.face == 16u8
-    assert k.font(screens.MONO).face == screens.MONO_FACE && k.font(screens.BODY).face == 0u8
-    assert screens.RADIUS == 10.0 && screens.RADIUS_CARD == 16.0 && screens.BUTTON_HEIGHT == 44.0
-    assert screens.TOUCH == 48.0 && screens.DISABLED_ALPHA == 0.4 && screens.INACTIVE_ALPHA == 0.55
+    assert k.font(screens.TITLE_MODAL).face == ui.FACE_USER && k.font(screens.BODY).face == 0u8
+    assert k.font(screens.MONO).face == screens.MONO_FACE
 }
 
 test "an overline is uppercased the French way" {
@@ -72,10 +62,19 @@ test "a password shows dots and an empty field its placeholder" {
     assert fields.list[0u64].editor.display() == "•••" && fields.value("Clé") == "clé"
 }
 
-test "the buttons take the colors of their kind" {
-    let t = screens.theme(false)
-    let (bg, pressed, ink) = screens.button_colors(t, .Danger)
-    assert bg == t.destructive_surface && pressed == t.destructive_pressed && ink == t.destructive
+test "the deep links open their settings page, and a stale callback adds nothing" {
+    assert screens.settings_page_of(.Storage) is .StorageSettings
+    assert screens.settings_page_of(.Transcription) is .TranscriptionSettings
+    assert screens.settings_page_of(.Synthesis) is .SynthesisSettings
+    let nav = screens.Stack.new()
+    assert nav.push(0u64, .Settings)
+    let settings = nav.top().visit
+    assert nav.push(settings, .SynthesisSettings)
+    let parent = nav.top().visit
+    assert nav.push(parent, .Prompt)
+    assert !nav.push(parent, .Prompt) && nav.depth() == 4u64
+    assert !nav.pop(parent)
+    assert nav.pop(nav.top().visit) && nav.top().visit == parent
 }
 
 fn event(kind: ui.DragKind, dx: f32, dy: f32) -> ui.DragEvent {

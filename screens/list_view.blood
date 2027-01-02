@@ -22,9 +22,9 @@ priv fn selection_bar(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.
     v.row("selection", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, top: 12.0, right: 16.0, bottom: 12.0 } }) { mut v =>
         icon_button(mut v, k, "close", .Close, "Quitter la sélection", .List { msg: .Close })
         let n = s.list.checked.len()
-        label(mut v, k, "count", if n > 1u64 { "$n sélectionnés" } else { "$n sélectionné" }, TITLE_ITEM, k.t.text)
+        label(mut v, k, "count", if n > 1u64 { "$n sélectionnés" } else { "$n sélectionné" }, TITLE_ITEM, k.stack.palette.foreground)
         spacer(mut v, "space")
-        button(mut v, k, "all", screens.Button { label: "Tout", kind: .Secondary, shape: .Compact }, .List { msg: .CheckAll { names: names.clone() } })
+        button(mut v, k, "all", screens.Button { label: "Tout", look: .Secondary, small: true }, .List { msg: .CheckAll { names: names.clone() } })
     }
 }
 
@@ -47,7 +47,7 @@ priv fn empty_text(m: screens.Model) -> str {
 
 priv fn empty_list(mut v: ui.View<screens.Act>, k: screens.Kit, content: str) {
     v.scroll("empty", ui.Box { h: .Fill, pad: ui.Insets { left: 32.0, right: 32.0, top: 0.0, bottom: 0.0 } }) { mut v =>
-        in_the_middle(mut v) { mut v => para(mut v, k, "text", content, BODY, k.t.text_secondary, true) }
+        in_the_middle(mut v) { mut v => para(mut v, k, "text", content, BODY, k.stack.palette.muted_foreground, true) }
     }
 }
 
@@ -77,7 +77,7 @@ fn list_shown_lines(s: screens.Shown) -> Vec<screens.ListEntry> { [r.clone() for
 
 /// The width of the texts of a line, in a window `width` dp wide.
 priv fn badge_room(s: screens.Shown, width: f32) -> f32 {
-    let mark: f32 = if s.list.checked.is_empty() { ICON_TILE } else { 22.0 }
+    let mark: f32 = if s.list.checked.is_empty() { stack_ui.ICON_TILE_SIZE } else { 22.0 }
     page_width(s, width) - 32.0 - 28.0 - mark - 12.0
 }
 
@@ -177,7 +177,7 @@ priv fn days(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, show
                 card(mut v, k, "card") { mut v =>
                     for i in from..to {
                         v.col("line ${shown[i].name}", ui.Box {}) { mut v =>
-                            if i > from { divider(mut v, k, "divider") }
+                            if i > from { stack_ui.divider(mut v, k.stack, "divider") }
                             list_line(s, mut v, k, shown[i], visit)
                         }
                     }

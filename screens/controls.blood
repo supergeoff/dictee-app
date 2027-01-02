@@ -1,18 +1,18 @@
-/// Fields, filter pills, switches, segmented choices and check boxes.
+/// Filter pills, switches, segmented choices and check boxes.
 namespace screens
 
 /// A pill of 36 dp, chosen or not, with an optional count.
 pub fn filter_pill(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, count: Option<u64>,
     selected: bool, enabled: bool, move msg: screens.Act) {
-    let k = if enabled { k.clone() } else { k.dimmed(k.t.surface, DISABLED_ALPHA) }
-    let bg = if selected { k.t.primary } else { k.t.secondary }
-    let ink = if selected { k.t.on_primary } else { k.t.text }
-    let count_ink = if selected { screens.faded(k.t.on_primary, 0.7) } else { k.t.text_secondary }
-    let style = v.style(k.pressable(v.scope_id().child(key), bg, ui.Style { bg: .Some(screens.color(bg)), radius: RADIUS_PILL,
-        pressed_bg: .Some(screens.color(screens.faded(ink, 0.24))) }))
+    let bg = if selected { k.stack.palette.primary } else { k.stack.palette.button_secondary_bg }
+    let ink = if selected { k.stack.palette.primary_foreground } else { k.stack.palette.foreground }
+    let count_ink = if selected { screens.faded(k.stack.palette.primary_foreground, 0.7) } else { k.stack.palette.muted_foreground }
+    let style = v.style(k.ringed(v.scope_id().child(key), ui.Style { bg: .Some(stack_ui.color(bg)), radius: stack_ui.RADIUS_PILL,
+        pressed_bg: .Some(stack_ui.color(screens.faded(ink, 0.24))) }))
     // A pill of 36 dp in a target of 48 dp.
-    v.col(key, ui.Box { w: .Hug, min_h: TOUCH, justify: .Center }) { mut v =>
-        v.row("face", ui.Box { w: .Hug, min_h: BUTTON_COMPACT, gap: 6.0, align: .Center,
+    let whole = v.style(ui.Style { opacity: if enabled { 1.0 } else { stack_ui.OPACITY_DISABLED } })
+    v.col(key, ui.Box { w: .Hug, min_h: stack_ui.TOUCH_TARGET, justify: .Center, style: whole }) { mut v =>
+        v.row("face", ui.Box { w: .Hug, min_h: stack_ui.CONTROL_HEIGHT_SM, gap: 6.0, align: .Center,
             pad: ui.Insets { left: 14.0, right: 14.0, top: 4.0, bottom: 4.0 }, style }) { mut v =>
             label(mut v, k, "label", content, LABEL, ink)
             v.decorative()
@@ -34,88 +34,50 @@ pub fn told_switch(mut v: ui.View<screens.Act>, on: bool) {
     v.describe(0u8, if on { "Activé" } else { "Désactivé" })
 }
 
-/// The 2 dp shadow of a chosen segment or a thumb.
-priv fn shadowed(k: screens.Kit, move s: ui.Style) -> ui.Style {
-    let alpha: f32 = if k.dark { SHADOW_DARK } else { SHADOW_LIGHT }
-    ui.Style { shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: alpha, ..s }
-}
-
-/// Equal segments in a muted row, one chosen at most; a tap on the chosen one does nothing.
+/// The segmented choice of Stack UI; a tap on the chosen one does nothing, nor one on any when it is not `enabled`.
 pub fn segments(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, names: [str], selected: Option<u64>,
     enabled: bool, pick: |u64| -> screens.Act) {
-    let k = if enabled { k.clone() } else { k.dimmed(k.t.surface, INACTIVE_ALPHA) }
-    let seat = shadowed(k, ui.Style {})
-    if !enabled { seat.shadow_alpha *= INACTIVE_ALPHA }
-    let style = v.style(ui.Style { bg: .Some(screens.color(k.t.muted)), radius: RADIUS_ELEMENT })
-    v.row(key, ui.Box { gap: 4.0, pad: ui.Insets.all(4.0), style }) { mut v =>
-        for i in 0..names.len() {
-            let chosen = selected is .Some(s) && s == i
-            let base = ui.Style { radius: RADIUS_INNER, pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) }
-            let cell = v.style(k.pressable(v.scope_id().index(i), if chosen { k.t.surface } else { 0u32 }, if chosen {
-                ui.Style { bg: .Some(screens.color(k.t.surface)), shadow_blur: seat.shadow_blur, shadow_dy: seat.shadow_dy,
-                    shadow_alpha: seat.shadow_alpha, ..base }
-            } else { base }))
-            v.row_ix(i, ui.Box { min_h: TOUCH, align: .Center, justify: .Center, style: cell }) { mut v =>
-                label(mut v, k, "label", names[i], LABEL, if chosen { k.t.text } else { k.t.text_secondary })
-                v.decorative()
-            }
-            // The keyboard stops on the chosen one too.
-            if enabled { v.on_click(if chosen { .Nothing } else { pick(i) }) }
-            v.describe_radio(chosen)
-            v.describe_label(names[i])
-            v.describe(if enabled { 0u8 } else { ui.DISABLED }, if chosen { "Sélectionné" } else { "Non sélectionné" })
-        }
+    let style = v.style(ui.Style { opacity: if enabled { 1.0 } else { stack_ui.OPACITY_INACTIVE } })
+    v.col(key, ui.Box { style }) { mut v =>
+        stack_ui.segmented(mut v, k.stack, "options", "", names, selected,
+            { i => if !enabled || selected == .Some(i) { .Nothing } else { pick(i) } })
     }
-}
-
-/// The text action of 36 dp in a touch target of 48 dp.
-pub fn text_action(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, move msg: screens.Act) {
-    let owner = v.scope_id().child(key)
-    v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: TOUCH }, justify: .Center }) { mut v =>
-        let style = v.style(k.pressable(owner, 0u32, ui.Style { radius: RADIUS, pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) }))
-        v.row("face", ui.Box { w: .Hug, h: .Fixed { pt: BUTTON_COMPACT }, align: .Center,
-            pad: ui.Insets { left: 14.0, right: 14.0, top: 0.0, bottom: 0.0 }, style }) { mut v =>
-            label(mut v, k, "label", content, CONTROL_SM, k.t.text_secondary)
-            v.decorative()
-        }
-    }
-    v.on_click(msg)
-    named(mut v, content)
+    if !enabled { v.describe(ui.DISABLED, "") }
 }
 
 /// The 22 dp mark of a selected row.
 pub fn selection_mark(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, checked: bool) {
     let style = v.style(if checked {
-        ui.Style { bg: .Some(screens.color(k.t.primary)), radius: RADIUS_SM }
+        ui.Style { bg: .Some(stack_ui.color(k.stack.palette.primary)), radius: stack_ui.RADIUS_SM }
     } else {
-        ui.Style { bg: .Some(screens.color(k.t.surface)), radius: RADIUS_SM, border_w: 1.5,
-            border: .Some(screens.color(screens.faded(k.t.text_secondary, 0.6))) }
+        ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)), radius: stack_ui.RADIUS_SM, border_w: 1.5,
+            border: .Some(stack_ui.color(screens.faded(k.stack.palette.muted_foreground, 0.6))) }
     })
     v.row(key, ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style }) { mut v =>
-        if checked { icon(mut v, "check", .Check, 14.0, k.t.on_primary) }
+        if checked { icon(mut v, "check", .Check, 14.0, k.stack.palette.primary_foreground) }
     }
 }
 
 /// The check box of Material: 20 dp in a target of 48.
 priv fn check_box(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, checked: bool) {
     let style = v.style(if checked {
-        ui.Style { bg: .Some(screens.color(k.t.primary)), radius: 2.0 }
+        ui.Style { bg: .Some(stack_ui.color(k.stack.palette.primary)), radius: 2.0 }
     } else {
-        ui.Style { radius: 2.0, border_w: 2.0, border: .Some(screens.color(k.t.text_secondary)) }
+        ui.Style { radius: 2.0, border_w: 2.0, border: .Some(stack_ui.color(k.stack.palette.muted_foreground)) }
     })
-    v.row(key, ui.Box { w: .Fixed { pt: TOUCH }, h: .Fixed { pt: TOUCH }, align: .Center, justify: .Center }) { mut v =>
+    v.row(key, ui.Box { w: .Fixed { pt: stack_ui.TOUCH_TARGET }, h: .Fixed { pt: stack_ui.TOUCH_TARGET }, align: .Center, justify: .Center }) { mut v =>
         v.row("mark", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style }) { mut v =>
-            if checked { icon(mut v, "check", .Check, 14.0, k.t.on_primary) }
+            if checked { icon(mut v, "check", .Check, 14.0, k.stack.palette.primary_foreground) }
         }
     }
 }
 
 /// A check box line of a dialog, `tall` dp high. In less than 48, its label is cut and its box overflows, centred.
-pub fn check_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, checked: bool, move msg: screens.Act, tall: f32 = TOUCH) {
-    let style = v.style(ui.Style { pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) })
+pub fn check_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, checked: bool, move msg: screens.Act, tall: f32 = stack_ui.TOUCH_TARGET) {
+    let style = v.style(ui.Style { pressed_bg: .Some(stack_ui.color(k.stack.palette.accent)) })
     v.row(key, ui.Box { h: .Fixed { pt: tall }, align: .Center, style }) { mut v =>
         check_box(mut v, k, "box", checked)
-        label(mut v, k, "label", content, BODY, k.t.text)
+        label(mut v, k, "label", content, BODY, k.stack.palette.foreground)
         v.decorative()
     }
     // The line is the one control: its box and its label only show.

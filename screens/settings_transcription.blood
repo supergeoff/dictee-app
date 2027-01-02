@@ -29,7 +29,7 @@ fn transcription_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: scree
             speaker_book(local.speaker_names, mut v, k)
             button(mut v, k, "save", screens.Button { label: if draft.saving { "Enregistrement…" } else { "Enregistrer" },
                 fill: true, enabled }, .Settings { msg: .SaveTranscription })
-            if draft.message is .Some(m) { para(mut v, k, "message", m, BODY_SM, k.t.text) }
+            if draft.message is .Some(m) { para(mut v, k, "message", m, BODY_SM, k.stack.palette.foreground) }
             let messages = transcription_task_messages(local.transcription_tasks.view_of())
             for i in 0..messages.len() { caption(mut v, k, "task$i", messages[i]) }
             caption(mut v, k, "later", "Le test de connexion sera disponible ultérieurement.")
@@ -47,19 +47,19 @@ priv fn recent_first(book: [model.SpeakerName]) -> Vec<model.SpeakerName> {
 priv fn speaker_book(book: [model.SpeakerName], mut v: ui.View<screens.Act>, k: screens.Kit) {
     let sorted = recent_first(book)
     v.col("speakers", ui.Box { gap: 8.0 }) { mut v =>
-        para(mut v, k, "title", "Locuteurs", LABEL, k.t.text)
+        para(mut v, k, "title", "Locuteurs", LABEL, k.stack.palette.foreground)
         if sorted.is_empty() {
             caption(mut v, k, "empty", "Aucun nom enregistré. Nomme un locuteur depuis l'onglet Transcription d'un enregistrement.")
         } else {
             card(mut v, k, "card") { mut v =>
                 for i in 0..sorted.len() {
-                    if i > 0 { divider(mut v, k, "line$i") }
+                    if i > 0 { stack_ui.divider(mut v, k.stack, "line$i") }
                     let name = sorted[i].name.clone()
-                    list_row(mut v, k, "speaker$i", screens.ListRow { title: name.clone(), weight: .Some(400) }, .None) { _ => {} }
+                    list_row(mut v, k, "speaker$i", screens.ListRow { title: name.clone() }, .None) { _ => {} }
                     // Under the name, which large letters leave no room beside them.
                     v.row("actions$i", ui.Box { gap: 4.0, justify: .End }) { mut v =>
-                        text_action(mut v, k, "rename", "Renommer", .Settings { msg: .AskRename { name: name.clone() } })
-                        text_action(mut v, k, "remove", "Supprimer", .Settings { msg: .AskRemove { name: name.clone() } })
+                        button(mut v, k, "rename", screens.Button { label: "Renommer", look: .Ghost, small: true }, .Settings { msg: .AskRename { name: name.clone() } })
+                        button(mut v, k, "remove", screens.Button { label: "Supprimer", look: .Ghost, small: true }, .Settings { msg: .AskRemove { name: name.clone() } })
                     }
                 }
             }

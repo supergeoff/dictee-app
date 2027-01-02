@@ -48,7 +48,7 @@ pub fn vector(icon: screens.Icon) -> screens.Vector {
 /// An icon of `size` points in `ink`.
 pub fn icon(mut v: ui.View<screens.Act>, key: str, which: screens.Icon, size: f32, ink: u32) {
     let vec = vector(which)
-    let color = screens.color(ink)
+    let color = stack_ui.color(ink)
     let place = screens.Place { s: size / 24.0 }
     v.canvas(key, ui.Size { w: size, h: size }, |mut c, _| {
         let lines = screens.flatten(vec.data, place)
@@ -60,8 +60,8 @@ pub fn icon(mut v: ui.View<screens.Act>, key: str, which: screens.Icon, size: f3
 /// The mark: `ic_brand_square` tilted in the text color, `ic_brand_d` in the background one, 32 dp of a
 /// viewport of 608.
 pub fn brand(mut v: ui.View<screens.Act>, key: str, k: screens.Kit) {
-    let back = screens.color(k.t.text)
-    let ink = screens.color(k.t.background)
+    let back = stack_ui.color(k.stack.palette.foreground)
+    let ink = stack_ui.color(k.stack.palette.background)
     v.canvas(key, ui.Size { w: 32.0, h: 32.0 }, |mut c, _| {
         let s: f32 = 32.0 / 608.0
         let square = screens.flatten(

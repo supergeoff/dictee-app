@@ -75,7 +75,6 @@ test "a row acts on its release past the threshold, on the side it went to" {
 
 test "under the tabs of 48 dp, a line of 3 dp for the chosen one and the divider of 1, as in Material" {
     provide { ui.WindowHost } {
-        // `TabBaselineLayout` and `PrimaryNavigationTabTokens`: 48 dp; `SecondaryIndicator` 3 and `DividerTokens` 1.
         let s = open_sheet(sheet_model(), spoken())
         let tab = nodes_of(s, "Synthèse")[0u64]
         let (lines, thin) = (0u64, 0u64)

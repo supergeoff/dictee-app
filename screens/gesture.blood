@@ -1,5 +1,5 @@
 /// Tap, long press and swipe of one control, from its drag events and the clock: a pure rule, with the
-/// motion that follows (press scale, row going back).
+/// motion of the row going back.
 namespace screens
 
 pub const LONG_PRESS_NS: u64 = 500_000_000u64
@@ -7,10 +7,8 @@ pub const LONG_PRESS_NS: u64 = 500_000_000u64
 pub const SLOP: f32 = 8.0
 /// How far a row goes before its release acts.
 pub const SWIPE_THRESHOLD: f32 = 56.0
-/// A button shrinks to 98 % in 120 ms; a released row goes back in 300 ms.
-pub const PRESS_NS: u64 = 120_000_000u64
+/// A released row goes back in 300 ms.
 pub const RETURN_NS: u64 = 300_000_000u64
-pub const PRESSED_SCALE: f32 = 0.98
 
 /// The long press of a control, as a screen reader offers it.
 pub const HOLD: str = "Appui long"
@@ -60,7 +58,7 @@ pub struct Gesture {
 
 /// Whether the finger is still on the control, widened to 48 dp.
 fn in_reach(e: ui.DragEvent) -> bool {
-    let (x, y) = (std.num.max<f32>(TOUCH - e.rect.w, 0.0) / 2.0, std.num.max<f32>(TOUCH - e.rect.h, 0.0) / 2.0)
+    let (x, y) = (std.num.max<f32>(stack_ui.TOUCH_TARGET - e.rect.w, 0.0) / 2.0, std.num.max<f32>(stack_ui.TOUCH_TARGET - e.rect.h, 0.0) / 2.0)
     e.x >= e.rect.x - x && e.x <= e.rect.x + e.rect.w + x && e.y >= e.rect.y - y && e.y <= e.rect.y + e.rect.h + y
 }
 
@@ -115,16 +113,6 @@ pub fn Gesture.offset(g: screens.Gesture, key: u64, now: u64) -> f32 {
     0.0
 }
 
-/// The control being pressed or just released, and its scale.
-pub fn Gesture.scale(g: screens.Gesture, now: u64) -> (u64, f32) {
-    let shrink = 1.0 - PRESSED_SCALE
-    if g.press is .Some(p) { return (p.touch.key, 1.0 - shrink * stack_ease(now, p.since_ns, PRESS_NS)) }
-    if g.released is .Some(r) {
-        return (r.key, PRESSED_SCALE + shrink * stack_ease(now, r.at_ns, PRESS_NS))
-    }
-    (0u64, 1.0)
-}
-
 /// Whether something of a gesture still moves or waits for the clock.
 pub fn Gesture.animating(g: screens.Gesture, now: u64) -> bool {
     g.press is .Some(_) || (g.released is .Some(r) && now < r.at_ns + RETURN_NS)
@@ -133,7 +121,8 @@ pub fn Gesture.animating(g: screens.Gesture, now: u64) -> bool {
 /// The key of a control from its name on the page.
 pub fn control_id(key: str, name: str) -> u64 { ui.Id.child(ui.Id.child(ui.Id.none(), key), name).bits }
 
-priv fn touch_swipe(mut v: ui.View<screens.Act>, key: u64, move tap: screens.Act, move long: Option<screens.Act>,
+/// Gives the last node its tap, its long press and its swipe.
+fn touch(mut v: ui.View<screens.Act>, key: u64, move tap: screens.Act, move long: Option<screens.Act>,
     move swipe: Option<screens.Swipe>, what: str = HOLD) {
     // A screen reader activates without dragging, and asks for the long press by its name.
     if long is .Some(_) {
@@ -146,8 +135,4 @@ priv fn touch_swipe(mut v: ui.View<screens.Act>, key: u64, move tap: screens.Act
             touch: screens.Touch { key, tap: tap.clone(), long: long.clone(), swipe: swipe.clone() }, event: e,
         })
     }
-}
-
-priv fn touch(mut v: ui.View<screens.Act>, key: u64, move tap: screens.Act, move long: Option<screens.Act>, what: str = HOLD) {
-    touch_swipe(mut v, key, tap, long, .None, what)
 }

@@ -45,14 +45,14 @@ pub fn pull_disc(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, at: f32,
     let clip = v.style(ui.Style { clip_children: true })
     v.col(key, ui.Box { h: .Fixed { pt: at * PULL_DISTANCE + under }, justify: .End, align: .Center, style: clip,
         pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: under } }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: DISC / 2.0, shadow_blur: RAISED_BLUR,
+        let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)), radius: DISC / 2.0, shadow_blur: RAISED_BLUR,
             shadow_dy: RAISED_DY, shadow_alpha: RAISED_ALPHA })
         v.row("disc", ui.Box { w: .Fixed { pt: DISC }, h: .Fixed { pt: DISC }, align: .Center, justify: .Center, style }) { mut v =>
             if refreshing {
-                spinner(mut v, "turn", 16.0, k.t.text_secondary, -1, 2.5)
+                spinner(mut v, "turn", 16.0, k.stack.palette.muted_foreground, -1, 2.5)
                 told_busy(mut v)
             } else {
-                spinner(mut v, "turn", 16.0, k.t.text_secondary, (at * 80.0).to_i32(), 2.5)
+                spinner(mut v, "turn", 16.0, k.stack.palette.muted_foreground, (at * 80.0).to_i32(), 2.5)
                 told_progress(mut v, at)
             }
         }

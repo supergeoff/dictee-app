@@ -62,10 +62,10 @@ fn field_pad(focused: bool) -> ui.Insets { if focused { ui.Insets.xy(13.0, 9.0) 
 /// The style of a field: its ground, its outline and the place of its text. `ui` draws a field as a button, so the
 /// field takes the touches of its whole frame.
 fn field_style(mut v: ui.View<screens.Act>, k: screens.Kit, focused: bool, pad: ui.Insets, ink: u32) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(screens.color(ink)), font: k.font(screens.BODY),
-        bg: .Some(screens.color(if focused { k.t.field_focused } else { k.t.field })),
-        border: .Some(screens.color(if focused { k.t.primary } else { k.t.input })), border_w: if focused { 2.0 } else { 1.0 },
-        radius: screens.RADIUS, pad })
+    v.style(ui.Style { color: .Some(stack_ui.color(ink)), font: k.font(screens.BODY),
+        bg: .Some(stack_ui.color(if focused { k.stack.palette.field_bg_focus } else { k.stack.palette.field_bg })),
+        border: .Some(stack_ui.color(if focused { k.stack.palette.primary } else { stack_ui.over(k.stack.palette.input, k.stack.palette.field_bg) })), border_w: if focused { 2.0 } else { 1.0 },
+        radius: stack_ui.RADIUS_MD, pad })
 }
 
 /// Draws the field `name`, outlined, 44 dp at least; `trailing`, `side` dp wide and high, lies over its right end and
@@ -85,7 +85,7 @@ pub fn field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Fields
     // The native editor takes the place of the text: one line high, in the middle.
     let rim = std.num.max<f32>((height - line) / 2.0, 0.0)
     let inner = ui.Insets { left: pad.left, right: pad.right + side, top: rim, bottom: rim }
-    let style = field_style(mut v, k, focused, inner, if e.value == "" { k.t.text_secondary } else { k.t.text })
+    let style = field_style(mut v, k, focused, inner, if e.value == "" { k.stack.palette.muted_foreground } else { k.stack.palette.foreground })
     v.stack(name, ui.Box { h: .Fixed { pt: height } }) { mut v =>
         let spec = ui.FieldSpec { h: .Fixed { pt: height }, font: .Some(k.font(screens.BODY)), style }
         v.platform_field_with_hint(name, name, if hint_lines > 1u64 { "" } else { e.placeholder }, e.display(), e.selection, e.revision, false, spec)
@@ -93,7 +93,7 @@ pub fn field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Fields
             // The field is told by its name alone.
             let around = std.num.max<f32>((height - hint_height) / 2.0, 0.0)
             v.col("hint", ui.Box { h: .Fill, pad: ui.Insets { left: pad.left, right: pad.right + side, top: around, bottom: around } }) { mut v =>
-                if hint_lines > 1u64 { para(mut v, k, "text", e.placeholder, BODY, k.t.text_secondary) }
+                if hint_lines > 1u64 { para(mut v, k, "text", e.placeholder, BODY, k.stack.palette.muted_foreground) }
                 else { v.rect("text", ui.Box { h: .Fill }) }
                 v.describe_label(e.placeholder)
             }
@@ -109,8 +109,8 @@ pub fn native_editor(e: ui.android.Editor, k: screens.Kit) -> ui.android.Editor 
     let type_ = k.font(screens.BODY)
     ui.android.Editor { value: e.value.clone(), selection: e.selection, placeholder: e.placeholder.clone(),
         revision: e.revision, keyboard: e.keyboard, action: e.action, no_cap_sentences: true, size: type_.size_pt, face: type_.face,
-        line_height: if e.keyboard is .Message { type_.line_height } else { k.line_box(screens.BODY) }, rgb: k.t.text & 0x00FFFFFFu32, hint_rgb: k.t.text_secondary & 0x00FFFFFFu32,
-        caret_rgb: .Some(k.t.primary & 0x00FFFFFFu32), height: e.height, max_height: e.max_height }
+        line_height: if e.keyboard is .Message { type_.line_height } else { k.line_box(screens.BODY) }, rgb: k.stack.palette.foreground & 0x00FFFFFFu32, hint_rgb: k.stack.palette.muted_foreground & 0x00FFFFFFu32,
+        caret_rgb: .Some(k.stack.palette.primary & 0x00FFFFFFu32), height: e.height, max_height: e.max_height }
 }
 
 /// The accessibility label of the control `id`, or "".
