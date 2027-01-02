@@ -10,18 +10,18 @@ fn box_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
     section(mut v, k, "box", "Boîtier") { mut v =>
         card(mut v, k, "card") { mut v =>
             let title: str = if associated { local.device_name.clone() ?? "MECHEN" } else { "Aucun boîtier" }
-            list_row(mut v, k, "device", screens.ListRow { title: move title, subtitle: local.device_address.clone(),
-                mono: true, tile: .Some(.Recorder) }, .None) { mut v =>
+            list_row(mut v, k, "device", screens.ListRow { title: move title, subtitle: local.device_address.clone() ?? "",
+                tile: .Some(.Recorder), control: true }, .None) { mut v =>
                 button(mut v, k, "change", screens.Button { label: if associated { "Changer" } else { "Associer" },
-                    kind: if associated { .Secondary } else { .Primary }, shape: .Compact, enabled: !busy, raised: true },
+                    look: if associated { .Secondary } else { .Primary }, small: true, enabled: !busy },
                     .Ask { msg: .Search })
             }
             if associated && local.box_status is .Some(status) {
-                divider(mut v, k, "line0")
+                stack_ui.divider(mut v, k.stack, "line0")
                 value_row(mut v, k, "battery", "Batterie", box.battery_label(status.battery_percent))
-                divider(mut v, k, "line1")
+                stack_ui.divider(mut v, k.stack, "line1")
                 value_row(mut v, k, "storage", "Stockage", box.storage_label(status))
-                divider(mut v, k, "line2")
+                stack_ui.divider(mut v, k.stack, "line2")
                 let noise = box.noise_choices()
                 let names = [c.label.clone() for c in noise]
                 let chosen = box.noise_choice(status.noise)
@@ -31,7 +31,7 @@ fn box_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
                 }
                 selector(mut v, k, "noise", "Réduction du bruit", names, selected, editable,
                     { i => .Ask { msg: .Settings { ask: .SetBoxSetting { setting: .Noise(noise[i].value) } } } })
-                divider(mut v, k, "line3")
+                stack_ui.divider(mut v, k.stack, "line3")
                 let durations = box.duration_choices()
                 let names = [c.label.clone() for c in durations]
                 let chosen = box.duration_choice(status.segment_duration)
@@ -41,7 +41,7 @@ fn box_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
                 }
                 selector(mut v, k, "duration", "Durée des segments", names, selected, editable,
                     { i => .Ask { msg: .Settings { ask: .SetBoxSetting { setting: .Duration(durations[i].value) } } } })
-                divider(mut v, k, "line4")
+                stack_ui.divider(mut v, k.stack, "line4")
                 let lights = box.backlight_choices()
                 let names = [c.label.clone() for c in lights]
                 let selected: Option<u64> = if box.backlight_choice(status.backlight) is .Some(on) {
@@ -58,17 +58,17 @@ fn box_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
 }
 
 priv fn value_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str, value: str) {
-    list_row(mut v, k, key, screens.ListRow { title: title.clone(), subtitle: .Some(value.clone()), weight: .Some(400) }, .None) { _ => {} }
+    list_row(mut v, k, key, screens.ListRow { title: title.clone(), subtitle: value.clone() }, .None) { _ => {} }
 }
 
 /// A title, "Inconnu" for an undocumented value, and the segments.
 priv fn selector(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str, names: Vec<str>,
     selected: Option<u64>, enabled: bool, pick: |u64| -> screens.Act) {
     v.col(key, ui.Box { gap: 10.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 12.0, bottom: 12.0 } }) { mut v =>
-        let faded = v.style(ui.Style { opacity: if enabled { 1.0 } else { INACTIVE_ALPHA } })
+        let faded = v.style(ui.Style { opacity: if enabled { 1.0 } else { stack_ui.OPACITY_INACTIVE } })
         v.row("head", ui.Box { align: .Center, style: faded }) { mut v =>
-            v.col("title", ui.Box {}) { mut v => para(mut v, k, "text", title, ROW_TITLE, k.t.text) }
-            if selected is .None { label(mut v, k, "unknown", "Inconnu", CAPTION, k.t.text_secondary) }
+            v.col("title", ui.Box {}) { mut v => para(mut v, k, "text", title, ROW_TITLE, k.stack.palette.foreground) }
+            if selected is .None { label(mut v, k, "unknown", "Inconnu", CAPTION, k.stack.palette.muted_foreground) }
         }
         segments(mut v, k, "choices", names.view_of(), selected, enabled, pick)
     }

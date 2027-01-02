@@ -43,6 +43,6 @@ pub fn record_document(s: screens.Shown, w: ui.Scene<screens.Act>) -> Option<scr
     if part.w <= 0.0 || part.h <= 0.0 { return .None }
     .Some(screens.DocumentFrame {
         shown: s.record.shown_text.clone(), x: full.x, y: full.y, width: full.w, height: s.record.document_height,
-        clip_top: part.y - full.y, clip_bottom: part.y + part.h - full.y, ink: screens.kit(s).t.text, covered,
+        clip_top: part.y - full.y, clip_bottom: part.y + part.h - full.y, ink: screens.kit(s).stack.palette.foreground, covered,
     })
 }

@@ -12,11 +12,11 @@ priv fn cue_name(mut v: ui.View<screens.Act>, k: screens.Kit, name: str, meta: s
     let owner = v.scope_id().child("name")
     v.stack("name", ui.Box { w: .Hug }) { mut v =>
         v.stack("link", ui.Box { w: .Hug }) { mut v =>
-            label(mut v, k, "text", name, meta, k.t.text_secondary)
+            label(mut v, k, "text", name, meta, k.stack.palette.muted_foreground)
             v.decorative()
-            if enabled { underline(mut v, k, meta, k.t.text_secondary) }
+            if enabled { underline(mut v, k, meta, k.stack.palette.muted_foreground) }
         }
-        ring_over(mut v, k, owner, RADIUS)
+        ring_over(mut v, k, owner, stack_ui.RADIUS_MD)
     }
     if enabled {
         v.on_click(.Record { msg: .Speakers { open: true } })
@@ -25,17 +25,17 @@ priv fn cue_name(mut v: ui.View<screens.Act>, k: screens.Kit, name: str, meta: s
 }
 
 priv fn cue_row(mut v: ui.View<screens.Act>, k: screens.Kit, i: u64, cue: model.VttCue, playable: bool, renaming: bool) {
-    let meta = screens.Type { sp: 12.0, line: 1.33, weight: 400u16, mono: true }
-    let style = v.style(k.pressable(v.scope_id().index(i), 0u32, ui.Style { pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) }))
+    let meta = MONO_SM
+    let style = v.style(k.ringed(v.scope_id().index(i), ui.Style { pressed_bg: .Some(stack_ui.color(k.stack.palette.accent)) }))
     v.col_ix(i, ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0 }, style }) { mut v =>
         v.row("meta", ui.Box {}) { mut v =>
-            label(mut v, k, "time", record_clock(cue.start_ms), meta, k.t.text_secondary)
+            label(mut v, k, "time", record_clock(cue.start_ms), meta, k.stack.palette.muted_foreground)
             if cue.speaker is .Some(name) {
-                label(mut v, k, "dot", " · ", meta, k.t.text_secondary)
+                label(mut v, k, "dot", " · ", meta, k.stack.palette.muted_foreground)
                 cue_name(mut v, k, name, meta, renaming)
             }
         }
-        para(mut v, k, "text", cue.text, BODY, k.t.text)
+        para(mut v, k, "text", cue.text, BODY, k.stack.palette.foreground)
     }
     // A cue that plays is a control named by its text; one that cannot is its texts alone.
     if playable {
@@ -57,10 +57,10 @@ priv fn name_pills(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, names:
 pub fn transcript_tab(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.RecordView, player: Option<screens.PlayerView>) {
     let width = v.vw - 56.0
     card(mut v, k, "transcript") { mut v => v.col("lines", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
-        v.col("title", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => para(mut v, k, "text", "Transcription", ROW_TITLE, k.t.text) }
+        v.col("title", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => para(mut v, k, "text", "Transcription", ROW_TITLE, k.stack.palette.foreground) }
         match view.transcript {
-            .Reading => line_text(mut v, k, view, "Lecture…", k.t.text_secondary),
-            .Unreadable => line_text(mut v, k, view, "Le fichier VTT n'est pas lisible.", k.t.destructive),
+            .Reading => line_text(mut v, k, view, "Lecture…", k.stack.palette.muted_foreground),
+            .Unreadable => line_text(mut v, k, view, "Le fichier VTT n'est pas lisible.", k.stack.palette.destructive),
             .Read { cues, speakers, first_cue_ms: _ } => {
                 let renaming = !view.task_active
                 let names: Vec<str> = []
@@ -69,15 +69,15 @@ pub fn transcript_tab(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens
                 }
                 if !names.is_empty() {
                     v.col("speakers", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-                        para(mut v, k, "heading", "Locuteurs", LABEL, k.t.text)
+                        para(mut v, k, "heading", "Locuteurs", LABEL, k.stack.palette.foreground)
                         let pills: Vec<str> = ["$n ✎" for n in names]
                         name_pills(mut v, k, "names", pills, width, renaming, |_| .Record { msg: .Speakers { open: true } })
                         if work.speaker_rename_unavailable_reason(view.task_active) is .Some(why) {
-                            para(mut v, k, "blocked", why, CAPTION, k.t.text_secondary)
+                            para(mut v, k, "blocked", why, CAPTION, k.stack.palette.muted_foreground)
                         }
                     }
                 }
-                if cues.is_empty() { line_text(mut v, k, view, "Aucune parole détectée.", k.t.text_secondary) }
+                if cues.is_empty() { line_text(mut v, k, view, "Aucune parole détectée.", k.stack.palette.muted_foreground) }
                 for i in 0..cues.len() { cue_row(mut v, k, i, cues[i], usable(player), renaming) }
             }
         }
@@ -138,11 +138,11 @@ priv fn speaker_line(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.K
     label_: model.SpeakerLabel, field_name: str, i: u64) {
     let origin = work.speaker_shown_origin(label_)
     let plays = usable(view.player) && view.mp3 is .Some(_)
-    let who = std.num.max<f32>(v.measure_text(origin, k.font(LABEL)), 16.0) + if plays { TOUCH } else { 0.0 }
+    let who = std.num.max<f32>(v.measure_text(origin, k.font(LABEL)), 16.0) + if plays { stack_ui.TOUCH_TARGET } else { 0.0 }
     let room = dialog_room(v) - std.num.max<f32>(who, 56.0) - 8.0
     v.row_ix(i, ui.Box { gap: 8.0, align: .Start }) { mut v =>
         v.row("who", ui.Box { w: .Hug, min_w: 56.0, align: .Center }) { mut v =>
-            v.col("origin", ui.Box { w: .Hug, min_w: 16.0 }) { mut v => label(mut v, k, "text", origin, LABEL, k.t.text) }
+            v.col("origin", ui.Box { w: .Hug, min_w: 16.0 }) { mut v => label(mut v, k, "text", origin, LABEL, k.stack.palette.foreground) }
             if plays {
                 let start: i64 = 0
                 if view.transcript is .Read { cues: _, speakers: _, first_cue_ms } {
@@ -153,11 +153,11 @@ priv fn speaker_line(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.K
         }
         v.col("name", ui.Box { gap: 8.0 }) { mut v =>
             let value = s.fields.value(field_name)
-            field(mut v, k, s.fields, field_name, if value == "" { 0.0 } else { TOUCH }, { mut v =>
+            field(mut v, k, s.fields, field_name, if value == "" { 0.0 } else { stack_ui.TOUCH_TARGET }, { mut v =>
                 if value != "" {
-                    let style = v.style(k.pressable(v.scope_id().child("clear"), 0u32, ui.Style { radius: RADIUS, pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) }))
-                    v.row("clear", ui.Box { w: .Fixed { pt: TOUCH }, h: .Fixed { pt: TOUCH }, align: .Center, justify: .Center, style }) { mut v =>
-                        icon(mut v, "icon", .Close, 16.0, k.t.text_secondary)
+                    let style = v.style(k.ringed(v.scope_id().child("clear"), ui.Style { radius: stack_ui.RADIUS_MD, pressed_bg: .Some(stack_ui.color(k.stack.palette.accent)) }))
+                    v.row("clear", ui.Box { w: .Fixed { pt: stack_ui.TOUCH_TARGET }, h: .Fixed { pt: stack_ui.TOUCH_TARGET }, align: .Center, justify: .Center, style }) { mut v =>
+                        icon(mut v, "icon", .Close, 16.0, k.stack.palette.muted_foreground)
                     }
                     v.on_click(.Record { msg: .Name { field: field_name.clone(), value: "" } })
                     v.describe_label("Effacer le nom de $origin")
@@ -185,12 +185,12 @@ pub fn speakers_dialog(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens
                 if s.fields.index(names[i]) < s.fields.list.len() { speaker_line(s, mut v, k, view, speakers[i], names[i], i) }
             }
             if !d.invalid_labels.is_empty() {
-                para(mut v, k, "invalid", "Un nom compte 40 caractères au plus, sans « < », « > », « & » ni saut de ligne.", CAPTION, k.t.destructive)
+                para(mut v, k, "invalid", "Un nom compte 40 caractères au plus, sans « < », « > », « & » ni saut de ligne.", CAPTION, k.stack.palette.destructive)
             }
             for i in 0..d.merge_notices.len() {
-                v.col_ix(i, ui.Box {}) { mut v => para(mut v, k, "merge", d.merge_notices[i], CAPTION, k.t.text_secondary) }
+                v.col_ix(i, ui.Box {}) { mut v => para(mut v, k, "merge", d.merge_notices[i], CAPTION, k.stack.palette.muted_foreground) }
             }
-            para(mut v, k, "redo", "Le MD sera refait avec ces noms.", CAPTION, k.t.text_secondary)
+            para(mut v, k, "redo", "Le MD sera refait avec ces noms.", CAPTION, k.stack.palette.muted_foreground)
         }
     }
 }

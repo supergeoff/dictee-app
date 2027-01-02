@@ -96,9 +96,8 @@ fn window_insets(a: screens.Around) -> ui.Insets {
 }
 
 pub fn kit(s: screens.Shown) -> screens.Kit {
-    let (pressed, scale) = s.gesture.scale(s.now_ns)
-    screens.Kit { insets: window_insets(s.around),
-        curve: s.around.curve.clone(), pressed, scale, focused: s.focused.clone(), ring: s.ring, ..screens.Kit.new(s.model.dark) }
+    screens.Kit { insets: window_insets(s.around), focused: s.focused.clone(), ring: s.ring,
+        ..screens.Kit.new(s.model.dark, s.around.curve) }
 }
 
 /// The loading page and its failure.
@@ -107,17 +106,17 @@ priv fn loading(mut v: ui.View<screens.Act>, k: screens.Kit, error: Option<str>)
         in_the_middle(mut v) { mut v =>
             match error {
                 .None => {
-                    spinner(mut v, "spinner", 40.0, k.t.primary, -1)
+                    spinner(mut v, "spinner", 40.0, k.stack.palette.primary, -1)
                     told_busy(mut v)
                     gap(mut v, "space", 0.0, 16.0)
-                    para(mut v, k, "text", "Chargement des données locales…", BODY, k.t.text, true)
+                    para(mut v, k, "text", "Chargement des données locales…", BODY, k.stack.palette.foreground, true)
                 }
                 .Some(message) => {
-                    para(mut v, k, "title", "Impossible de charger les données locales", TITLE_SECTION, k.t.destructive, true)
+                    para(mut v, k, "title", "Impossible de charger les données locales", TITLE_SECTION, k.stack.palette.destructive, true)
                     gap(mut v, "space", 0.0, 12.0)
-                    para(mut v, k, "error", message, BODY, k.t.text, true)
+                    para(mut v, k, "error", message, BODY, k.stack.palette.foreground, true)
                     gap(mut v, "space2", 0.0, 12.0)
-                    para(mut v, k, "hint", "Les données existantes ne sont pas remplacées. Vérifie leur accès avant de réessayer.", BODY, k.t.text_secondary, true)
+                    para(mut v, k, "hint", "Les données existantes ne sont pas remplacées. Vérifie leur accès avant de réessayer.", BODY, k.stack.palette.muted_foreground, true)
                     gap(mut v, "space3", 0.0, 20.0)
                     button(mut v, k, "retry", screens.Button { label: "Réessayer" }, .Ask { msg: .Retry })
                 }
@@ -131,22 +130,22 @@ priv fn welcome(mut v: ui.View<screens.Act>, k: screens.Kit, link: model.LinkSta
     header(mut v, k, link, .None, .Nothing, .Open { from: visit, page: .Settings, name: "" })
     v.col("welcome", ui.Box { h: .Fill, gap: 20.0, align: .Center, justify: .Center,
         pad: ui.Insets { left: 32.0, right: 32.0, top: 0.0, bottom: 96.0 } }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.muted)), radius: 36.0 })
+        let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.muted)), radius: 36.0 })
         v.row("recorder", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 72.0 }, align: .Center, justify: .Center, style }) { mut v =>
-            icon(mut v, "icon", .Recorder, 28.0, k.t.text)
+            icon(mut v, "icon", .Recorder, 28.0, k.stack.palette.foreground)
         }
         v.col("message", ui.Box { gap: 8.0 }) { mut v =>
-            para(mut v, k, "title", "Associe ton enregistreur", TITLE_SECTION, k.t.text, true)
-            para(mut v, k, "text", "L'app récupère les enregistrements de ton MECHEN par Bluetooth. Tu n'auras à l'associer qu'une fois.", BODY, k.t.text_secondary, true)
+            para(mut v, k, "title", "Associe ton enregistreur", TITLE_SECTION, k.stack.palette.foreground, true)
+            para(mut v, k, "text", "L'app récupère les enregistrements de ton MECHEN par Bluetooth. Tu n'auras à l'associer qu'une fois.", BODY, k.stack.palette.muted_foreground, true)
         }
-        button(mut v, k, "search", screens.Button { label: "Rechercher le boîtier", icon: .Some(.Search), fill: true }, .Ask { msg: .Search })
+        button(mut v, k, "search", screens.Button { label: "Rechercher le boîtier", fill: true }, .Ask { msg: .Search })
     }
 }
 
 /// The page on top of the stack, then the layers over it.
 pub fn draw(s: screens.Shown, mut v: ui.View<screens.Act>) {
     let k = kit(s)
-    let back = v.style(ui.Style { bg: .Some(screens.color(k.t.background)) })
+    let back = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.background)) })
     v.stack("screen", ui.Box { h: .Fill, style: back }) { mut v =>
         v.col("place", ui.Box { h: .Fill }) { mut v =>
             v.col("main", ui.Box { h: .Fill, pad: main_insets(s) }) { mut v =>

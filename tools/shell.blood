@@ -62,21 +62,15 @@ pub fn env(name: str, otherwise: str = "") -> str needs { std.sys.Env } {
     if value.is_empty() { otherwise.clone() } else { value }
 }
 pub fn home(rest: str) -> str needs { std.sys.Env } { "${env("HOME")}$rest" }
-/// The SDK that the environment or `local.properties` names, the one that `release` checks.
-pub fn named_sdk() -> str needs { std.sys.Env, std.sys.Fs } {
-    let named = env("ANDROID_HOME", env("ANDROID_SDK_ROOT"))
-    if !named.is_empty() { return named }
-    let text = try { std.sys.Fs.read_text("local.properties")? } catch { std.sys.IoError {} | std.Malformed {} => return "" }
-    for line in text.lines() { if line.starts_with("sdk.dir=") { return line[8..].clone() } }
-    ""
-}
-fn sdk() -> str needs { std.sys.Env, std.sys.Fs } {
+/// The SDK that the environment names, the one that `release` checks.
+pub fn named_sdk() -> str needs { std.sys.Env } { env("ANDROID_HOME", env("ANDROID_SDK_ROOT")) }
+fn sdk() -> str needs { std.sys.Env } {
     let named = named_sdk()
     if named.is_empty() { home("/Android/Sdk") } else { named }
 }
-pub fn build_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs } { "${sdk()}/build-tools/35.0.0/$name" }
+pub fn build_tool(name: str) -> str needs { std.sys.Env } { "${sdk()}/build-tools/35.0.0/$name" }
 pub fn java(name: str) -> str needs { std.sys.Env } {
     let jdk = env("JAVA_HOME")
     if jdk.is_empty() { name.clone() } else { "$jdk/bin/$name" }
 }
-pub fn android_jar() -> str needs { std.sys.Env, std.sys.Fs } { "${sdk()}/platforms/android-35/android.jar" }
+pub fn android_jar() -> str needs { std.sys.Env } { "${sdk()}/platforms/android-35/android.jar" }

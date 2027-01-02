@@ -59,10 +59,10 @@ test "a command that no vector uses, a rotated arc or a number cut short gives n
 }
 
 test "every vector of the icons is read to its end" {
-    let icons: [screens.Icon; 23] = [.Add, .Back, .Call, .Check, .Chevron, .Close, .Cloud, .Copy, .Download, .File,
-        .Folder, .Info, .Mic, .More, .Note, .Open, .Pause, .Play, .Recorder, .Search, .Settings, .Trash, .Upload]
+    let icons: [screens.Icon; 22] = [.Add, .Back, .Call, .Check, .Chevron, .Close, .Cloud, .Copy, .Download, .File,
+        .Folder, .Mic, .More, .Note, .Open, .Pause, .Play, .Recorder, .Search, .Settings, .Trash, .Upload]
     let counts = ""
-    for i in 0..23u64 { counts.push(" ${screens.path_segments(screens.vector(icons[i]).data).len()}") }
+    for i in 0..22u64 { counts.push(" ${screens.path_segments(screens.vector(icons[i]).data).len()}") }
     // The counts that the reader of the `svg` package gave on the same data.
-    assert counts == " 14 7 16 7 3 13 9 14 7 16 12 22 19 18 27 13 12 4 18 8 48 14 7"
+    assert counts == " 14 7 16 7 3 13 9 14 7 16 12 19 18 27 13 12 4 18 8 48 14 7"
 }

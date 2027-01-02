@@ -10,17 +10,17 @@ priv fn busy_message(name: str) -> str {
     "$name est déjà connecté au téléphone par une autre app, sans doute DOWAY. Force l'arrêt de DOWAY dans les réglages Android, puis relance la recherche."
 }
 
-priv fn bar_button(label: str, kind: screens.ButtonKind, enabled: bool) -> screens.Button {
-    screens.Button { label: label.clone(), kind, shape: .Bar, enabled, fill: true, raised: true }
+priv fn bar_button(label: str, look: stack_ui.Look, enabled: bool) -> screens.Button {
+    screens.Button { label: label.clone(), look, small: true, enabled, fill: true }
 }
 
 /// Surface, top line, the hint of the long press, then the rows; the navigation bar stays under it.
 priv fn bottom_bar(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, rows: |mut ui.View<screens.Act>| -> ()) {
-    let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)) })
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)) })
     v.col("actions", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: s.around.bars }, style }) { mut v =>
-        divider(mut v, k, "line")
+        stack_ui.divider(mut v, k.stack, "line")
         v.col("hint", ui.Box { pad: ui.Insets { left: 16.0, right: 0.0, top: 4.0, bottom: 0.0 } }) { mut v =>
-            para(mut v, k, "text", "Appui long sur Envoyer : choisir les formats", CAPTION, k.t.text_secondary)
+            para(mut v, k, "text", "Appui long sur Envoyer : choisir les formats", CAPTION, k.stack.palette.muted_foreground)
         }
         rows(mut v)
     }
@@ -49,7 +49,7 @@ priv fn cloud_bar(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit)
     bottom_bar(s, mut v, k) { mut v =>
         button_row(mut v, "first", 12.0, 12.0) { mut v =>
             let text = if m.sending { "Envoi…" } else { "Envoyer dans le cloud ($n)" }
-            send_button(mut v, k, "cloud", bar_button(text, .Primary, !m.sending), .None)
+            send_button(mut v, k, "cloud", screens.Button { label: move text, enabled: !m.sending, fill: true }, .None)
         }
     }
 }
@@ -71,9 +71,9 @@ priv fn among(list: Vec<model.Recording>, checked: Vec<str>) -> u64 {
 
 priv fn delete_buttons(mut v: ui.View<screens.Act>, k: screens.Kit, everywhere: bool, free_space: bool, names: [str]) {
     let names: Vec<str> = [n.clone() for n in names]
-    button(mut v, k, "everywhere", screens.Button { label: "Supprimer partout", kind: .Secondary, fill: true, raised: true,
+    button(mut v, k, "everywhere", screens.Button { label: "Supprimer partout", look: .Secondary, small: true, fill: true,
         enabled: everywhere }, .Ask { msg: .RequestDeletion { mode: .Everywhere, names: names.clone() } })
-    button(mut v, k, "free", screens.Button { label: "Libérer l'espace", kind: .Secondary, fill: true, raised: true,
+    button(mut v, k, "free", screens.Button { label: "Libérer l'espace", look: .Secondary, small: true, fill: true,
         enabled: free_space }, .Ask { msg: .RequestDeletion { mode: .FreeSpace, names: names.clone() } })
 }
 
@@ -131,7 +131,7 @@ pub fn deletion_dialog(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens
     // Only a deletion that starts closes the selection.
     dialog(mut v, k, "deletion", d, .List { msg: .Done { msg: .ConfirmDeletion } }, .Ask { msg: .CancelDeletion }) { mut v =>
         for i in 0..lines.len() {
-            v.col_ix(i, ui.Box {}) { mut v => para(mut v, k, "line", lines[i], CAPTION, k.t.text_secondary) }
+            v.col_ix(i, ui.Box {}) { mut v => para(mut v, k, "line", lines[i], CAPTION, k.stack.palette.muted_foreground) }
         }
     }
 }
@@ -164,13 +164,13 @@ pub fn drive_send_dialog(s: screens.Shown, mut v: ui.View<screens.Act>, k: scree
     dialog(mut v, k, "drive", d, .Ask { msg: .ConfirmDriveSend { formats: choice.clone(), names: names.clone() } },
         .Ask { msg: .CancelDriveSend }) { mut v =>
         v.col("body", ui.Box {}) { mut v =>
-            for i in 0..3u64 { para(mut v, k, "line$i", texts[i], BODY, k.t.text) }
+            for i in 0..3u64 { para(mut v, k, "line$i", texts[i], BODY, k.stack.palette.foreground) }
             for i in 0..3u64 {
                 let kind = KINDS[i]
                 check_row(mut v, k, "format$i", kind.label(), choice.contains(kind),
                     .List { msg: .Format { kind, shown: choice.clone() } })
             }
-            if lacks { para(mut v, k, "missing", last, CAPTION, k.t.text_secondary) }
+            if lacks { para(mut v, k, "missing", last, CAPTION, k.stack.palette.muted_foreground) }
         }
     }
 }
@@ -178,13 +178,13 @@ pub fn drive_send_dialog(s: screens.Shown, mut v: ui.View<screens.Act>, k: scree
 /// The underlined link "Relancer".
 priv fn retry_link(mut v: ui.View<screens.Act>, k: screens.Kit) {
     let owner = v.scope_id().child("retry")
-    let style = v.style(ui.Style { radius: 4.0, pressed_bg: if k.ring == owner { .None } else { .Some(screens.color(screens.faded(k.t.text, 0.1))) } })
+    let style = v.style(ui.Style { radius: 4.0, pressed_bg: if k.ring == owner { .None } else { .Some(stack_ui.color(k.stack.palette.accent)) } })
     let width = v.measure_text("Relancer", k.font(LABEL))
-    v.stack("retry", ui.Box { w: .Fixed { pt: width }, min_h: TOUCH, justify: .Center, style }) { mut v =>
+    v.stack("retry", ui.Box { w: .Fixed { pt: width }, min_h: stack_ui.TOUCH_TARGET, justify: .Center, style }) { mut v =>
         v.stack("link", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 4.0 } }) { mut v =>
-            label(mut v, k, "text", "Relancer", LABEL, k.t.text)
+            label(mut v, k, "text", "Relancer", LABEL, k.stack.palette.foreground)
             v.decorative()
-            underline(mut v, k, LABEL, k.t.text)
+            underline(mut v, k, LABEL, k.stack.palette.foreground)
         }
         ring_over(mut v, k, owner, 4.0)
     }
@@ -194,16 +194,16 @@ priv fn retry_link(mut v: ui.View<screens.Act>, k: screens.Kit) {
 
 priv fn search_title(mut v: ui.View<screens.Act>, k: screens.Kit, search: screens.BoxSearch) {
     v.col("head", ui.Box { gap: 4.0 }) { mut v =>
-        para(mut v, k, "title", "Recherche du boîtier", TITLE_MODAL, k.t.text)
+        para(mut v, k, "title", "Recherche du boîtier", TITLE_MODAL, k.stack.palette.foreground)
         match search.phase {
             .Running => v.row("running", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                spinner(mut v, "turn", 14.0, k.t.text_secondary, -1)
+                spinner(mut v, "turn", 14.0, k.stack.palette.muted_foreground, -1)
                 told_busy(mut v)
-                label(mut v, k, "left", "Recherche en cours · ${search.seconds_left} s", CAPTION, k.t.text_secondary)
+                label(mut v, k, "left", "Recherche en cours · ${search.seconds_left} s", CAPTION, k.stack.palette.muted_foreground)
             },
             .Done => retry_link(mut v, k),
             .Unavailable => v.row("unavailable", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                label(mut v, k, "text", "Bluetooth indisponible ou désactivé", CAPTION, k.t.text_secondary)
+                label(mut v, k, "text", "Bluetooth indisponible ou désactivé", CAPTION, k.stack.palette.muted_foreground)
                 retry_link(mut v, k)
             },
         }
@@ -211,18 +211,18 @@ priv fn search_title(mut v: ui.View<screens.Act>, k: screens.Kit, search: screen
 }
 
 priv fn box_row(mut v: ui.View<screens.Act>, k: screens.Kit, i: u64, found: screens.FoundBox) {
-    let style = v.style(ui.Style { radius: RADIUS_ELEMENT, border_w: 1.0, border: .Some(screens.color(k.t.border)) })
+    let style = v.style(ui.Style { radius: stack_ui.RADIUS_LG, border_w: 1.0, border: .Some(k.on_card(k.stack.palette.border)) })
     v.row_at("box", i, ui.Box { gap: 12.0, align: .Center,
         pad: ui.Insets { left: 14.0, right: 12.0, top: 12.0, bottom: 12.0 }, style }) { mut v =>
-        icon_tile(mut v, k, "tile", .Recorder, k.t.text)
+        icon_tile(mut v, k, "tile", .Recorder, k.stack.palette.foreground)
         v.col("texts", ui.Box {}) { mut v =>
-            let name = text_style(mut v, k, ROW_TITLE, k.t.text)
+            let name = text_style(mut v, k, ROW_TITLE, k.stack.palette.foreground)
             v.text_box("name", found.name, .Fill, .Fixed { pt: k.line_box(ROW_TITLE) }, name)
             as_text(mut v)
-            label(mut v, k, "address", found.address, MONO, k.t.text_secondary)
+            label(mut v, k, "address", found.address, MONO, k.stack.palette.muted_foreground)
         }
         v.col("associate", ui.Box { w: .Hug }) { mut v =>
-            button(mut v, k, "associate$i", screens.Button { label: "Associer", shape: .Compact },
+            button(mut v, k, "associate$i", screens.Button { label: "Associer", small: true },
                 .Ask { msg: .Associate { name: found.name.clone(), address: found.address.clone() } })
         }
     }
@@ -231,12 +231,12 @@ priv fn box_row(mut v: ui.View<screens.Act>, k: screens.Kit, i: u64, found: scre
 pub fn associate_sheet(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
     let .Some(search) = s.model.search else { return }
     sheet(mut v, k, "search", s.around.insets.bottom, .Ask { msg: .CancelSearch }) { mut v =>
-        v.scroll("found", ui.Box { h: .Hug, max_h: std.num.max<f32>(v.vh - TOUCH - s.around.insets.top - s.around.insets.bottom, 1.0), gap: 16.0,
+        v.scroll("found", ui.Box { h: .Hug, max_h: std.num.max<f32>(v.vh - stack_ui.TOUCH_TARGET - s.around.insets.top - s.around.insets.bottom, 1.0), gap: 16.0,
             pad: ui.Insets { left: 20.0, right: 20.0, top: 0.0, bottom: 28.0 } }) { mut v =>
             search_title(mut v, k, search)
             for i in 0..search.boxes.len() { box_row(mut v, k, i, search.boxes[i]) }
-            notice(mut v, k, "help", if search.busy_name is .Some(name) { busy_message(name) } else { HELP }, false, .None)
-            button(mut v, k, "cancel", screens.Button { label: "Annuler", kind: .Secondary, fill: true }, .Ask { msg: .CancelSearch })
+            stack_ui.notice(mut v, k.stack, "help", if search.busy_name is .Some(name) { busy_message(name) } else { HELP }, .Neutral, { mut _v => })
+            button(mut v, k, "cancel", screens.Button { label: "Annuler", look: .Secondary, fill: true }, .Ask { msg: .CancelSearch })
         }
     }
 }

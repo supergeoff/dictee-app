@@ -59,3 +59,15 @@ fn waited(ms: i64) needs { droid.Java } fails { droid.Thrown } {
     droid.unit(looper, "org/robolectric/shadows/ShadowLooper.idleFor(Ljava/time/Duration;)V", [.Obj { o: span }])?
 }
 
+/// What the last export called by this thread left: a trap only makes it return.
+extern service Trap {
+    fn code() -> u32 = "blood_last_trap_code"
+    fn message() -> Option<std.ffi.CStr> = "blood_last_trap_msg"
+}
+
+/// Says that the export just called trapped, for `tools`.
+fn tell_trap(symbol: str) needs { Trap, std.sys.Stdio } {
+    if Trap.code() == 0u32 { return }
+    let why = if Trap.message() is .Some(m) { m.to_str() ?? "" } else { "" }
+    std.sys.Stdio.eprintln("rappel arrêté : $symbol : $why")
+}

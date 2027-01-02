@@ -21,7 +21,7 @@ test "the cards of a recording have their heights" {
         m.phone_folder = .Some("Download/Dictee")
         let cards = card_heights(open_sheet(move m, spoken()))
         // The player: the position in its target of 48 dp, the times and 12 dp under them.
-        assert cards.len() >= 3u64 && near(cards[1u64], TOUCH + 12.0 * TEST_FACE + 12.0)
+        assert cards.len() >= 3u64 && near(cards[1u64], stack_ui.TOUCH_TARGET + 12.0 * TEST_FACE + 12.0)
         // The file, 51 px, whose lines have the height of the phone.
         assert near(cards[2u64], 51.44)
     }
@@ -75,7 +75,7 @@ test "a dialog is 320 dp wide on a phone: 24, title, 16, content, 24, buttons, 2
         assert near(box[0u64], 40.0) && near(title.x, 64.0) && near(title.y, box[1u64] + 24.0)
         assert near(first.y, title.y + title.h + 16.0) && near(no.y, last.y + last.h + 24.0)
         assert near(yes.y, no.y) && near(yes.x, no.x + no.w + 8.0) && near(yes.x + yes.w, 336.0)
-        assert near(box[1u64] + box[3u64], yes.y + TOUCH + 24.0)
+        assert near(box[1u64] + box[3u64], yes.y + stack_ui.TOUCH_TARGET + 24.0)
     }
 }
 
@@ -114,7 +114,7 @@ test "buttons that do not fit stand one above the other, the confirmation first,
         let both = nodes_of(s, "Annuler la transcription")
         let yes = both[both.len() - 1u64]
         let no = nodes_of(s, "Annuler")[0u64]
-        assert near(no.y, yes.y + TOUCH + 12.0) && near(no.x + no.w, yes.x + yes.w)
+        assert near(no.y, yes.y + stack_ui.TOUCH_TARGET + 12.0) && near(no.x + no.w, yes.x + yes.w)
     }
 }
 

@@ -96,6 +96,7 @@ priv fn reread(mut t: std.Tape) -> bool {
     true
 }
 
+@tag("verify")
 test "a written state is read back equal, a cut or foreign file is an error" {
     verify.property(seed: 3, trials: 60) { mut t => reread(mut t) }
 }

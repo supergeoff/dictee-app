@@ -6,8 +6,8 @@ fn storage_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit
     section(mut v, k, "phone", "Stockage sur le téléphone") { mut v =>
         card(mut v, k, "card") { mut v =>
             list_row(mut v, k, "folder", screens.ListRow { title: "Dossier",
-                subtitle: .Some(s.model.phone_folder.clone() ?? "Aucun dossier"), tile: .Some(.Folder) }, .None) { mut v =>
-                button(mut v, k, "change", screens.Button { label: "Changer", kind: .Secondary, shape: .Compact, enabled: !busy, raised: true },
+                subtitle: s.model.phone_folder.clone() ?? "Aucun dossier", tile: .Some(.Folder), control: true }, .None) { mut v =>
+                button(mut v, k, "change", screens.Button { label: "Changer", look: .Secondary, small: true, enabled: !busy },
                     .Ask { msg: .Settings { ask: .ChoosePhoneFolder } })
             }
         }
@@ -29,18 +29,18 @@ fn drive_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, 
             switch_row(mut v, k, "enabled", "Envoyer vers Drive", local.drive_enabled,
                 .Ask { msg: .Settings { ask: .SetDriveEnabled { on: !local.drive_enabled } } })
             if local.drive_enabled {
-                divider(mut v, k, "line0")
+                stack_ui.divider(mut v, k.stack, "line0")
                 list_row(mut v, k, "account", screens.ListRow { title: "Compte",
-                    subtitle: .Some(local.drive_account.clone() ?? "Non autorisé") }, .None) { mut v =>
-                    text_action(mut v, k, "disconnect", "Déconnecter", .Ask { msg: .Settings { ask: .DisconnectGoogle } })
+                    subtitle: local.drive_account.clone() ?? "Non autorisé", control: true }, .None) { mut v =>
+                    button(mut v, k, "disconnect", screens.Button { label: "Déconnecter", look: .Ghost, small: true }, .Ask { msg: .Settings { ask: .DisconnectGoogle } })
                 }
-                divider(mut v, k, "line1")
-                list_row(mut v, k, "folder", screens.ListRow { title: "Dossier", subtitle: .Some(chosen_folder_name(local)) },
+                stack_ui.divider(mut v, k.stack, "line1")
+                list_row(mut v, k, "folder", screens.ListRow { title: "Dossier", subtitle: chosen_folder_name(local) },
                     .Some(.Open { from: visit, page: .DriveFolders, name: "" })) { mut v => chevron(mut v, k) }
                 let kinds: [model.FileKind; 3] = [.Mp3, .Vtt, .Md]
                 let titles: [str; 3] = ["Envoyer MP3", "Envoyer VTT", "Envoyer MD"]
                 for i in 0..kinds.len() {
-                    divider(mut v, k, "format-line$i")
+                    stack_ui.divider(mut v, k.stack, "format-line$i")
                     let on = local.drive_send_formats.contains(kinds[i])
                     switch_row(mut v, k, "format$i", titles[i], on,
                         .Ask { msg: .Settings { ask: .SetDriveSendFormat { kind: kinds[i], enabled: !on } } })

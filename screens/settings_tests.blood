@@ -254,14 +254,12 @@ fn height(s: screens.Screen, wanted: str) -> f32 {
     found
 }
 
-test "a row of one line is 46 dp high" {
+test "a row of one line is 48 dp high" {
     provide { ui.WindowHost } {
         let s = on_page(screens.Model { dark: false }, [])
-        // 28 dp around one line, 46 with the face of the phone.
-        assert near(28.0 + screens.Kit.new(false).line_box(ROW_TITLE), 46.0)
-        assert near(height(s, "Transcription"), 28.0 + 15.0 * TEST_FACE)
+        assert near(height(s, "Transcription"), stack_ui.TOUCH_TARGET)
         // The card cuts its first row inside its border of 1 dp.
-        assert near(height(s, "Boîtier"), 27.0 + 15.0 * TEST_FACE)
+        assert near(height(s, "Boîtier"), stack_ui.TOUCH_TARGET - 1.0)
     }
 }
 

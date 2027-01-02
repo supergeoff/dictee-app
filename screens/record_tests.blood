@@ -218,14 +218,14 @@ test "the card names the four stages and the first reason" {
     }
 }
 
-fn ink_of(t: screens.Theme, status: model.PipelineStatus) -> u32 {
+fn ink_of(t: stack_ui.Palette, status: model.PipelineStatus) -> u32 {
     stage_ink(t, model.PipelineStep { stage: .Md, status, label: "" })
 }
 
 test "the ink of a stage follows its state" {
-    let t = screens.theme(false)
+    let t = stack_ui.palette(false)
     assert ink_of(t, .Done) == t.success && ink_of(t, .Error) == t.destructive && ink_of(t, .Running) == t.primary
-    assert ink_of(t, .Waiting) == t.warning && ink_of(t, .Todo) == t.text_secondary
+    assert ink_of(t, .Waiting) == t.warning && ink_of(t, .Todo) == t.muted_foreground
     assert stage_ink(t, model.PipelineStep { stage: .Md, status: .Todo, label: "", reason: .Some("x") }) == t.warning
 }
 

@@ -35,7 +35,7 @@ priv fn spoiled(s: screens.Screen, wanted: u64) -> str {
         seen += 1u64
         let at = w.slab.shown.presented[i]
         let held = screens.label_of(w, f.id) == k.focused
-        let ink = screens.color(if held { k.t.field_focused } else { k.t.field })
+        let ink = stack_ui.color(if held { k.stack.palette.field_bg_focus } else { k.stack.palette.field_bg })
         let probe = ui.engine.quad(ui.Rect.zero(), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, ink, ink, 0.0, 0.0, 0.0, 1.0)
         let grounds: u64 = 0
         for q in fb.quads {
@@ -156,12 +156,12 @@ test "an empty field shows its hint in the secondary ink, light and dark, and it
 /// Which ink of the theme paints the text of the field `name`.
 priv fn written_in(s: screens.Screen, name: str) -> str {
     let w = s.surface.inner.window
-    let t = screens.kit(s.shown).t
+    let t = screens.kit(s.shown).stack.palette
     for f in w.slab.v.fields {
         if screens.label_of(w, f.id) != name { continue }
         for r in s.surface.inner.shell.core.fb.runs {
             if r.byte_off != w.slab.v.decl.text_at[f.node.to_u64()] || r.byte_len == 0u32 { continue }
-            for (ink, called) in [(t.text_secondary, "indication"), (t.text, "texte")] {
+            for (ink, called) in [(t.muted_foreground, "indication"), (t.foreground, "texte")] {
                 let apart: f32 = 0.0
                 for i in 0..3u64 { apart += std.f32.abs(r.rgba[i].to_f32() - ((ink >> (16u32 - 8u32 * i.to_u32())) & 255u32).to_f32()) }
                 if apart < 6.0 { return called.clone() }

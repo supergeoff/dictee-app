@@ -95,6 +95,11 @@ pub fn proof_edge_to_edge(env: u64, _this: u64) {
                 droid.int(controller, "android/view/WindowInsetsController.getSystemBarsAppearance()I", [])? & 24 == 0
             } catch { e => droid.died(e) } }
             edged(window, false)?
+            // As Android 14, which also wants SYSTEM_UI_FLAG_LAYOUT_STABLE.
+            become(34)?
+            droid.edge_to_edge(activity)?
+            become(35)?
+            edged(window, true)?
             passed("RoboProof.edgeToEdge")?
         } catch { e => droid.died(e) } }
     } }
@@ -117,6 +122,12 @@ pub fn proof_foreground_refused(env: u64, _this: u64) {
             passed("RoboProof.foregroundRefused")?
         } catch { e => droid.died(e) } }
     } }
+}
+
+priv fn become(sdk: i32) needs { droid.Java } fails { droid.Thrown } {
+    let number = droid.Java.static_call("java/lang/Integer.valueOf(I)Ljava/lang/Integer;", [.Int { v: sdk }])?.as_obj()
+    let _ = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.setStaticField(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Object;)V",
+        [.Obj { o: droid.Java.class("android/os/Build$$VERSION")? }, .Text { s: "SDK_INT" }, .Obj { o: number }])?
 }
 
 /// The window runs under the bars, which Android leaves clear.

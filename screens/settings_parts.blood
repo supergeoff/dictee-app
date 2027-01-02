@@ -2,7 +2,7 @@
 namespace screens
 
 priv fn caption(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str) {
-    para(mut v, k, key, content, CAPTION, k.t.text_secondary)
+    para(mut v, k, key, content, CAPTION, k.stack.palette.muted_foreground)
 }
 
 /// The field `name`; disabled, its value is only painted, at the disabled opacity. `room` as in [screens.field].
@@ -16,14 +16,14 @@ fn form_field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Field
     let shown = fields.list[i].editor.display()
     let empty = shown.is_empty()
     let text = if empty { fields.list[i].editor.placeholder.clone() } else { shown.clone() }
-    let k = k.dimmed(k.t.background, DISABLED_ALPHA)
-    let box = v.style(ui.Style { bg: .Some(screens.color(k.t.field)), border: .Some(screens.color(k.t.input)), border_w: 1.0, radius: screens.RADIUS })
+    let box = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.field_bg)), border: .Some(stack_ui.color(stack_ui.over(k.stack.palette.input, k.stack.palette.field_bg))), border_w: 1.0,
+        opacity: stack_ui.OPACITY_DISABLED, radius: stack_ui.RADIUS_MD })
     v.row(name, ui.Box { h: .Hug, min_h: 44.0, align: .Center, style: box,
         pad: field_pad(false) }) { mut v =>
         // The field tells its value itself.
-        if empty && room > 0.0 { para(mut v, k, "line:$name", text, BODY, k.t.text_secondary) }
+        if empty && room > 0.0 { para(mut v, k, "line:$name", text, BODY, k.stack.palette.muted_foreground) }
         else {
-            let style = text_style(mut v, k, BODY, if empty { k.t.text_secondary } else { k.t.text })
+            let style = text_style(mut v, k, BODY, if empty { k.stack.palette.muted_foreground } else { k.stack.palette.foreground })
             v.text_box(name, text.replace("\n", " "), .Fill, .Fixed { pt: k.line_box(BODY) }, style)
             if empty && text != "" { as_text(mut v) } else { v.decorative() }
         }
@@ -34,26 +34,15 @@ fn form_field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Field
 
 /// A label above its field.
 fn labelled_field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Fields, name: str, enabled: bool) {
-    para(mut v, k, "label:$name", name, LABEL, k.t.text)
+    para(mut v, k, "label:$name", name, LABEL, k.stack.palette.foreground)
     form_field(mut v, k, fields, name, enabled)
-}
-
-/// The 44 by 24 dp track, without an action of its own: the row toggles.
-priv fn switch_face(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, on: bool) {
-    let track = v.style(ui.Style { bg: .Some(screens.color(if on { k.t.primary } else { k.t.switch_off })), radius: RADIUS_PILL })
-    v.row(key, ui.Box { w: .Fixed { pt: SWITCH_WIDTH }, h: .Fixed { pt: SWITCH_HEIGHT }, align: .Center,
-        justify: if on { .End } else { .Start }, pad: ui.Insets.all(3.0), style: track }) { mut v =>
-        let shadow: f32 = if k.dark { SHADOW_DARK } else { SHADOW_LIGHT }
-        let thumb = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: 9.0, shadow_blur: 2.0,
-            shadow_dy: 1.0, shadow_alpha: shadow })
-        v.rect("thumb", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: thumb })
-    }
 }
 
 /// A row that is a switch as a whole.
 fn switch_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str, on: bool, move msg: screens.Act) {
-    list_row(mut v, k, key, screens.ListRow { title: title.clone(), weight: .Some(400), ring: false }, .Some(msg)) { mut v =>
-        switch_face(mut v, k, "switch", on)
+    list_row(mut v, k, key, screens.ListRow { title: title.clone(), control: true }, .Some(msg)) { mut v =>
+        stack_ui.switch(mut v, k.stack, "switch", title, on, .Nothing)
+        only_shown(mut v)
     }
     told_switch(mut v, on)
 }

@@ -68,7 +68,7 @@ test "a message is 624 dp wide at most, at the start of the page" {
         let said = m.notice.clone() ?? ""
         let s = plain(891, 411, move m)
         // `SnackbarHost` in a `Column`: the text at 28.19 dp, 411 dp wide as 891.
-        assert within_a_dp(named_at(s, said).x, 28.19) && fills(s, 624.0, 48.0, screens.Kit.new(false).t.notice) == 1u64
+        assert within_a_dp(named_at(s, said).x, 28.19) && fills(s, 624.0, 48.0, screens.Kit.new(false).stack.palette.primary) == 1u64
         let narrow = notice_model()
         assert within_a_dp(named_at(plain(411, 891, move narrow), said).x, 28.19)
         // The page of a recording as well.
@@ -79,7 +79,7 @@ test "a message is 624 dp wide at most, at the start of the page" {
         m.notice = .Some("Envoi terminé.")
         show(mut sheet_, move m, T)
         settle(mut sheet_, T)
-        assert within_a_dp(named_at(sheet_, "Envoi terminé.").x, 28.19) && fills(sheet_, 624.0, 48.0, screens.Kit.new(false).t.notice) == 1u64
+        assert within_a_dp(named_at(sheet_, "Envoi terminé.").x, 28.19) && fills(sheet_, 624.0, 48.0, screens.Kit.new(false).stack.palette.primary) == 1u64
     }
 }
 

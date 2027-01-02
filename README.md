@@ -49,7 +49,7 @@ L'application est écrite en [Blood](https://github.com/anomalyco/blood). La con
 mise install
 blood check                                 # contrôle du code
 blood lint                                  # style du code
-blood test                                  # tests unitaires
+blood test --skip-tag verify                # tests unitaires
 blood run tools.main -- assemble            # APK non signé
 blood run tools.main -- sign --dev          # signature avec la clé de développement
 blood run tools.main -- robolectric         # tests au-dessus d'Android simulé
@@ -58,6 +58,16 @@ blood run tools.main -- robolectric         # tests au-dessus d'Android simulé
 Les commandes s'exécutent dans un shell où mise est activé, ou préfixées par `mise exec --`. `mise.toml` fixe `ANDROID_HOME` à `~/Android/Sdk`. Les bibliothèques Google sont téléchargées à la première construction et contrôlées par leur empreinte ; `DICTEE_JARS` désigne leur dossier, `~/.cache/dictee-blood/jars` par défaut. L'APK est produit dans `build/`, pour les téléphones arm64. Sans les variables `DICTEE_*` (voir « Publier une version »), `sign` laisse l'APK non signé, et `sign --dev` utilise la clé de développement `~/.android/debug.keystore`, créée au besoin.
 
 Le parcours d'émulateur, `blood run tools.main -- emulator <apk>`, attend un émulateur arm64, API 35, d'image `userdebug` (il prend les droits root), et efface l'application qui s'y trouve. `DICTEE_SERIAL` désigne l'appareil (`emulator-5842` par défaut), `DICTEE_CAPTURES` un dossier existant pour une image par étape, et `DICTEE_NUIT=yes` joue le thème sombre. `emulator servers` démarre seulement les faux serveurs. La mise à jour depuis la 0.13.1 s'essaie à la main : installer l'APK publié 0.13.1, le régler, installer par-dessus (`adb install -r`) un APK signé avec la même clé, puis vérifier que les réglages et les enregistrements sont restés.
+
+## Tests
+
+- Pendant le développement : `blood test <paquet>` sur ce qui change, puis `blood test --skip-tag verify` et `blood run tools.main -- robolectric`.
+- Avant la production : le tag `v*` rejoue une seule fois les tests rapides et les tests Robolectric.
+- Sur une pull request, seul le contrôle de sécurité `securite` tourne. Aucun test n'y est rejoué, ni ailleurs.
+
+Les tests Robolectric couvrent, au-dessus d'un Android simulé, ce que seul Android peut casser : l'activité et sa recréation, le service, le Bluetooth, les notifications, les permissions, le Keystore, le retour, TalkBack, les réglages d'une version précédente et le son. `blood run tools.main -- robolectric` les lance, et `blood run tools.main -- robolectric <module>` ne joue que les fichiers de `robo/` dont le nom commence ainsi. Ils sont rejoués au tag `v*`, et un échec empêche la publication.
+
+`--skip-tag verify` laisse de côté les tests qui explorent ou rejouent les modèles `pkg/verify`, que `blood test --tag verify` lance.
 
 ## Google Drive pour qui compile
 
@@ -74,7 +84,7 @@ Pour un APK signé avec la clé de développement, l'empreinte se lit avec `keyt
 
 ## Publier une version
 
-Une version se publie par un tag. Le workflow `release` de GitHub Actions contrôle alors le code (`blood check`, `blood lint`), joue les tests Robolectric, puis lance `blood run tools.main -- release`, qui joue les tests unitaires, construit l'APK et contrôle sa signature, puis il publie la release. Un échec arrête la publication.
+Une version se publie par un tag. Le workflow `release` de GitHub Actions contrôle alors le code (`blood check`, `blood lint`), joue les tests Robolectric, puis lance `blood run tools.main -- release`, qui joue les tests unitaires rapides, construit l'APK et contrôle sa signature, puis il publie la release. Un échec arrête la publication.
 
 1. Augmenter `versionCode` et `versionName` dans `app/AndroidManifest.xml`, puis fusionner sur `main`. Android refuse une mise à jour dont le `versionCode` n'est pas supérieur à celui de la version installée.
 2. Pousser le tag : `git tag v<version>`, puis `git push origin v<version>`. Un tag qui ne porte pas la version du code est refusé.

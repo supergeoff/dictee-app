@@ -15,23 +15,22 @@ impl ui.App<screens.Act> for screens.Part {
                 0u64 => header(mut v, k, .Connected, .Some("MECHEN 7"), .Nothing, .Nothing),
                 1u64 => header(mut v, k, .None, .None, .Nothing, .Nothing),
                 2u64 => { button(mut v, k, "a", screens.Button { label: "Envoyer", enabled: false }, .Back)
-                    button(mut v, k, "b", screens.Button { label: "Tout", shape: .Compact }, .Back)
-                    long_button(mut v, k, "c", screens.Button { label: "Traiter", shape: .Bar }, .Back, .Back) }
-                3u64 => notice(mut v, k, "n", "Message", true, .Some(("Réglages", .Back))),
+                    button(mut v, k, "b", screens.Button { label: "Tout", small: true }, .Back)
+                    long_button(mut v, k, "c", screens.Button { label: "Traiter", small: true }, .Back, .Back) }
                 4u64 => {
                     let fields = screens.Fields {}
                     fields.put(screens.FieldSetup { name: "Adresse", placeholder: "Indication" })
-                    field(mut v, k, fields, "Adresse", 16.0) { mut v => icon(mut v, "x", .Close, 16.0, k.t.text_secondary) }
+                    field(mut v, k, fields, "Adresse", 16.0) { mut v => icon(mut v, "x", .Close, 16.0, k.stack.palette.muted_foreground) }
                 }
                 5u64 => { filter_pill(mut v, k, "a", "Tous", .Some(12u64), true, true, .Nothing) }
                 6u64 => progress_bars(mut v, k, 400.0, .Some(model.Progress { kind: .Recovery, index: 1, total: 3, percent: 50 }),
                     .Some(model.Progress { kind: .Send, index: 2, total: 3, percent: -1 }), .None, .None),
                 7u64 => progress_bars(mut v, k, 400.0, .None, .None, .None, .None),
                 8u64 => card(mut v, k, "card") { mut v =>
-                    list_row(mut v, k, "r", screens.ListRow { title: "Boîtier", subtitle: .Some("AA:BB"), mono: true, tile: .Some(.Recorder), enabled: false }, .Some(.Back)) { mut v => chevron(mut v, k) }
-                    divider(mut v, k, "d")
+                    list_row(mut v, k, "r", screens.ListRow { title: "Boîtier", subtitle: "AA:BB", tile: .Some(.Recorder), enabled: false }, .Some(.Back)) { mut v => chevron(mut v, k) }
+                    stack_ui.divider(mut v, k.stack, "d")
                 }
-                _ => sheet(mut v, k, "s", 0.0, .Back) { mut v => label(mut v, k, "t", "Contenu", BODY, k.t.text) },
+                _ => sheet(mut v, k, "s", 0.0, .Back) { mut v => label(mut v, k, "t", "Contenu", BODY, k.stack.palette.foreground) },
             }
         }
     }
@@ -119,7 +118,7 @@ test "buttons are 44 dp or compact 36 in a 48 dp target, disabled unreactive" {
             return }
         let .Some(bar) = node(s, "Traiter") else { assert false
             return }
-        assert off.h == TOUCH && small.h == TOUCH && bar.h == TOUCH
+        assert off.h == stack_ui.TOUCH_TARGET && small.h == stack_ui.TOUCH_TARGET && bar.h == stack_ui.TOUCH_TARGET
         assert (off.flags & ui.DISABLED) != 0u8
         assert said(s, "Envoyer")
     }
@@ -133,16 +132,6 @@ test "a long button names its long press for a screen reader, not as its state" 
         assert n.value_len == 0u32
         let held = long_presses(s.inner.window)
         assert held.len() == 1u64 && held[0u64].0.bits == n.id && held[0u64].1 == screens.HOLD_FORMATS
-    }
-}
-
-test "a notice takes the width, 12 dp corners, an icon and an action" {
-    provide { ui.WindowHost } {
-        let s = drawn(screens.Part { which: 3u64 })
-        assert said(s, "Message") && node(s, "Réglages") is .Some(_)
-        let .Some(n) = node(s, "Réglages") else { assert false
-            return }
-        assert n.x + n.w == 400.0 - 16.0
     }
 }
 
@@ -194,17 +183,12 @@ test "work bars stack in order, 10 dp apart, and nothing takes no room" {
     }
 }
 
-test "a row shows tile, mono subtitle and an inactive one does not answer; rows are parted by 1 dp" {
+test "a row shows tile and subtitle, and an inactive one does not answer; rows are parted by 1 dp" {
     provide { ui.WindowHost } {
         let s = drawn(screens.Part { which: 8u64 })
         assert said(s, "Boîtier") && said(s, "AA:BB")
         assert quad(s, 36.0, 36.0) is .Some(_)
         assert quad(s, 400.0, 1.0) is .Some(_)
-        let mono = false
-        for r in s.inner.shell.core.fb.runs {
-            if r.face == screens.MONO_FACE.to_u32() { mono = true }
-        }
-        assert mono
     }
 }
 
@@ -213,14 +197,4 @@ test "the sheet has a 36 by 4 dp handle and 16 dp top corners" {
         let s = drawn(screens.Part { which: 9u64 })
         assert quad(s, 36.0, 4.0) is .Some(_) && said(s, "Contenu")
     }
-}
-
-test "a press shrinks a button to 98 % in 120 ms" {
-    let g = screens.Gesture {}
-    let touch = screens.Touch { key: 5u64, tap: .Back }
-    let e = ui.DragEvent { kind: .Start, x: 0.0, y: 0.0, start_x: 0.0, start_y: 0.0, dx: 0.0, dy: 0.0, rect: ui.Rect.new(0.0, 0.0, 10.0, 10.0) }
-    let _ = g.drag(move touch, e, 0u64)
-    let (_, at_start) = g.scale(0u64)
-    let (key, held) = g.scale(screens.PRESS_NS)
-    assert at_start == 1.0 && key == 5u64 && std.f32.abs(held - 0.98) < 0.0001
 }

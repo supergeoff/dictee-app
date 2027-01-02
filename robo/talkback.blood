@@ -159,8 +159,8 @@ pub fn talkback(env: u64, _this: u64) {
             for (page_of, label, told) in [
                 (0u64, "Rechercher le boîtier", "Button texte touche : focus clic"),
                 (0u64, "Réglages", "Button description touche : focus clic"),
-                (1u64, "Système", "RadioButton texte état=Sélectionné"),
-                (1u64, "Clair", "RadioButton texte état=Non sélectionné touche coche=non"),
+                (1u64, "Système", "RadioButton description touche coche=oui"),
+                (1u64, "Clair", "RadioButton description touche coche=non"),
                 (2u64, "Créer le VTT et le MD après récupération", "Switch texte état=Désactivé"),
                 (2u64, "auto", "EditText texte touche : focus clic"),
                 (2u64, "Ajouter", "inactif"),

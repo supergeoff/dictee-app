@@ -3,18 +3,12 @@ namespace screens
 
 /// A surface of 16 dp corners and 1 dp border, shadowed in light only.
 pub fn card(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, body: |mut ui.View<screens.Act>| -> ()) {
-    let shadow: f32 = if k.dark { 0.0 } else { SHADOW_LIGHT }
-    let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: RADIUS_CARD, border_w: 1.0,
-        border: .Some(screens.color(k.t.border)), clip_children: true, shadow_blur: 1.0, shadow_dy: 1.0,
+    let shadow: f32 = if k.stack.dark { 0.0 } else { SHADOW_LIGHT }
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)), radius: stack_ui.RADIUS_XL, border_w: 1.0,
+        border: .Some(k.on_card(k.stack.palette.border)), clip_children: true, shadow_blur: 1.0, shadow_dy: 1.0,
         shadow_alpha: shadow })
-    // As `Modifier.border`: the border takes no room, and the content is cut inside it.
+    // The border takes no room, and the content is cut inside it.
     v.col(key, ui.Box { style }) { mut v => body(mut v) }
-}
-
-/// The 1 dp line between the rows of a card.
-pub fn divider(mut v: ui.View<screens.Act>, k: screens.Kit, key: str) {
-    let style = v.style(ui.Style { bg: .Some(screens.color(k.t.border)) })
-    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style })
 }
 
 /// A titled group: an overline, then its content 8 dp below.
@@ -27,79 +21,60 @@ pub fn section(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str
 
 pub struct ListRow {
     pub title: str
-    pub subtitle: Option<str> = .None
-    pub mono: bool = false
-    pub bold: bool = false
-    /// A weight other than 500, or 700 with `bold`.
-    pub weight: Option<u16> = .None
+    pub subtitle: str = ""
     pub tile: Option<screens.Icon> = .None
     pub enabled: bool = true
-    /// A switch as a whole only gets the tint of material3.
-    pub ring: bool = true
+    /// A control of 48 dp ends it: it brings its own 6 dp above and below.
+    pub control: bool = false
 }
 
-/// A row of a card: tile, title and subtitle, then `trailing`; `tap` when it reacts.
+/// A row of a card: tile, title and subtitle, then `trailing`, which stays usable when the row is not `enabled`;
+/// `tap` when it reacts.
 pub fn list_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, r: screens.ListRow, move tap: Option<screens.Act>,
     trailing: |mut ui.View<screens.Act>| -> ()) {
-    let tall = r.tile is .Some(_) || r.subtitle is .Some(_)
-    let side: f32 = if tall { 12.0 } else { 14.0 }
-    let look = ui.Style { opacity: if r.enabled { 1.0 } else { INACTIVE_ALPHA },
-        pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) }
-    let style = v.style(if r.ring { k.pressable(v.scope_id().child(key), 0u32, look) } else { look })
-    v.row(key, ui.Box { gap: 12.0, align: .Center,
-        pad: ui.Insets { left: 14.0, right: 14.0, top: side, bottom: side }, style }) { mut v =>
-        if r.tile is .Some(i) {
-            icon_tile(mut v, k, "tile", i, k.t.text)
+    let reacts = r.enabled && tap is .Some(_)
+    stack_ui.list_row(mut v, k.stack, key, if reacts { tap } else { .None }, { mut v =>
+        let pad = ui.Insets.xy(0.0, if r.control { 6.0 } else { 0.0 })
+        let style = v.style(ui.Style { opacity: if r.enabled { 1.0 } else { stack_ui.OPACITY_INACTIVE } })
+        v.row("line", ui.Box { gap: k.stack.measures.row_gap, align: .Center, pad, style }) { mut v =>
+            if r.tile is .Some(i) { icon_tile(mut v, k, "tile", i, k.stack.palette.foreground) }
+            stack_ui.row_texts(mut v, k.stack, "texts", r.title, r.subtitle)
         }
-        v.col("texts", ui.Box {}) { mut v =>
-            let weight: u16 = if r.weight is .Some(w) { w } else if r.bold { 700 } else { 500 }
-            let title = screens.Type { weight, ..ROW_TITLE }
-            para(mut v, k, "title", r.title, title, k.t.text)
-            // A row with an action is named by its title.
-            if tap is .Some(_) { v.decorative() }
-            if r.subtitle is .Some(s) {
-                para(mut v, k, "subtitle", s, if r.mono { MONO } else { CAPTION }, k.t.text_secondary)
-            }
-        }
-        // On the texts alone: a control at the end of an inactive row stays usable.
+        // A row that reacts is one stop for a screen reader, which tells the texts.
+        if reacts { v.decorative() }
         if !r.enabled { v.describe(ui.DISABLED, "") }
         trailing(mut v)
-    }
-    if move tap is .Some(msg) {
-        if !r.enabled {
-            // `ui.DISABLED` here would reach the control at its end: its texts are told as off.
-            v.describe_label(r.title)
-            return
-        }
-        v.on_click(msg)
+    }, if r.control { .Some(k.stack.measures.row_pad_y - 6.0) } else { .None })
+    if reacts {
         named(mut v, r.title)
+        v.describe(0u8, r.subtitle)
     }
 }
 
 /// The 18 dp leading icon of a setting row and the trailing chevron.
 pub fn row_icon(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, which: screens.Icon) {
-    icon(mut v, key, which, 18.0, k.t.text_secondary)
+    icon(mut v, key, which, 18.0, k.stack.palette.muted_foreground)
 }
 
 pub fn chevron(mut v: ui.View<screens.Act>, k: screens.Kit) {
-    icon(mut v, "chevron", .Chevron, 18.0, k.t.text_secondary)
+    icon(mut v, "chevron", .Chevron, 18.0, k.stack.palette.muted_foreground)
 }
 
 @derive(Copy, Eq)
 pub enum StepState { Todo, Waiting, Running, Done, Error }
 
-pub fn step_color(t: screens.Theme, s: screens.StepState) -> u32 {
+pub fn step_color(t: stack_ui.Palette, s: screens.StepState) -> u32 {
     match s {
         .Done => t.success,
         .Running => t.primary,
         .Error => t.destructive,
         .Waiting => t.warning,
-        .Todo => t.border,
+        .Todo => stack_ui.over(t.border, t.card),
     }
 }
 
-pub fn badge_ink(t: screens.Theme, word: str) -> u32 {
-    if word == "Erreur" { t.destructive } else if word == "Sur Drive" { t.success } else { t.text_secondary }
+pub fn badge_ink(t: stack_ui.Palette, word: str) -> u32 {
+    if word == "Erreur" { t.destructive } else if word == "Sur Drive" { t.success } else { t.muted_foreground }
 }
 
 pub struct RecordingRow {
@@ -120,37 +95,37 @@ pub struct RecordingRow {
 /// The ring of a control whose content reaches its edges, laid over it; the last child of its stack.
 pub fn ring_over(mut v: ui.View<screens.Act>, k: screens.Kit, id: ui.Id, radius: f32) {
     if k.ring != id { return }
-    let style = v.style(k.pressable(id, 0u32, ui.Style { radius, transition: .Snap }))
+    let style = v.style(k.ringed(id, ui.Style { radius, transition: .Snap }))
     v.rect("ring", ui.Box { h: .Fill, style })
 }
 
 /// The content of a recording row; `screens.swipe_row` adds its gestures.
 pub fn recording_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, r: screens.RecordingRow) {
-    let bg = if r.checked { k.t.accent } else { k.t.surface }
-    let style = v.style(ui.Style { bg: .Some(screens.color(bg)), pressed_bg: .Some(screens.color(k.t.muted)), inherit_hover: true })
+    let bg = if r.checked { k.stack.palette.accent } else { k.stack.palette.card }
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(bg)), pressed_bg: .Some(stack_ui.color(k.stack.palette.muted)), inherit_hover: true })
     v.row(key, ui.Box { gap: 12.0, align: .Center,
         pad: ui.Insets { left: 14.0, right: 14.0, top: 12.0, bottom: 12.0 }, style }) { mut v =>
         if r.selecting { selection_mark(mut v, k, "mark", r.checked) }
-        else { icon_tile(mut v, k, "tile", if r.call { .Call } else { .Note }, k.t.text) }
+        else { icon_tile(mut v, k, "tile", if r.call { .Call } else { .Note }, k.stack.palette.foreground) }
         v.col("texts", ui.Box {}) { mut v =>
-            let title = text_style(mut v, k, ROW_TITLE, k.t.text)
+            let title = text_style(mut v, k, ROW_TITLE, k.stack.palette.foreground)
             v.text_box("title", r.title, .Fill, .Fixed { pt: k.line_box(ROW_TITLE) }, title)
             v.decorative()
-            let detail = text_style(mut v, k, CAPTION, k.t.text_secondary)
+            let detail = text_style(mut v, k, CAPTION, k.stack.palette.muted_foreground)
             v.text_box("detail", r.detail, .Fill, .Fixed { pt: k.line_box(CAPTION) }, detail)
             as_text(mut v)
             v.row("state", ui.Box { h: .Fixed { pt: k.line_box(CAPTION_STRONG) + r.more }, gap: 6.0, align: .Center }) { mut v =>
                 // The badge takes all the room it needs, on several lines if need be, and the dots share what is left.
                 let whole = v.measure_text(r.badge, k.font(CAPTION_STRONG))
                 let wide = if r.room > 0.0 { std.num.min<f32>(whole, r.room) } else { whole }
-                v.col("badge-room", ui.Box { w: .Fixed { pt: wide } }) { mut v => para(mut v, k, "badge", r.badge, CAPTION_STRONG, badge_ink(k.t, r.badge)) }
+                v.col("badge-room", ui.Box { w: .Fixed { pt: wide } }) { mut v => para(mut v, k, "badge", r.badge, CAPTION_STRONG, badge_ink(k.stack.palette, r.badge)) }
                 let left = if r.room > 0.0 { r.room - wide } else { 14.0 * r.steps.len().to_f32() }
                 for i in 0..r.steps.len() {
                     let side = std.num.min<f32>(left - 6.0, 8.0)
                     left -= 14.0
                     if side <= 0.0 { break }
                     let (state, what) = r.steps[i]
-                    let dot = v.style(ui.Style { bg: .Some(screens.color(step_color(k.t, state))), radius: 4.0 })
+                    let dot = v.style(ui.Style { bg: .Some(stack_ui.color(step_color(k.stack.palette, state))), radius: 4.0 })
                     v.rect("dot$i", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: 8.0 }, style: dot })
                     v.describe_label(what)
                 }
@@ -169,17 +144,17 @@ pub fn swipe_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, name: st
     v.stack(key, ui.Box {}) { mut v =>
         if dx != 0.0 {
             let right = dx > 0.0
-            let ground = v.style(ui.Style { bg: .Some(screens.color(if right { k.t.destructive } else { k.t.primary })) })
+            let ground = v.style(ui.Style { bg: .Some(stack_ui.color(if right { k.stack.palette.destructive } else { k.stack.palette.primary })) })
             v.row("ground", ui.Box { h: .Fill, align: .Center, justify: if right { .Start } else { .End },
                 pad: ui.Insets { left: 20.0, right: 20.0, top: 0.0, bottom: 0.0 }, style: ground }) { mut v =>
-                label(mut v, k, "label", if right { "Supprimer" } else { "Traiter" }, CAPTION_STRONG, k.t.on_primary)
+                label(mut v, k, "label", if right { "Supprimer" } else { "Traiter" }, CAPTION_STRONG, k.stack.palette.primary_foreground)
             }
         }
         v.col("front", ui.Box { pad: ui.Insets { left: std.num.max<f32>(dx, 0.0), right: std.num.max<f32>(-dx, 0.0),
             top: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
         ring_over(mut v, k, owner, 0.0)
     }
-    touch_swipe(mut v, id, tap, long, move swipe)
+    touch(mut v, id, tap, long, move swipe)
     v.describe_label(name)
     if checked is .Some(on) { v.describe_switch(on) }
 }

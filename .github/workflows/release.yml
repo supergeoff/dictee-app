@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +61,13 @@ jobs:
           unset KEYSTORE_BASE64
           trap 'rm -f "$DICTEE_KEYSTORE"' EXIT
           if [ "$GITHUB_REF_TYPE" = tag ]; then blood run tools.main -- release "$GITHUB_REF_NAME"; else blood run tools.main -- release; fi
+
+      - name: Signaler une version plus récente de Stack UI
+        continue-on-error: true
+        run: |
+          epinglee=$(sed -n 's|.*supergeoff/stack-ui", tag: "\([^"]*\)".*|\1|p' screens/package.blood)
+          derniere=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/supergeoff/stack-ui 'v*' | sed -n '1s|.*refs/tags/||p')
+          [ "$epinglee" = "$derniere" ] || echo "::warning::Stack UI $derniere existe, Dictée utilise $epinglee"
 
       - name: Publier la release
         if: github.ref_type == 'tag'

@@ -93,7 +93,7 @@ test "the journal is cleared by a red button" {
         click(mut s, "Vider le journal", 8_000_000_000u64)
         assert missing(s, ["Vider le journal ?", "Vider", "Annuler"]) == ""
         let _ = frame(mut s, 9_000_000_000u64)
-        let danger = screens.color(screens.theme(false).destructive_surface)
+        let danger = stack_ui.color(stack_ui.palette(false).destructive_surface)
         assert painted(s, nodes_of(s, "Vider")[0u64], danger) && !painted(s, nodes_of(s, "Annuler")[0u64], danger)
     }
 }

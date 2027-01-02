@@ -1,7 +1,7 @@
 /// What Robolectric needs to run, pinned by the SHA-1 that Maven publishes. Nothing of it goes into the APK.
 namespace tools
 
-pub const JARS: [(str, str); 39] = [
+pub const JARS: [(str, str); 38] = [
     ("1308bff8347ce88f4eada7e5ef7835a02ac91401", "org/robolectric/robolectric/4.16/robolectric-4.16.jar"),
     ("b4c9c7e12a9e369e31d5cdea950e6747894dc550", "org/robolectric/annotations/4.16/annotations-4.16.jar"),
     ("27955f36adfeed53ad689655eb23a833482a52d4", "org/robolectric/junit/4.16/junit-4.16.jar"),
@@ -40,5 +40,4 @@ pub const JARS: [(str, str); 39] = [
     ("84b6b1761cca2b9d0b214bf466b735ed3031bf8c", "androidx/test/monitor/1.7.2/monitor-1.7.2.aar"),
     ("69cef34711dffbc517e7a0a419ec4a98f84f496a", "androidx/tracing/tracing/1.0.0/tracing-1.0.0.aar"),
     ("d684f4e55d30465793a4a9e783f50266097b84df", "org/robolectric/android-all-instrumented/15-robolectric-13954326-i7/android-all-instrumented-15-robolectric-13954326-i7.jar"),
-    ("dd5e1d356107e9d99ebf58beb5329debe2849140", "org/robolectric/android-all-instrumented/14-robolectric-10818077-i7/android-all-instrumented-14-robolectric-10818077-i7.jar"),
 ]

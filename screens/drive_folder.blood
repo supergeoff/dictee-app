@@ -37,7 +37,7 @@ fn drive_folders(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) 
     section(mut v, k, "known", "Dossiers connus") { mut v =>
         card(mut v, k, "card") { mut v =>
             for i in 0..lines.len() {
-                if i > 0 { divider(mut v, k, "line$i") }
+                if i > 0 { stack_ui.divider(mut v, k.stack, "line$i") }
                 folder_row(mut v, k, i, lines[i])
             }
         }
@@ -45,19 +45,19 @@ fn drive_folders(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) 
     card(mut v, k, "actions") { mut v =>
         list_row(mut v, k, "new", screens.ListRow { title: "Nouveau dossier", tile: .Some(.Add) },
             .Some(.Settings { msg: .NewFolder })) { mut _v => }
-        divider(mut v, k, "line")
-        list_row(mut v, k, "other", screens.ListRow { title: "Autre dossier…", subtitle: .Some("Ouvre le sélecteur Google"),
+        stack_ui.divider(mut v, k.stack, "line")
+        list_row(mut v, k, "other", screens.ListRow { title: "Autre dossier…", subtitle: "Ouvre le sélecteur Google",
             tile: .Some(.Search) }, .Some(.Ask { msg: .Settings { ask: .OpenPicker } })) { mut v =>
-            icon(mut v, "open", .Open, 16.0, k.t.text_secondary)
+            icon(mut v, "open", .Open, 16.0, k.stack.palette.muted_foreground)
         }
     }
 }
 
 priv fn folder_row(mut v: ui.View<screens.Act>, k: screens.Kit, i: u64, line: screens.FolderLine) {
-    list_row(mut v, k, "folder$i", screens.ListRow { title: line.name.clone(), subtitle: .Some(line.subtitle.clone()),
-        weight: .Some(if line.selected { 600 } else { 500 }), tile: .Some(.Folder), enabled: line.accessible },
+    list_row(mut v, k, "folder$i", screens.ListRow { title: line.name.clone(), subtitle: line.subtitle.clone(),
+        tile: .Some(.Folder), enabled: line.accessible, control: line.id is .Some(_) },
         .Some(.Settings { msg: .ChooseFolder { id: line.id.clone() } })) { mut v =>
-        if line.selected { icon(mut v, "check", .Check, 20.0, k.t.text) }
+        if line.selected { icon(mut v, "check", .Check, 20.0, k.stack.palette.foreground) }
         if line.id is .Some(id) {
             icon_button(mut v, k, "forget", .Close, "Retirer ${line.name} de la liste",
                 .Ask { msg: .Settings { ask: .ForgetFolder { id: id.clone() } } })

@@ -17,16 +17,16 @@ fn synthesis_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.K
             v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
                 let testing = draft.running is .Some(.Test)
                 let saving = draft.running is .Some(_) && !testing
-                button(mut v, k, "test", screens.Button { label: if testing { "Test…" } else { "Tester" }, kind: .Secondary,
+                button(mut v, k, "test", screens.Button { label: if testing { "Test…" } else { "Tester" }, look: .Secondary,
                     fill: true, enabled }, .Settings { msg: .Synthesis { op: .Test } })
                 button(mut v, k, "save", screens.Button { label: if saving { "Enregistrement…" } else { "Enregistrer" },
                     fill: true, enabled }, .Settings { msg: .Synthesis { op: .Service } })
             }
             caption(mut v, k, "cost", "« Tester » envoie une courte requête au modèle et peut entraîner un coût. Ce test ne vérifie pas qu’un VTT de deux heures tient dans son contexte.")
-            if draft.message is .Some(m) { para(mut v, k, "message", m, BODY_SM, k.t.text) }
+            if draft.message is .Some(m) { para(mut v, k, "message", m, BODY_SM, k.stack.palette.foreground) }
             card(mut v, k, "prompt") { mut v =>
                 list_row(mut v, k, "row", screens.ListRow { title: "Prompt et format",
-                    subtitle: .Some("Instructions et structure du Markdown"), enabled },
+                    subtitle: "Instructions et structure du Markdown", enabled },
                     .Some(.Open { from: visit, page: .Prompt, name: "" })) { mut v => chevron(mut v, k) }
             }
             caption(mut v, k, "retries", "En cas d’interruption, la tâche est conservée. Dictée effectue au plus deux relances automatiques, puis attend une relance manuelle. Une tentative interrompue peut être facturée.")

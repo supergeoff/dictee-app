@@ -67,10 +67,10 @@ test "at twice the size, the bar of a selection leaves the list its place and sc
             sized(mut s, w, h, T0 + 2u64 * SEC)
             enlarged(mut s, 2.0, T0 + 3u64 * SEC)
             let line = nodes_of(s, line_a())
-            assert ("$w", line.len() == 1u64 && line[0u64].h >= TOUCH) == ("$w", true)
+            assert ("$w", line.len() == 1u64 && line[0u64].h >= stack_ui.TOUCH_TARGET) == ("$w", true)
             wheel(mut s, h - 60i32, 2000, T0 + 4u64 * SEC)
             let last = nodes_of(s, "Libérer l'espace")
-            assert ("$w", last.len() == 1u64 && last[0u64].h >= TOUCH && last[0u64].y + last[0u64].h <= h.to_f32()) == ("$w", true)
+            assert ("$w", last.len() == 1u64 && last[0u64].h >= stack_ui.TOUCH_TARGET && last[0u64].y + last[0u64].h <= h.to_f32()) == ("$w", true)
         }
     }
 }
@@ -323,10 +323,10 @@ test "turned on its side, the bar of a selection shows every button without a dr
             settle(mut s, T0 + 3u64 * SEC)
             for name in ["Supprimer partout", "Libérer l'espace"] {
                 let b = nodes_of(s, name)
-                assert ("$w $name", b.len() == 1u64 && b[0u64].h >= TOUCH && b[0u64].y + b[0u64].h <= h.to_f32()) == ("$w $name", true)
+                assert ("$w $name", b.len() == 1u64 && b[0u64].h >= stack_ui.TOUCH_TARGET && b[0u64].y + b[0u64].h <= h.to_f32()) == ("$w $name", true)
             }
             let line = nodes_of(s, line_a())
-            assert ("$w", line.len() == 1u64 && line[0u64].h >= TOUCH) == ("$w", true)
+            assert ("$w", line.len() == 1u64 && line[0u64].h >= stack_ui.TOUCH_TARGET) == ("$w", true)
         }
     }
 }

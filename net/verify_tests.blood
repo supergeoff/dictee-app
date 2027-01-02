@@ -47,6 +47,7 @@ priv fn read_in_pieces(mut t: std.Tape) -> bool needs { Http, std.sys.Net, std.s
     }
 }
 
+@tag("verify")
 test "a response read in any pieces gives the same body, a cut one is never accepted short" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
         provide { Http.Live([], true, "") } {

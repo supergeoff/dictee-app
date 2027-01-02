@@ -31,8 +31,29 @@ priv fn action_of(started: droid.Obj) -> str needs { droid.Java } fails { droid.
     droid.text(intent, "android/content/Intent.getAction()Ljava/lang/String;", [])? ?? ""
 }
 
-/// The permissions and the folder asked by the engine, and its messages
-///.
+priv fn latest_toast() -> str needs { droid.Java } fails { droid.Thrown } {
+    let shown = droid.Java.static_call("org/robolectric/shadows/ShadowToast.getTextOfLatestToast()Ljava/lang/String;", [])?.as_obj()
+    if shown.is_null() { "" } else { droid.Java.text(shown) }
+}
+
+/// What the user answers to the last request: 0 is PERMISSION_GRANTED, -1 is PERMISSION_DENIED.
+priv fn answer(activity: droid.Obj, code: i32, names: Vec<str>, answers: Vec<i32>) needs { droid.Java } fails { droid.Thrown } {
+    let asked = droid.Java.new_array("java/lang/String", [droid.string(n)? for n in names])?
+    let kind = droid.Java.static_field("java/lang/Integer.TYPE:Ljava/lang/Class;")?.as_obj()
+    let array = "java/lang/reflect/Array"
+    let results = droid.Java.static_call("$array.newInstance(Ljava/lang/Class;I)Ljava/lang/Object;", [.Obj { o: kind }, .Int { v: answers.len().to_i32() }])?.as_obj()
+    for i in 0..answers.len() {
+        let _ = droid.Java.static_call("$array.setInt(Ljava/lang/Object;II)V", [.Obj { o: results }, .Int { v: i.to_i32() }, .Int { v: answers[i] }])?
+    }
+    // The request is over, as `dispatchActivityResult` would note: another one may be made.
+    let no = droid.Java.static_field("java/lang/Boolean.FALSE:Ljava/lang/Boolean;")?.as_obj()
+    let _ = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V",
+        [.Obj { o: activity }, .Text { s: "mHasCurrentPermissionsRequest" }, .Obj { o: no }])?
+    droid.unit(activity, "android/app/Activity.onRequestPermissionsResult(I[Ljava/lang/String;[I)V",
+        [.Int { v: code }, .Obj { o: asked }, .Obj { o: results }])?
+}
+
+/// The permissions asked by a search, refused then granted, the folder asked by the engine, and its messages.
 @export("Java_top_supergeoff_dictee_RoboAndroid_activityAsks")
 pub fn android_asks(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
@@ -43,9 +64,30 @@ pub fn android_asks(env: u64, _this: u64) {
             let shadow = droid.Java.keep(droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Activity;)L$SHADOW_ACTIVITY;",
                 [.Obj { o: activity }])?.as_obj())
 
-            app.post(engine, .Chore { work: .Ask { request: .BluetoothPermission } })
-            until("Bluetooth") { => try { asked_permissions(shadow)?.0 == app.REQUEST_BLUETOOTH } catch { e => droid.died(e) } }
-            assert asked_permissions(shadow)?.1 == ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"]
+            let wanted: Vec<str> = ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"]
+            let last = droid.NULL
+            ble_enable(true)?
+            // One refusal among the answers is a refusal. Then everything is granted.
+            for answers in [[0i32, -1i32], [0i32, 0i32]] {
+                app.post(engine, .Act { msg: .Search })
+                until("Bluetooth") { => try {
+                    let request = droid.obj(shadow, "$SHADOW_ACTIVITY.getLastRequestedPermission()L$SHADOW_ACTIVITY$$PermissionsRequest;", [])?
+                    let fresh = !request.is_null() && !droid.Java.same(request, last)
+                    if fresh { last = droid.Java.keep(request) }
+                    fresh
+                } catch { e => droid.died(e) } }
+                assert asked_permissions(shadow)? == (app.REQUEST_BLUETOOTH, wanted.clone())
+                let granted = answers[1] == 0
+                if granted { for name in wanted { grant(name)? } }
+                answer(activity, app.REQUEST_BLUETOOTH, wanted, answers.to_vec())?
+                if granted { until("recherche") { => app.shown(engine).search is .Some(_) } }
+                else {
+                    until("refus dit") { => try { latest_toast()? == "Les permissions Bluetooth sont nécessaires" } catch { e => droid.died(e) } }
+                    assert app.shown(engine).search is .None
+                }
+            }
+            app.post(engine, .Act { msg: .CancelSearch })
+            until("recherche close") { => app.shown(engine).search is .None }
             app.post(engine, .Chore { work: .Ask { request: .NotificationPermission } })
             until("notifications") { => try { asked_permissions(shadow)?.0 == 5 } catch { e => droid.died(e) } }
             assert asked_permissions(shadow)?.1 == ["android.permission.POST_NOTIFICATIONS"]
@@ -71,10 +113,7 @@ pub fn android_asks(env: u64, _this: u64) {
             assert droid.picked_folder(0, intent)? == .None
 
             app.post(engine, .SaveFailed { reason: "disque plein" })
-            until("message") { => try {
-                let shown = droid.Java.static_call("org/robolectric/shadows/ShadowToast.getTextOfLatestToast()Ljava/lang/String;", [])?.as_obj()
-                !shown.is_null() && droid.Java.text(shown) == "Impossible d'enregistrer l'état local : disque plein"
-            } catch { e => droid.died(e) } }
+            until("message") { => try { latest_toast()? == "Impossible d'enregistrer l'état local : disque plein" } catch { e => droid.died(e) } }
             passed("RoboAndroid.activityAsks")?
         } catch { e => droid.died(e) } }
     } }
@@ -143,9 +182,9 @@ pub fn android_service(env: u64, _this: u64) {
                 droid.Java.static_call("org/robolectric/shadows/ShadowToast.shownToastCount()I", [])?.as_int() > 0
             } catch { e => droid.died(e) } }
             assert active_notices()?.is_empty()
-            // A new start shows the text it had.
-            let _ = droid.int(service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I",
-                [.Obj { o: droid.NULL }, .Int { v: 0 }, .Int { v: 3 }])?
+            // A new start shows the text it had. START_NOT_STICKY.
+            assert droid.int(service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I",
+                [.Obj { o: droid.NULL }, .Int { v: 0 }, .Int { v: 3 }])? == 2
             let notice = droid.obj(seen, "org/robolectric/shadows/ShadowService.getLastForegroundNotification()Landroid/app/Notification;", [])?
             assert extra(notice, "android.text")? == "Envoi 1/2"
             until("arrêt") { => try { droid.bool(seen, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])? } catch { e => droid.died(e) } }

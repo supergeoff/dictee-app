@@ -4,7 +4,7 @@ namespace screens
 /// The labelled 2 dp line: -1 is unknown and animates.
 pub fn progress_line(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, percent: i32, width: f32) {
     v.col(key, ui.Box { gap: 6.0 }) { mut v =>
-        label(mut v, k, "label", content, CAPTION, k.t.text_secondary)
+        label(mut v, k, "label", content, CAPTION, k.stack.palette.muted_foreground)
         progress_bar(mut v, k, "bar", percent, width)
     }
 }
@@ -21,15 +21,15 @@ pub fn bar_span(percent: i32, width: f32, t: f32) -> (f32, f32) {
 }
 
 priv fn progress_bar(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, percent: i32, width: f32) {
-    let track = screens.color(k.t.border)
-    let ink = screens.color(k.t.primary)
-    v.canvas(key, ui.Size { w: width, h: PROGRESS_HEIGHT }, |mut c, time| {
+    let track = k.on_card(k.stack.palette.border)
+    let ink = stack_ui.color(k.stack.palette.primary)
+    v.canvas(key, ui.Size { w: width, h: stack_ui.PROGRESS_HEIGHT }, |mut c, time| {
         let phase = time.cycle_ns(1_800_000_000u64)
         let (from, to) = bar_span(percent, width, phase)
-        let y = PROGRESS_HEIGHT / 2.0
-        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), ui.canvas.StrokeStyle { width: PROGRESS_HEIGHT, ink: track })
+        let y = stack_ui.PROGRESS_HEIGHT / 2.0
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), ui.canvas.StrokeStyle { width: stack_ui.PROGRESS_HEIGHT, ink: track })
         if to > from {
-            c.line(ui.canvas.Pt.new(from, y), ui.canvas.Pt.new(to, y), ui.canvas.StrokeStyle { width: PROGRESS_HEIGHT, ink })
+            c.line(ui.canvas.Pt.new(from, y), ui.canvas.Pt.new(to, y), ui.canvas.StrokeStyle { width: stack_ui.PROGRESS_HEIGHT, ink })
         }
     })
     if percent == model.UNKNOWN_PERCENT { told_busy(mut v) }
@@ -48,7 +48,7 @@ fn told_progress(mut v: ui.View<screens.Act>, fraction: f32) {
 
 /// A circle of `size` points: -1 turns, else it fills to the percentage.
 pub fn spinner(mut v: ui.View<screens.Act>, key: str, size: f32, ink: u32, percent: i32, stroke: f32 = 0.0) {
-    let pen = screens.color(ink)
+    let pen = stack_ui.color(ink)
     let width: f32 = if stroke > 0.0 { stroke } else if size >= 32.0 { 4.0 } else { 2.0 }
     v.canvas(key, ui.Size { w: size, h: size }, |mut c, time| {
         let turn = time.cycle_ns(1_200_000_000u64) * std.f32.TAU

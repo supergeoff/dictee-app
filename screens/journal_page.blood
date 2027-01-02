@@ -150,13 +150,13 @@ priv fn log_card(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) 
         else { .None }
     let key = journal_key(s, v.width())
     v.col("place", ui.Box { h: .Fill, pad: page_pad(0.0, 16.0) }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: RADIUS_CARD, border_w: 1.0,
-            border: .Some(screens.color(k.t.border)), clip_children: true, shadow_blur: 1.0, shadow_dy: 1.0,
-            shadow_alpha: if k.dark { 0.0 } else { SHADOW_LIGHT } })
+        let style = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.card)), radius: stack_ui.RADIUS_XL, border_w: 1.0,
+            border: .Some(k.on_card(k.stack.palette.border)), clip_children: true, shadow_blur: 1.0, shadow_dy: 1.0,
+            shadow_alpha: if k.stack.dark { 0.0 } else { SHADOW_LIGHT } })
         v.col("card", ui.Box { h: .Fill, style }) { mut v =>
             if notice is .Some(text) {
                 v.col("notice", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    label(mut v, k, "text", text, CAPTION, k.t.text_secondary)
+                    label(mut v, k, "text", text, CAPTION, k.stack.palette.muted_foreground)
                 }
                 return
             }
@@ -232,23 +232,25 @@ priv fn near_days(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit,
 priv fn day_head(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, d: u64, date: model.Date) {
     let top: f32 = if d == 0 { 2.0 } else { 12.0 }
     v.col("head", ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top, bottom: 8.0 } }) { mut v =>
-        para(mut v, k, "title", journal_day_title(date, s.model.settings.today), OVERLINE, k.t.text_secondary)
+        para(mut v, k, "title", journal_day_title(date, s.model.settings.today), OVERLINE, k.stack.palette.muted_foreground)
     }
 }
 
-priv const LINE: screens.Type = screens.Type { sp: 11.5, line: 1.4782609, weight: 400u16, mono: true }
+priv const LINE: screens.Type = screens.Type {
+    style: stack_ui.TextStyle { size: 11.5, weight: 400u16, line: 17.0, tracking: 0.0 }, mono: true,
+}
 
 /// Time, source and message in mono; an error takes the destructive colors.
 priv fn log_line(mut v: ui.View<screens.Act>, k: screens.Kit, i: u64, line: model.JournalLine) {
     let error = state.journal_line_is_error(line)
-    let secondary = if error { k.t.destructive } else { k.t.text_secondary }
-    let style = v.style(if error { ui.Style { bg: .Some(screens.color(k.t.destructive_surface)) } } else { ui.Style {} })
+    let secondary = if error { k.stack.palette.destructive } else { k.stack.palette.muted_foreground }
+    let style = v.style(if error { ui.Style { bg: .Some(k.on_card(k.stack.palette.destructive_surface)) } } else { ui.Style {} })
     v.row_ix(i, ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: 3.0, bottom: 3.0 }, style }) { mut v =>
         // The columns are in sp: they follow the font size of the phone.
         column(mut v, k, "time", line.time, ui.android.scaled_size(k.curve.view_of(), 58.0), secondary)
         column(mut v, k, "source", line.source.name(), ui.android.scaled_size(k.curve.view_of(), 44.0), secondary)
         v.col("message", ui.Box {}) { mut v =>
-            para(mut v, k, "text", line.message, LINE, if error { k.t.destructive } else { k.t.text })
+            para(mut v, k, "text", line.message, LINE, if error { k.stack.palette.destructive } else { k.stack.palette.foreground })
         }
     }
 }
