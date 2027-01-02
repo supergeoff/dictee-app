@@ -8,6 +8,7 @@ priv fn noise(mut t: std.Tape, command: u8) -> Event {
     }
 }
 
+@tag("verify")
 test "the frames of both directions are decoded back, any bytes never trap" {
     verify.property(seed: 1, trials: 150) { mut t =>
         let cmd = t.pick(256).to_u8()
@@ -104,6 +105,7 @@ priv fn recovered(mut t: std.Tape) -> bool {
     }
 }
 
+@tag("verify")
 test "an MP3 recovered through cuts and retries is the source, or the failure is said" {
     verify.property(seed: 2, trials: 100) { mut t => recovered(mut t) }
 }

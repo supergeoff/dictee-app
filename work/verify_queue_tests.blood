@@ -247,6 +247,7 @@ priv fn phone(mut t: std.Tape, mut rt: verify.ReachTracker) -> str needs { std.s
     }
 }
 
+@tag("verify")
 test "stops, cancellations and failures in any order: no MP3 sent twice, no accepted result lost" {
     provide { std.tasks.PoolTasks, std.sys.MemFs } {
         let proof = verify.simulate("queue", verify.CampaignOptions { seed: 6, trials: 600 }) { mut t, mut rt =>

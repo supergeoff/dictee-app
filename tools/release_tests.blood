@@ -161,7 +161,7 @@ test "release tests, builds, checks and leaves the APK and its notes" {
         for line in o.ran {
             if !line.contains("tools.main -- sign") { assert line.starts_with("env -u DICTEE_KEYSTORE_PASSWORD -u DICTEE_KEY_PASSWORD ") }
         }
-        assert count(o, "blood test -k x") == 1
+        assert count(o, "blood test --skip-tag verify -k x") == 1
     }
 }
 

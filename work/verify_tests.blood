@@ -84,6 +84,7 @@ priv fn there_and_back(mut t: std.Tape) -> bool {
     }
 }
 
+@tag("verify")
 test "a VTT keeps its cues, and renaming a speaker then going back restores the file" {
     verify.property(seed: 4, trials: 120) { mut t => there_and_back(mut t) }
 }
