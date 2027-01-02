@@ -109,7 +109,7 @@ pub fn open_speakers(mut s: screens.Shown) {
     let speakers = speaker_list(view)
     let names = field_names(speakers)
     for i in 0..speakers.len() {
-        let action: ui.android.ReturnKey = if i + 1u64 == speakers.len() { .Done } else { .Next }
+        let action: ui.ReturnKey = if i + 1u64 == speakers.len() { .Done } else { .Next }
         s.fields.put(screens.FieldSetup { name: names[i].clone(), action,
             placeholder: "(laisser ${work.speaker_shown_origin(speakers[i])})" })
         s.fields.write(names[i], work.speaker_initial_input(speakers[i]))

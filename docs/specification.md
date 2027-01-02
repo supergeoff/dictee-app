@@ -332,7 +332,7 @@ Une mise à jour garde l'identifiant `top.supergeoff.dictee` et la signature de 
 
 ## Architecture du code
 
-L'application est écrite en Blood 0.0.28. `workspace.blood` déclare les paquets.
+L'application est écrite en Blood 0.0.30. `workspace.blood` déclare les paquets.
 
 ### Paquets sans Android, testés sur la machine de développement
 

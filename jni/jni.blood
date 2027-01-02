@@ -1,4 +1,4 @@
-/// A copy of the official package `jni` of Blood 0.0.28 (MIT, see licenses/), completed at the end: Blood
+/// A copy of the official package `jni` of Blood 0.0.30 (MIT, see licenses/), completed at the end: Blood
 /// refuses `std.Unsafe` to a package from outside the workspace.
 ///
 /// Minimal, opt-in pure-Blood JNI 1.6 `JNIEnv*` vtable bindings (zero C sources).
@@ -284,10 +284,10 @@ priv fn to_cstr_bytes(bytes: [u8]) -> Vec<u8> fails { JniError } {
     let out: Vec<u8> = Vec.with_capacity(n + 1)
     let i: u64 = 0
     while i < n {
-        let b = bytes[i]
-        if b < 0x80 {
-            out.push(b)
-            i += 1
+        if bytes[i] < 0x80 {
+            let start = i
+            i = std.bytes.find_non_ascii(bytes, i + 1, n)
+            out.push_bytes(bytes[start..i])
         } else {
             let dec = std.bytes.decode_utf8_at(bytes, i) ?? fail JniError.InvalidUtf8
             if dec.len < 4 {
@@ -567,10 +567,7 @@ pub fn set_byte_array_region(env: JniEnv, arr: JByteArray, start: i32, data: [u8
 }
 
 pub fn get_static_int_field(env: JniEnv, cls: JClass, field: JFieldId) -> i32 needs { JniCall } fails { JniError } {
-    require_env(env)?
-    let _ = require_nonnull(cls.raw)?
-    let _ = require_nonnull(field.raw)?
-    let fp = vtable_slot(env, SLOT_GET_STATIC_INT_FIELD)?
+    let fp = field_slot(env, cls.as_object(), field, SLOT_GET_STATIC_INT_FIELD)?
     JniCall.i32_field(fp, env.raw, cls.raw, field.raw)
 }
 
@@ -578,7 +575,7 @@ pub const SLOT_NEW_OBJECT_ARRAY: u64 = 172;
 pub fn new_object_array(env: JniEnv, count: i32, cls: JClass, initial: JObject) -> JObject needs { JniCall } fails { JniError } {
     require_env(env)?
     let _ = require_nonnull(cls.raw)?
-    if count < 0 { fail JniError.Failed { code: -1 } }
+    if count < 0 { fail JniError.Failed { code: JNI_EINVAL } }
     let fp = vtable_slot(env, SLOT_NEW_OBJECT_ARRAY)?
     JObject { raw: require_nonnull(JniCall.object_array(fp, env.raw, count, cls.raw, initial.raw))? }
 }

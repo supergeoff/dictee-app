@@ -189,7 +189,7 @@ test "the workflow publishes at a v* tag only, what release left" {
         assert flow.contains("gh release create \"$$GITHUB_REF_NAME\" \"build/release/dictee-$$version.apk\" --verify-tag --title \"Dictée $$version\" --notes-file \"build/release/notes-$$version.md\"")
         assert flow.contains("if: github.ref_type == 'tag'\n        env:\n          GH_TOKEN:")
         // Blood comes from one release, checked against a fingerprint written here.
-        assert flow.contains("releases/download/v0.0.28/") && flow.contains("6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b")
+        assert flow.contains("releases/download/v0.0.30/") && flow.contains("634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab")
         assert flow.contains("sha256sum -c") && !flow.contains("HEAD") && !flow.contains("latest/download")
     }
 }
