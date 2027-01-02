@@ -1,0 +1,239 @@
+/// The durable queue: one instance shared by the service and the periodic job.
+namespace work
+
+/// Everything an intervention touches.
+pub layer QueueEnv = {
+    state.Disk, state.Alerts, model.Bell, model.Log, model.Now, model.Ids, model.Folder, model.Keys,
+    Stt, Llm, Schedule, Told, std.sys.Fs, std.tasks.Tasks,
+}
+
+priv const LOCK_WAIT_LOG_MS: i64 = 2_000
+priv const PHONE_FOLDER_LOST: str = "Dossier du téléphone inaccessible. Choisis-le de nouveau dans Réglages."
+priv const FOLDER_CHANGED: str = "Le dossier du téléphone a changé."
+priv const POLL_NS: u64 = 20_000_000
+
+/// Synthesis calls in flight, and those a cancellation has stopped.
+priv struct Calls {
+    running: Set<str> = Set.new()
+    stopped: Set<str> = Set.new()
+}
+
+/// A shared handle: `share` it for another task, `release` each one.
+pub linear struct Coordinator {
+    priv repo: state.Repo
+    priv safety: state.RecoverySafety
+    /// Private directory of the staged syntheses.
+    priv storage: str
+    /// Short lock of the queue: durable reads and writes, never a network call.
+    priv queue: std.sync.Shared<std.sync.Semaphore>
+    /// Only one task works at a time.
+    priv slot: std.sync.Shared<std.sync.Semaphore>
+    /// Tasks under intervention.
+    priv taken: std.sync.Shared<std.sync.Mutex<Set<str>>>
+    /// Orders a durable cancellation against the promotion of a file.
+    priv guard: std.sync.Shared<std.sync.Semaphore>
+    priv calls: std.sync.Shared<std.sync.Mutex<Calls>>
+}
+
+priv fn one_permit() -> std.sync.Shared<std.sync.Semaphore> {
+    std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1))
+}
+
+pub fn Coordinator.new(move repo: state.Repo, move safety: state.RecoverySafety, storage_dir: str) -> Coordinator {
+    Coordinator {
+        repo,
+        safety,
+        storage: storage_dir.clone(),
+        queue: one_permit(),
+        slot: one_permit(),
+        taken: std.sync.Shared.new_mutex<Set<str>>(Set.new()),
+        guard: one_permit(),
+        calls: std.sync.Shared.new_mutex<Calls>(Calls {}),
+    }
+}
+
+pub fn Coordinator.share(c: Coordinator) -> Coordinator {
+    Coordinator {
+        repo: c.repo.share(),
+        safety: c.safety.share(),
+        storage: c.storage.clone(),
+        queue: c.queue.share(),
+        slot: c.slot.share(),
+        taken: c.taken.share(),
+        guard: c.guard.share(),
+        calls: c.calls.share(),
+    }
+}
+
+pub fn Coordinator.release(move c: Coordinator) {
+    let Coordinator { repo, safety, storage, queue, slot, taken, guard, calls } = c
+    let _ = storage
+    repo.release()
+    safety.release()
+    std.sync.Shared.release(move queue)
+    std.sync.Shared.release(move slot)
+    std.sync.Shared.release_mutex(move taken)
+    std.sync.Shared.release(move guard)
+    std.sync.Shared.release_mutex(move calls)
+}
+
+priv fn interrupted() -> model.Failed { model.Failed { why: .Cancelled, message: "" } }
+
+/// Fails once the scope of this task is cancelled.
+priv fn alive() fails { model.Failed } {
+    if std.tasks.scope_cancelled() { fail interrupted() }
+}
+
+/// Waits on a token nothing cancels: unlike `fiber_sleep` it also waits natively.
+priv fn nap(ns: u64) needs { std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    let _ = never.token().wait_timeout(ns)
+    never.close()
+}
+
+priv fn try_permit(s: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with(s, { t => t.try_acquire_one() })
+}
+
+priv fn free_permit(s: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(s, { t => t.release(1) })
+}
+
+/// A short wait on a permit: a cancellation does not wake `acquire`.
+priv fn permit_within_poll(s: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with(s, { t => t.acquire_timeout(1, std.time.Duration { ns: 20_000_000 }) })
+}
+
+/// A cancelled task gives up.
+priv fn wait_permit(s: std.sync.Shared<std.sync.Semaphore>) fails { model.Failed } {
+    while !permit_within_poll(s) { alive()? }
+}
+
+/// The promotion guard is a short blocking lock: it is never given up.
+priv fn hold_guard(c: Coordinator) {
+    while !permit_within_poll(c.guard) {}
+}
+
+priv fn task_in(s: model.LocalState, local_id: str) -> Option<model.TranscriptionTask> {
+    for t in s.transcription_tasks {
+        if t.local_id == local_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn find_task(c: Coordinator, local_id: str) -> Option<model.TranscriptionTask> { task_in(c.repo.get(), local_id) }
+
+priv fn required_task(c: Coordinator, local_id: str) -> model.TranscriptionTask fails { model.Failed } {
+    let .Some(task) = find_task(c, local_id) else { fail model.Failed { why: .Other, message: "Transcription introuvable" } }
+    task
+}
+
+priv fn base_label(task: model.TranscriptionTask) -> str {
+    let name = task.mp3_name
+    let base = if name.ends_with(".mp3") { name[0..name.len() - 4].clone() } else { name.clone() }
+    if model.is_blank(base) { "" } else { base }
+}
+
+priv fn labelled(task: model.TranscriptionTask, message: str) -> str {
+    let base = base_label(task)
+    if base.is_empty() { message } else { "$base : $message" }
+}
+
+/// A task that does not touch the MP3 is a synthesis: its lines go to LLM.
+priv fn source_of(task: model.TranscriptionTask) -> model.Source {
+    if model.is_blank(task.mp3_sha256) { .Llm } else { .Stt }
+}
+
+priv fn note(source: model.Source, task: model.TranscriptionTask, message: str) needs { model.Log } {
+    model.Log.add(source, labelled(task, message))
+}
+
+priv fn phase_name(phase: model.TranscriptionPhase) -> str {
+    match phase {
+        .Pending => "PENDING"
+        .Submitting => "SUBMITTING"
+        .UnknownSubmission => "UNKNOWN_SUBMISSION"
+        .Tracking => "TRACKING"
+        .CancelRequested => "CANCEL_REQUESTED"
+        .Saving => "SAVING"
+        .Completed => "COMPLETED"
+        .Failed => "FAILED"
+        .Cancelled => "CANCELLED"
+        .Synthesizing => "SYNTHESIZING"
+    }
+}
+
+/// Every durable change of phase, suspension or failure is written down.
+priv fn log_transition(previous: model.TranscriptionTask, next: model.TranscriptionTask) needs { model.Log } {
+    let source = source_of(previous)
+    if previous.phase != next.phase && next.phase == .Failed {
+        let reason = if next.error is .Some(e) { ", $e" } else { "" }
+        model.Log.error(source, labelled(previous, "échec$reason"))
+    } else if previous.phase != next.phase {
+        note(source, previous, "phase ${phase_name(next.phase)}")
+    } else if !previous.suspended && next.suspended {
+        let reason = if next.suspension_reason is .Some(r) { ", $r" } else { "" }
+        model.Log.error(source, labelled(previous, "suspendue$reason"))
+    }
+}
+
+priv fn announce(previous: model.TranscriptionTask, next: model.TranscriptionTask) needs { Told } {
+    if processing_result_notice(previous, next) is .Some(notice) { Told.result(notice) }
+}
+
+/// A durable change of one task. A persisted cancellation is never overwritten by a late answer.
+priv fn update_task(c: Coordinator, local_id: str, change: (mut model.TranscriptionTask) -> ()) -> model.TranscriptionTask
+needs { QueueEnv } fails { model.Failed } {
+    let previous: Option<model.TranscriptionTask> = .None
+    let after: Option<model.TranscriptionTask> = .None
+    let saved = c.repo.update_durably({ mut s =>
+        for t in mut s.transcription_tasks {
+            if t.local_id != local_id { continue }
+            let old = t.clone()
+            let next = t.clone()
+            change(mut next)
+            if old.phase == .Cancelled {
+                next = old.clone()
+            } else if old.phase == .CancelRequested && !next.phase.is_terminal() {
+                next.phase = .CancelRequested
+            }
+            log_transition(old, next)
+            previous = .Some(old)
+            after = .Some(next.clone())
+            t = next
+        }
+    })?
+    if previous is .Some(p) && after is .Some(n) { announce(p, n) }
+    alive()?
+    let .Some(task) = task_in(saved, local_id) else { fail model.Failed { why: .Other, message: "Transcription introuvable" } }
+    task
+}
+
+priv fn files_promoted(folder_uri: str) needs { Told } fails { model.Failed } {
+    Told.files_promoted(folder_uri) catch {
+        e => if e.why == .Cancelled { fail e }
+    }
+}
+
+priv fn delay_after(attempt: i32) -> i64 { if attempt == 1 { 60_000 } else { 120_000 } }
+
+/// Restores the durable scheduling without any request to a server.
+pub fn Coordinator.reconcile(c: Coordinator) needs { QueueEnv } fails { model.Failed } {
+    wait_permit(c.queue)?
+    defer free_permit(c.queue)
+    let all = c.repo.get().transcription_tasks
+    {
+        hold_guard(c)
+        defer free_permit(c.guard)
+        for t in all {
+            if t.phase.is_terminal() && t.synthesis.is_some() {
+                discard_synthesis(c.storage, t.local_id) catch {
+                    e => if e.why != .Phone { fail e }
+                }
+            }
+        }
+    }
+    for t in all {
+        if !t.phase.is_terminal() { Schedule.enqueue(t.local_id)? }
+    }
+}

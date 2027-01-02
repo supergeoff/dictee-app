@@ -1,0 +1,55 @@
+/// Deletion of a batch of recordings on the box.
+namespace box
+
+/// Deletes each name once, then reads the listing again. A failure stops the batch; nothing is retried.
+/// A cancellation goes up without a result.
+pub fn run_deletion(
+    names: [str],
+    delete: str -> Result<i32, model.Failed>,
+    list: () -> Result<Vec<model.Entry>, model.Failed>,
+    on_listing: Vec<model.Entry> -> Result<(), model.Failed>,
+) -> model.BoxDeletionResult fails { model.Failed } {
+    let targets: Vec<str> = []
+    for name in names {
+        if !targets.contains(name) { targets.push(name.clone()) }
+    }
+    let confirmed: Vec<str> = []
+    let refused: Map<str, i32> = Map.new()
+    let unverified: Vec<str> = []
+    let error: Option<str> = .None
+    let next: u64 = 0
+    for index in 0..targets.len() {
+        next = index + 1
+        let name = targets[index].clone()
+        let gone = try {
+            let status = delete(name)?
+            if status != 0 { refused.insert(name.clone(), status) }
+            let listing = list()?
+            on_listing(listing.clone())?
+            if status == 0 {
+                let present = false
+                for entry in listing {
+                    if entry.name == name { present = true }
+                }
+                if present {
+                    unverified.push(name.clone())
+                    error = .Some("suppression non vérifiée : $name est encore présent sur le boîtier")
+                } else {
+                    confirmed.push(name.clone())
+                }
+                !present
+            } else {
+                true
+            }
+        } catch {
+            e => {
+                if e.why == .Cancelled { fail e.clone() }
+                if !refused.contains(name) { unverified.push(name.clone()) }
+                error = .Some(e.message.clone())
+                false
+            }
+        }
+        if !gone { break }
+    }
+    model.BoxDeletionResult { confirmed, refused, unverified, untreated: targets.slice(next, targets.len()), error }
+}

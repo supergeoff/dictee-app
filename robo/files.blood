@@ -1,0 +1,358 @@
+/// The folder of the phone, the keys, the export and the clipboard over Robolectric.
+namespace robo
+
+priv const NAME: str = "Note-20261030160502.md"
+
+priv fn outcome(r: Result<(), model.Failed>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+priv fn written(content: str, replace: bool) -> str needs { model.Folder } {
+    outcome(try {
+        let handle = model.Folder.prepare(tree_address(), NAME, .Bytes { bytes: std.bytes.of_str(content) })?
+        model.Folder.promote(handle, replace)?
+    })
+}
+
+fn folder_setup() needs { droid.Java } fails { droid.Thrown } {
+    let provider = droid.Java.static_call("org/robolectric/Robolectric.setupContentProvider(Ljava/lang/Class;Ljava/lang/String;)Landroid/content/ContentProvider;",
+        [.Obj { o: droid.Java.class("top/supergeoff/fake/Documents")? }, .Text { s: "fake.documents" }])?.as_obj()
+    assert !provider.is_null()
+    reset()?
+}
+
+@export("Java_top_supergeoff_dictee_RoboFiles_folderListsReadsAndDeletes")
+pub fn folder_lists(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Folder.Live } { try {
+            folder_setup()?
+            let _ = put(NAME, "abc")?
+            let _ = put("Call-20261030160503.mp3", "12345")?
+            let _ = put("$NAME.part", "x")?
+            let _ = put("notes.txt", "x")?
+            let _ = put("<none>", "x")?
+            let listed = try model.Folder.list(tree_address())
+            assert listed is .Ok(_)
+            if listed is .Ok(files) {
+                assert files.len() == 2
+                assert files[0].file_name == NAME && files[0].size == 3
+                assert files[1].size == 5
+            }
+            assert (try read_all(NAME)) == .Ok("abc")
+            assert droid.phone_uri(tree_address(), NAME).is_some()
+            assert droid.phone_uri(tree_address(), "absent") is .None
+            let absent = try model.Folder.open(tree_address(), "absent")
+            assert absent is .Err(_)
+            if absent is .Err(e) { assert e.message == "Fichier absent du dossier du téléphone : absent" }
+            let unplayable = droid.open_descriptor(tree_address(), "absent")
+            assert unplayable is .Err(_)
+            if unplayable is .Err(why) { assert why == "fichier introuvable dans le dossier du téléphone" }
+
+            tell("fake.refuse_delete", "1")?
+            let refused = try model.Folder.delete(tree_address(), NAME)
+            assert refused is .Err(_)
+            assert content_of(NAME)? == "abc"
+            forget("fake.refuse_delete")?
+            assert outcome(try model.Folder.delete(tree_address(), NAME)) == "ok"
+            assert outcome(try model.Folder.delete(tree_address(), NAME)) == "ok"
+            assert content_of(NAME)? == "<absent>"
+
+            tell("fake.deny", "1")?
+            let denied = try model.Folder.list(tree_address())
+            assert denied is .Err(_)
+            if denied is .Err(e) {
+                assert e.message == droid.PHONE_INACCESSIBLE
+                assert e.detail == "${droid.PHONE_INACCESSIBLE} (cause : SecurityException : fake)"
+                assert e.why == .Phone
+            }
+            assert droid.phone_uri(tree_address(), NAME) is .None
+            passed("RoboFiles.folderListsReadsAndDeletes")?
+        } catch { e => droid.died(e) } } }
+    } }
+}
+
+priv fn read_all(name: str) -> str needs { model.Folder } fails { model.Failed } {
+    let handle = model.Folder.open(tree_address(), name)?
+    defer model.Folder.close(handle)
+    let out: Vec<u8> = []
+    loop {
+        let block = model.Folder.read(handle, 2)?
+        if block.is_empty() { break }
+        out.append_move(block)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@export("Java_top_supergeoff_dictee_RoboFiles_folderWritesAndReplaces")
+pub fn folder_writes(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Folder.Live } { try {
+            folder_setup()?
+            let _ = put("$NAME.part", "left")?
+            assert written("one", false) == "ok"
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "one"
+            let _ = put("$NAME.old", "stale")?
+            assert written("two", true) == "ok"
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "two"
+            assert written("three", false) == "Le fichier « $NAME » existe déjà dans le dossier du téléphone."
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "two"
+
+            // A lone `.old` takes its name back, before anything else.
+            reset()?
+            let _ = put("$NAME.old", "old")?
+            let handle = try model.Folder.prepare(tree_address(), NAME, .Bytes { bytes: std.bytes.of_str("new") })
+            assert handle is .Ok(_)
+            assert content_of(NAME)? == "old" && content_of("$NAME.part")? == "new"
+            assert told("fake.mime")? == "application/octet-stream"
+            if handle is .Ok(h) { model.Folder.abandon(h) }
+            assert names()? == [NAME.clone()]
+
+            // From a private file, in one call.
+            let cache = droid.obj(droid.Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+            let path = "${droid.text(cache, "java/io/File.getPath()Ljava/lang/String;", [])? ?? ""}/source"
+            let out = droid.Java.make("java/io/FileOutputStream(Ljava/lang/String;)", [.Text { s: path.clone() }])?
+            droid.unit(out, "java/io/FileOutputStream.write([B)V", [.Bytes { b: std.bytes.of_str("private") }])?
+            droid.unit(out, "java/io/FileOutputStream.close()V", [])?
+            assert outcome(try model.Folder.write(tree_address(), NAME, .Private { path: path.clone() })) == "ok"
+            assert content_of(NAME)? == "private"
+            assert outcome(try model.Folder.write(tree_address(), NAME, .Private { path: "$path-none" })) == droid.PHONE_INACCESSIBLE
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "private"
+            passed("RoboFiles.folderWritesAndReplaces")?
+        } catch { e => droid.died(e) } } }
+    } }
+}
+
+/// Each failure keeps a readable file; after the final rename the new one stays and the error goes up.
+@export("Java_top_supergeoff_dictee_RoboFiles_folderFailedWritesKeepTheOldFile")
+pub fn folder_failures(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Folder.Live } { try {
+            folder_setup()?
+            let _ = put(NAME, "old")?
+            tell("fake.no_rename", "1")?
+            assert written("new", true) == "Le dossier du téléphone ne permet pas de renommer les fichiers. Choisis un autre dossier dans Réglages."
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "old"
+
+            reset()?
+            let _ = put(NAME, "old")?
+            tell("fake.fail_rename_to", NAME)?
+            assert written("new", true) == droid.PHONE_INACCESSIBLE
+            // The restore fails too: the old content stays under `.old`.
+            assert names()? == ["$NAME.old"] && content_of("$NAME.old")? == "old"
+            assert written("new", true) == "Le dossier du téléphone ne permet pas de rendre son nom à « $NAME.old ». Renomme-le à la main."
+
+            reset()?
+            let _ = put(NAME, "old")?
+            tell("fake.unreadable", "1")?
+            assert written("new", true) == droid.PHONE_INACCESSIBLE
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "new"
+
+            reset()?
+            let _ = put(NAME, "old")?
+            tell("fake.wrong_name", NAME)?
+            assert written("new", true) == "Le dossier du téléphone a nommé le fichier « $NAME (1) » au lieu de « $NAME »."
+            assert content_of(NAME)? == "old" && content_of("$NAME (1)")? == "new"
+
+            // The file appears between the two checks of a write that must not replace.
+            reset()?
+            tell("fake.appear_at", "3")?
+            assert written("new", false) == "Le fichier « $NAME » existe déjà dans le dossier du téléphone."
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "appeared"
+            // The final rename alone fails: everything is undone.
+            reset()?
+            let _ = put(NAME, "old")?
+            tell("fake.fail_part", "1")?
+            let lost: Result<(), model.Failed> = try {
+                let h = model.Folder.prepare(tree_address(), NAME, .Bytes { bytes: std.bytes.of_str("new") })?
+                model.Folder.promote(h, true)?
+            }
+            forget("fake.fail_part")?
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "old"
+            assert lost is .Err(_)
+            if lost is .Err(e) { assert e.detail == "${droid.PHONE_INACCESSIBLE} (cause : IllegalStateException : fake)" }
+            let gone = try model.Folder.write(tree_address(), NAME, .Private { path: "/none/x" })
+            assert gone is .Err(_)
+            if gone is .Err(e) { assert e.detail == "${droid.PHONE_INACCESSIBLE} (cause : FileNotFoundException : /none/x (No such file or directory))" }
+            assert names()? == [NAME.clone()] && content_of(NAME)? == "old"
+            passed("RoboFiles.folderFailedWritesKeepTheOldFile")?
+        } catch { e => droid.died(e) } } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboFiles_folderRightIsKept")
+pub fn folder_right(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            folder_setup()?
+            assert !droid.has_folder_access(tree_address())
+            assert outcome(try droid.keep_folder(tree_address())) == "ok"
+            assert droid.has_folder_access(tree_address())
+            assert droid.display_path(tree_address()) == "Download/Dictée"
+            assert droid.display_path("not a tree") == "not a tree"
+            droid.release_folder(tree_address())
+            assert !droid.has_folder_access(tree_address())
+
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            droid.pick_folder(activity, 7)?
+            let shadow = droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Activity;)Lorg/robolectric/shadows/ShadowActivity;",
+                [.Obj { o: activity }])?.as_obj()
+            let intent = droid.obj(shadow, "org/robolectric/shadows/ShadowActivity.getNextStartedActivity()Landroid/content/Intent;", [])?
+            assert droid.text(intent, "android/content/Intent.getAction()Ljava/lang/String;", [])? == .Some("android.intent.action.OPEN_DOCUMENT_TREE")
+            let start = droid.obj(intent, "android/content/Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;",
+                [.Text { s: "android.provider.extra.INITIAL_URI" }])?
+            assert droid.text(start, "java/lang/Object.toString()Ljava/lang/String;", [])?
+                == .Some("content://com.android.externalstorage.documents/document/primary%3ADownload")
+            let back = droid.Java.make("android/content/Intent()", [])?
+            assert droid.picked_folder(-1, back)? is .None
+            let _ = droid.obj(back, "android/content/Intent.setData(Landroid/net/Uri;)Landroid/content/Intent;",
+                [.Obj { o: droid.parse_uri(tree_address())? }])?
+            assert droid.picked_folder(-1, back)? == .Some(tree_address())
+            assert droid.picked_folder(0, back)? is .None
+            passed("RoboFiles.folderRightIsKept")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn preference(file: str, name: str) -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    let prefs = droid.obj(droid.Java.app(), "android/content/Context.getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+        [.Text { s: file.clone() }, .Int { v: 0 }])?
+    droid.text(prefs, "android/content/SharedPreferences.getString(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        [.Text { s: name.clone() }, .MaybeText { s: .None }])?
+}
+
+/// The cipher of version 0.13.1 reads what is kept under `file` and `alias`.
+priv fn read_as_0_13(file: str, alias: str, key_ref: str) -> str needs { droid.Java } fails { droid.Thrown } {
+    let encoded = preference(file, key_ref)? ?? ""
+    let data = droid.Java.bytes(droid.Java.static_call("android/util/Base64.decode(Ljava/lang/String;I)[B", [.Text { s: encoded }, .Int { v: 2 }])?.as_obj())
+    let c = droid.Java.static_call("javax/crypto/Cipher.getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;", [.Text { s: "AES/GCM/NoPadding" }])?.as_obj()
+    let spec = droid.Java.make("javax/crypto/spec/GCMParameterSpec(I[B)", [.Int { v: 128 }, .Bytes { b: data[0..12].to_vec() }])?
+    droid.unit(c, "javax/crypto/Cipher.init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+        [.Int { v: 2 }, .Obj { o: kept("fake.key.$alias")? }, .Obj { o: spec }])?
+    let plain = droid.Java.bytes(droid.obj(c, "javax/crypto/Cipher.doFinal([B)[B", [.Bytes { b: data[12..data.len()].to_vec() }])?)
+    std.text.from_utf8_lossy(plain)
+}
+
+priv fn refused(r: Result<str, model.Failed>) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e.why == .Key && e.message == droid.KEY_UNREADABLE
+    }
+}
+
+/// The same aliases, preference files and format as version 0.13.1.
+@export("Java_top_supergeoff_dictee_RoboFiles_keysKeepTheFormatOfTheOriginal")
+pub fn keys_format(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Keys.Live } { try {
+            install_keystore()?
+            forget("fake.key.transcription-credentials-v1")?
+            forget("fake.key.synthesis-credentials-v1")?
+            // A read never creates a key.
+            assert refused(try model.Keys.read(.Transcription, "none"))
+            assert kept("fake.key.transcription-credentials-v1")?.is_null()
+
+            let saved = try model.Keys.save(.Transcription, "clé secrète")
+            assert saved is .Ok(_)
+            if saved is .Ok(key_ref) {
+                assert key_ref.len() == 36
+                // Twelve bytes of IV, the text and a tag of 16, without a line break.
+                let stored = preference("transcription-credentials", key_ref)? ?? ""
+                assert !stored.contains("\n")
+                assert droid.Java.bytes(droid.Java.static_call("android/util/Base64.decode(Ljava/lang/String;I)[B",
+                    [.Text { s: stored }, .Int { v: 2 }])?.as_obj()).len() == 12 + "clé secrète".len() + 16
+                assert !(preference("transcription-credentials", key_ref)? ?? "").contains("secr")
+                assert read_as_0_13("transcription-credentials", "transcription-credentials-v1", key_ref)? == "clé secrète"
+                assert (try model.Keys.read(.Transcription, key_ref)) == .Ok("clé secrète")
+                // The other kind has neither the value nor the key.
+                assert refused(try model.Keys.read(.Synthesis, key_ref))
+
+                let spec = kept("fake.spec")?
+                let kind = "android/security/keystore/KeyGenParameterSpec"
+                assert droid.text(spec, "$kind.getKeystoreAlias()Ljava/lang/String;", [])? == .Some("transcription-credentials-v1")
+                assert droid.int(spec, "$kind.getPurposes()I", [])? == 3
+                // The size is left to the platform.
+                assert droid.int(spec, "$kind.getKeySize()I", [])? == -1
+                // Twelve bytes or less are not a key.
+                let prefs = droid.obj(droid.Java.app(), "android/content/Context.getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+                    [.Text { s: "transcription-credentials" }, .Int { v: 0 }])?
+                let editor = "android/content/SharedPreferences$$Editor"
+                let edit = droid.obj(prefs, "android/content/SharedPreferences.edit()L$editor;", [])?
+                let _ = droid.obj(edit, "$editor.putString(Ljava/lang/String;Ljava/lang/String;)L$editor;",
+                    [.Text { s: "court" }, .Text { s: "AAAAAAAAAAAAAAAA" }])?
+                assert droid.bool(edit, "$editor.commit()Z", [])?
+                assert refused(try model.Keys.read(.Transcription, "court"))
+                for (member, value) in [("getBlockModes", "GCM"), ("getEncryptionPaddings", "NoPadding")] {
+                    let list = droid.Java.items(droid.obj(spec, "$kind.$member()[Ljava/lang/String;", [])?)
+                    assert list.len() == 1 && droid.Java.text(list[0]) == value
+                }
+
+                // What another version wrote under the same names is read.
+                let synthesis = try model.Keys.save(.Synthesis, "autre")
+                assert synthesis is .Ok(_)
+                if synthesis is .Ok(other) { assert read_as_0_13("synthesis-credentials", "synthesis-credentials-v1", other)? == "autre" }
+
+                assert (try model.Keys.remove(.Transcription, key_ref)) is .Ok(_)
+                assert preference("transcription-credentials", key_ref)? is .None
+                assert refused(try model.Keys.read(.Transcription, key_ref))
+            }
+            let again = try model.Keys.save(.Transcription, "x")
+            if again is .Ok(key_ref) {
+                forget("fake.key.transcription-credentials-v1")?
+                assert refused(try model.Keys.read(.Transcription, key_ref))
+            }
+            remove_keystore()?
+            // Robolectric has no Android Keystore of its own.
+            assert refused(try model.Keys.save(.Transcription, "x"))
+            passed("RoboFiles.keysKeepTheFormatOfTheOriginal")?
+        } catch { e => droid.died(e) } } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboFiles_journalIsExportedAndCopied")
+pub fn journal_export(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            assert outcome(try droid.share_journal(activity, "2026-12-30", "ligne é\n")) == "ok"
+            let shadow = droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Activity;)Lorg/robolectric/shadows/ShadowActivity;",
+                [.Obj { o: activity }])?.as_obj()
+            let chooser = droid.obj(shadow, "org/robolectric/shadows/ShadowActivity.getNextStartedActivity()Landroid/content/Intent;", [])?
+            assert droid.text(chooser, "android/content/Intent.getAction()Ljava/lang/String;", [])? == .Some("android.intent.action.CHOOSER")
+            let send = droid.obj(chooser, "android/content/Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;",
+                [.Text { s: "android.intent.extra.INTENT" }])?
+            assert droid.text(send, "android/content/Intent.getType()Ljava/lang/String;", [])? == .Some("text/plain")
+            let uri = droid.obj(send, "android/content/Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;",
+                [.Text { s: "android.intent.extra.STREAM" }])?
+            assert droid.text(uri, "java/lang/Object.toString()Ljava/lang/String;", [])?
+                == .Some("content://top.supergeoff.dictee.files/export/dictee-journal-2026-12-30.txt")
+            assert droid.int(send, "android/content/Intent.getFlags()I", [])? & 1 == 1
+            let cache = droid.obj(droid.Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+            let file = droid.Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)",
+                [.Obj { o: cache }, .Text { s: "export/dictee-journal-2026-12-30.txt" }])?
+            assert droid.long(file, "java/io/File.length()J", [])? == 9
+
+            // No activity can open the share sheet from the application itself.
+            let unshared = try droid.share_journal(droid.Java.app(), "2026-12-30", "x")
+            assert unshared is .Err(_)
+            if unshared is .Err(e) { assert e.message == "Export impossible" }
+
+            droid.copy_journal("== 2026-12-30 ==\n")
+            let clipboard = droid.system_service("clipboard")?
+            let clip = droid.obj(clipboard, "android/content/ClipboardManager.getPrimaryClip()Landroid/content/ClipData;", [])?
+            let item = droid.obj(clip, "android/content/ClipData.getItemAt(I)Landroid/content/ClipData$$Item;", [.Int { v: 0 }])?
+            assert droid.text(droid.obj(item, "android/content/ClipData$$Item.getText()Ljava/lang/CharSequence;", [])?,
+                "java/lang/Object.toString()Ljava/lang/String;", [])? == .Some("== 2026-12-30 ==\n")
+            let said = droid.Java.static_call("org/robolectric/shadows/ShadowToast.getTextOfLatestToast()Ljava/lang/String;", [])?.as_obj()
+            assert droid.Java.text(said) == "Journal copié"
+            passed("RoboFiles.journalIsExportedAndCopied")?
+        } catch { e => droid.died(e) } }
+    } }
+}

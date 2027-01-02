@@ -1,0 +1,55 @@
+namespace droid
+
+priv fn ready(duration: i32) -> Playback {
+    let p = Playback {}
+    assert p.prepared(duration).is_empty()
+    p
+}
+
+test "nothing plays before the player is ready" {
+    let p = Playback {}
+    assert p.toggle().is_empty() && !p.playing
+    assert p.seek(0.5).is_empty() && p.pause().is_empty()
+}
+
+test "toggle alternates play and pause" {
+    let p = ready(1000)
+    assert p.toggle() == [PlayerCommand.Start] && p.playing
+    assert p.toggle() == [PlayerCommand.Pause] && !p.playing
+}
+
+test "a position asked early is applied once, within the duration" {
+    let p = Playback {}
+    assert p.play_from(9000).is_empty()
+    assert p.prepared(5000) == [PlayerCommand.Seek { ms: 5000 }, .Start]
+    assert p.position_ms == 5000 && p.playing && p.pending_ms is .None
+    assert p.play_from(-3) == [PlayerCommand.Seek { ms: 0 }]
+    assert p.play_from(99999999999) == [PlayerCommand.Seek { ms: 5000 }]
+}
+
+test "the bar seeks without changing the playback" {
+    let p = ready(2000)
+    assert p.seek(1.5) == [PlayerCommand.Seek { ms: 2000 }] && !p.playing
+    assert p.seek(0.25) == [PlayerCommand.Seek { ms: 500 }]
+}
+
+test "the end stops and rewinds" {
+    let p = ready(2000)
+    let _ = p.play_from(1500)
+    p.completed()
+    assert !p.playing && p.position_ms == 0
+}
+
+test "the activity that stops pauses" {
+    let p = ready(2000)
+    assert p.pause().is_empty()
+    let _ = p.toggle()
+    assert p.pause() == [PlayerCommand.Pause] && !p.playing
+}
+
+test "a failure releases for good, with its cause" {
+    let p = ready(2000)
+    assert p.fail(player_error_reason(1, -38)) == [PlayerCommand.Release]
+    assert p.failure == .Some("erreur du lecteur 1 (-38)")
+    assert p.toggle().is_empty() && p.play_from(10).is_empty()
+}

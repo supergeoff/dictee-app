@@ -1,0 +1,36 @@
+/// The notifications of the work in progress and of the results.
+namespace droid
+
+priv const RESULTS: str = "processing-results"
+
+/// Replaces the notification of this id.
+pub fn show_notice(id: i32, notice: Obj) needs { Java } fails { Thrown } {
+    unit(system_service("notification")?, "$MANAGER.notify(ILandroid/app/Notification;)V", [.Int { v: id }, .Obj { o: notice }])?
+}
+
+/// The result of a task, tagged with it: a later one replaces it. Touching it only removes it. Nothing without
+/// the permission of Android 13, and a `SecurityException` is ignored.
+pub fn result_notice(tag: str, title: str, text: str) needs { Java } fails { Thrown } {
+    try { post_result(tag, title, text)? } catch { e => if e.class != "java.lang.SecurityException" { fail e } }
+}
+
+priv fn post_result(tag: str, title: str, text: str) needs { Java } fails { Thrown } {
+    if Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() >= 33
+        && !granted("android.permission.POST_NOTIFICATIONS")? { return }
+    // IMPORTANCE_DEFAULT.
+    make_channel(RESULTS, "Résultats des traitements", 3)?
+    let builder = Java.make("$NOTICE(Landroid/content/Context;Ljava/lang/String;)", [.Obj { o: Java.app() }, .Text { s: RESULTS }])?
+    let big = Java.make("$STYLE()", [])?
+    let _ = obj(big, "$STYLE.bigText(Ljava/lang/CharSequence;)L$STYLE;", [.Text { s: text.clone() }])?
+    let icon = Java.static_field("android/R$$drawable.stat_notify_more:I")?.as_int()
+    let _ = obj(builder, "$NOTICE.setSmallIcon(I)L$NOTICE;", [.Int { v: icon }])?
+    let _ = obj(builder, "$NOTICE.setContentTitle(Ljava/lang/CharSequence;)L$NOTICE;", [.Text { s: title.clone() }])?
+    let _ = obj(builder, "$NOTICE.setContentText(Ljava/lang/CharSequence;)L$NOTICE;", [.Text { s: text.clone() }])?
+    let _ = obj(builder, "$NOTICE.setStyle(Landroid/app/Notification$$Style;)L$NOTICE;", [.Obj { o: big }])?
+    // As the builder of androidx did: the time is shown.
+    let _ = obj(builder, "$NOTICE.setShowWhen(Z)L$NOTICE;", [.Bool { v: true }])?
+    let _ = obj(builder, "$NOTICE.setAutoCancel(Z)L$NOTICE;", [.Bool { v: true }])?
+    let built = obj(builder, "$NOTICE.build()Landroid/app/Notification;", [])?
+    unit(system_service("notification")?, "$MANAGER.notify(Ljava/lang/String;ILandroid/app/Notification;)V",
+        [.Text { s: tag.clone() }, .Int { v: 0 }, .Obj { o: built }])?
+}

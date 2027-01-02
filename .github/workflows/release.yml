@@ -22,6 +22,31 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: SDK et NDK Android
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      # L'archive d'une version fixe, contrôlée par son empreinte SHA-256. Blood demande un processeur x86-64-v3.
+      - name: Blood 0.0.28
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$archive"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Contrôles du code
+        run: |
+          blood check
+          blood lint
+
+      # Ces étapes téléchargent aussi toutes les dépendances et ne voient aucun secret.
+      - name: Tests Robolectric
+        run: blood run tools.main -- robolectric
+
+      # La commande release joue les tests unitaires. Les secrets ne sont visibles qu'ici.
       - name: Tests, construction et contrôle de la signature
         env:
           KEYSTORE_BASE64: ${{ secrets.DICTEE_KEYSTORE_BASE64 }}
@@ -35,7 +60,7 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$DICTEE_KEYSTORE"
           unset KEYSTORE_BASE64
           trap 'rm -f "$DICTEE_KEYSTORE"' EXIT
-          if [ "$GITHUB_REF_TYPE" = tag ]; then scripts/release.sh "$GITHUB_REF_NAME"; else scripts/release.sh; fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then blood run tools.main -- release "$GITHUB_REF_NAME"; else blood run tools.main -- release; fi
 
       - name: Publier la release
         if: github.ref_type == 'tag'

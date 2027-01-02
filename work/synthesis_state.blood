@@ -1,0 +1,18 @@
+/// Whether a MD still matches the VTT it was made from.
+namespace work
+
+pub fn provenance_status(
+    provenance: Option<model.SynthesisProvenance>,
+    folder_uri: str,
+    vtt_sha256: Option<str>,
+    md_sha256: Option<str>,
+) -> model.ProvenanceStatus {
+    let .Some(p) = provenance else { return .Unknown }
+    let .Some(vtt) = vtt_sha256 else { return .Unknown }
+    let .Some(md) = md_sha256 else { return .Unknown }
+    if p.folder_uri != folder_uri || model.is_blank(vtt) || model.is_blank(md) || model.is_blank(p.vtt_sha256)
+        || model.is_blank(p.md_sha256) || p.md_sha256 != md {
+        return .Unknown
+    }
+    if p.vtt_sha256 == vtt { .Current } else { .Stale }
+}

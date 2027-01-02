@@ -1,0 +1,157 @@
+/// The box: list, search, association and settings.
+namespace app
+
+
+/// Keeps what the user was doing and asks for the Bluetooth permissions.
+pub fn ask_bluetooth(core: app.Core, move resume: app.Resume) needs { app.Phone, model.Bell } {
+    core.live.update({ mut v => v.after_bluetooth = .Some(resume.clone()) })
+    app.Phone.ask(.BluetoothPermission)
+}
+
+/// The list of the box replaces the kept one; a failure keeps it. True also when there is nothing to read:
+/// no box, the background, a recovery or a search.
+pub fn read_box_list(core: app.Core)
+-> bool needs { app.BoxHost, state.Disk, state.Alerts, model.Bell, std.tasks.Tasks } fails { model.Failed } {
+    core.safety.with_transfer_lock({ =>
+        records.read_box_list_for_foreground(
+            core.gate,
+            { => core.repo.get().device_address.clone() },
+            { => core.live.with({ mut v => v.live.recovering || v.searching }) },
+            { address => try app.BoxHost.list(address) },
+            { address, entries =>
+                let _ = core.repo.update({ mut s => records.store_box_list(mut s, address, entries) })
+            },
+        )?
+    })?
+}
+
+/// Reads the list, asking for the permissions first. The reading shows as a refresh.
+pub fn connect_box(core: app.Core) -> Option<app.CoreJob> needs { app.Phone, model.Bell } {
+    if !app.Phone.has_bluetooth() {
+        ask_bluetooth(core, .ConnectBox)
+        return .None
+    }
+    core.live.update({ mut v => v.live.connecting_box_lists += 1 })
+    .Some(.ConnectBox)
+}
+
+pub fn connect_box_read(core: app.Core) needs { CoreMachine } fails { model.Failed } {
+    defer core.live.update({ mut v => v.live.connecting_box_lists -= 1 })
+    if !read_box_list(core)? { say(core, OUT_OF_RANGE) }
+}
+
+// --- The search
+
+/// Raises the flag at once: a sheet closed before the job runs must find it lowered for good.
+pub fn start_search(core: app.Core) -> app.CoreJob needs { model.Bell } {
+    core.live.update({ mut v => v.searching = true })
+    .CloseForSearch
+}
+
+/// Closes the link and waits for it, so that the box advertises again. A recovery keeps its link, and a
+/// search already over leaves it alone.
+pub fn close_for_search(core: app.Core) needs { app.BoxHost } fails { model.Failed } {
+    if core.live.with({ mut v => v.searching && !v.live.recovering }) { app.BoxHost.disconnect()? }
+}
+
+pub fn end_search(core: app.Core) needs { model.Bell } {
+    core.live.update({ mut v => v.searching = false })
+}
+
+pub fn cancel_search(core: app.Core) -> Option<app.CoreJob> needs { app.Phone, model.Bell } {
+    end_search(core)
+    connect_box(core)
+}
+
+// --- The association
+
+/// The refresh slot is taken before anything changes, so that the empty list says it is being read.
+pub fn associate(core: app.Core, name: str, address: str) -> app.CoreJob needs { model.Bell } {
+    end_search(core)
+    let started = provide { app.Indicator(core.live.lock()) } { core.refreshes.try_start() }
+    .Associate { name: name.clone(), address: address.clone(), started }
+}
+
+pub fn associate_job(core: app.Core, name: str, address: str, started: bool)
+needs { CoreMachine } fails { model.Failed } {
+    provide { app.Indicator(core.live.lock()) } {
+        // Written while the slot is still held: a waiting refresh writes nothing before it.
+        if (try save_association(core, name, address)) is .Err(e) { log_failure(e) }
+        if started { core.refreshes.finish()? }
+    }
+}
+
+priv fn save_association(core: app.Core, name: str, address: str) needs { CoreMachine } fails { model.Failed } {
+    let saved = core.safety.with_transfer_lock({ =>
+        core.repo.update({ mut s =>
+            s.device_address = .Some(address.clone())
+            s.device_name = .Some(name.clone())
+            s.box_list = []
+            s.box_status = .None
+        })
+    })?
+    if saved is .Err(_) { return }
+    core.live.update({ mut v => v.live.box_status_address = .None })
+    model.Log.add(.App, "Boîtier associé : $name ($address)")
+    app.BoxHost.disconnect()?
+    if app.Phone.has_bluetooth() { let _ = read_box_list(core)? }
+}
+
+// --- The settings
+
+/// One write at a time; the controls are greyed until it ends.
+pub fn set_box_setting(core: app.Core, setting: model.BoxSetting) -> Option<app.CoreJob> needs { model.Bell } {
+    if !core.admission.try_start() { return .None }
+    core.live.update({ mut v => v.live.setting_box = true })
+    .Some(.SetBoxSetting { setting })
+}
+
+pub fn set_box_setting_job(core: app.Core, setting: model.BoxSetting) needs { CoreMachine } fails { model.Failed } {
+    defer core.admission.finish()
+    defer core.live.update({ mut v => v.live.setting_box = false })
+    write_box_setting(core, setting)?
+}
+
+/// A write needs a fresh reading of the current link and nothing using the box.
+priv fn box_setting_writable(core: app.Core, address: str) -> bool needs { app.BoxHost } {
+    let published: Option<str> = if core.publisher.publication() is .Some(p) {
+        .Some(p.reading.address.clone())
+    } else {
+        .None
+    }
+    box.status_fresh(.Some(address.clone()), published, app.BoxHost.status())
+        && core.live.with({ mut v =>
+            !v.live.recovering && !v.live.deleting && !v.live.refreshing && v.live.connecting_box_lists == 0
+                && !v.searching
+        })
+}
+
+priv fn write_box_setting(core: app.Core, setting: model.BoxSetting) needs { CoreMachine } fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    let .Some(address) = core.repo.get().device_address else { return }
+    if !box_setting_writable(core, address) { return }
+    core.safety.with_transfer_lock({ =>
+        let same = core.repo.get().device_address is .Some(now) && now == address
+        if same && box_setting_writable(core, address) { send_setting(core, address, setting)? }
+    })?
+}
+
+/// Sends once. Any failure but a cancellation leaves the setting unverified.
+priv fn send_setting(core: app.Core, address: str, setting: model.BoxSetting)
+needs { app.BoxHost, model.Bell } fails { model.Failed } {
+    let publication: Option<box.Publication> = .None
+    let message = try {
+        let (result, published) = app.BoxHost.write_setting(address, setting)?
+        publication = .Some(published.clone())
+        box.setting_message(setting, result)
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            box.SETTING_UNVERIFIED.clone()
+        }
+    }
+    core.live.update({ mut v =>
+        v.live.message = .Some(message.clone())
+        v.live.message_publication = publication.clone()
+    })
+}

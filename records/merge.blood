@@ -1,0 +1,231 @@
+/// The box, the phone folder and the Drive folder joined into one list.
+namespace records
+
+@derive(std.Json, Eq, Copy)
+priv struct DriveMp3 {
+    r#type: Option<model.RecordType>
+    size: i64
+}
+
+@derive(std.Json, Eq)
+priv struct PhoneMatch {
+    parsed: model.RecordFile
+    file: model.PhoneFile
+}
+
+/// Newest first, one recording per 14-digit name. `on_unknown_flag` gets a box entry of unknown type.
+pub fn merge_recordings(
+    box: [model.Entry],
+    phone: [model.PhoneFile],
+    drive: Option<model.DriveListing>,
+    errors: Map<str, model.StepErrors>,
+    busy: model.Busy,
+    on_unknown_flag: (str, i32) -> (),
+) -> Vec<model.Recording> {
+    let box_by_name: Map<str, model.Entry> = Map.new()
+    for entry in box {
+        if model.DateTime.from_stamp(entry.name).is_some() { box_by_name.insert(entry.name.clone(), entry.clone()) }
+    }
+    let phone_by_name: Map<str, Vec<PhoneMatch>> = Map.new()
+    for file in phone {
+        let .Some(parsed) = parse_file_name(file.file_name) else { continue }
+        let name = parsed.name.clone()
+        let group = phone_by_name.shift_remove(name) ?? []
+        group.push(PhoneMatch { parsed, file: file.clone() })
+        phone_by_name.insert(name, move group)
+    }
+    let drive_mp3 = drive_mp3s(drive)
+    let documents: Map<str, model.RecordType> = Map.new()
+    if drive is .Some(listing) {
+        for file_name in listing.files.keys_view() {
+            let .Some(parsed) = parse_file_name(file_name) else { continue }
+            if parsed.kind != .Mp3 && !documents.contains(parsed.name) { documents.insert(parsed.name.clone(), parsed.r#type) }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for n in box_by_name.keys_view() { let _ = seen.insert(n.clone()) }
+    for n in phone_by_name.keys_view() { let _ = seen.insert(n.clone()) }
+    for n in drive_mp3.keys_view() { let _ = seen.insert(n.clone()) }
+    for n in documents.keys_view() { let _ = seen.insert(n.clone()) }
+    let names: Vec<str> = seen.items_view().to_vec()
+    names.sort()
+    let out: Vec<model.Recording> = []
+    for i in 0..names.len() {
+        let name = names[names.len() - 1 - i].clone()
+        let entry = box_by_name.get_cloned(name)
+        let matches = phone_by_name.get_cloned(name) ?? []
+        let mp3 = drive_mp3.get_cloned(name)
+        let files = model.PhoneFiles {}
+        for m in matches {
+            match m.parsed.kind {
+                .Mp3 => { if files.mp3.is_none() { files.mp3 = .Some(m.file.clone()) } }
+                .Vtt => { if files.vtt.is_none() { files.vtt = .Some(m.file.clone()) } }
+                .Md => { if files.md.is_none() { files.md = .Some(m.file.clone()) } }
+            }
+        }
+        let r#type: model.RecordType = if entry is .Some(e) {
+            record_type_from_flag(e.flag) ?? {
+                on_unknown_flag(name, e.flag)
+                .Note
+            }
+        } else if matches.len() > 0 {
+            matches[0].parsed.r#type
+        } else if mp3 is .Some(m) && m.r#type.is_some() {
+            m.r#type ?? .Note
+        } else {
+            documents.lookup(name) ?? .Note
+        }
+        let size = if entry is .Some(e) {
+            e.size
+        } else if files.mp3 is .Some(f) {
+            f.size
+        } else if mp3 is .Some(m) {
+            m.size
+        } else {
+            0
+        }
+        let state = display_state(name, files, drive, errors, busy)
+        out.push(model.Recording { name, r#type, size, on_box: entry.is_some(), phone_files: move files, state })
+    }
+    out
+}
+
+/// A prefixed name wins over the name of version 0.1.5; among prefixed ones the last wins.
+priv fn drive_mp3s(drive: Option<model.DriveListing>) -> Map<str, DriveMp3> {
+    let out: Map<str, DriveMp3> = Map.new()
+    let .Some(listing) = drive else { return out }
+    for file_name in listing.files.keys_view() {
+        let .Some(name) = legacy_mp3(file_name) else { continue }
+        out.insert(name, DriveMp3 { r#type: .None, size: listing.files.lookup(file_name) ?? 0 })
+    }
+    for file_name in listing.files.keys_view() {
+        let .Some(parsed) = parse_file_name(file_name) else { continue }
+        if parsed.kind != .Mp3 { continue }
+        out.insert(parsed.name.clone(), DriveMp3 { r#type: .Some(parsed.r#type), size: listing.files.lookup(file_name) ?? 0 })
+    }
+    out
+}
+
+/// The MP3 is on Drive under a prefixed name or the one of version 0.1.5.
+pub fn mp3_in_drive(name: str, drive: model.DriveListing) -> bool {
+    drive.files.contains("$name.mp3") || drive.files.contains(record_file_name(.Note, name, .Mp3))
+        || drive.files.contains(record_file_name(.Call, name, .Mp3))
+}
+
+priv fn in_drive(file_name: str, drive: model.DriveListing) -> bool {
+    if drive.files.contains(file_name) { return true }
+    let .Some(parsed) = parse_file_name(file_name) else { return false }
+    parsed.kind == .Mp3 && drive.files.contains("${parsed.name}.mp3")
+}
+
+priv fn missing_files(files: model.PhoneFiles, drive: model.DriveListing) -> Vec<model.PhoneFile> {
+    [f.clone() for slot in [files.mp3.clone(), files.vtt.clone(), files.md.clone()] if slot is .Some(f) && !in_drive(f.file_name, drive)]
+}
+
+/// Box recordings that are neither on the phone nor on Drive.
+pub fn to_recover(list: [model.Recording], drive: Option<model.DriveListing>) -> Vec<model.Recording> {
+    let out: Vec<model.Recording> = []
+    for r in list {
+        if !r.on_box || !r.phone_files.is_empty() { continue }
+        if drive is .Some(d) && mp3_in_drive(r.name, d) { continue }
+        out.push(r.clone())
+    }
+    out
+}
+
+priv fn has_recover_error(errors: Map<str, model.StepErrors>, name: str) -> bool {
+    let .Some(e) = errors.get_view(name) else { return false }
+    e.recover.is_some()
+}
+
+/// A failed recovery may leave a cut MP3 and Drive never replaces a file, so it is not sent.
+pub fn sendable(list: [model.Recording], errors: Map<str, model.StepErrors>) -> Vec<model.Recording> {
+    [r.clone() for r in list if !r.phone_files.is_empty() && !has_recover_error(errors, r.name)]
+}
+
+pub fn to_send_current(
+    list: [model.Recording],
+    drive: Option<model.DriveListing>,
+    local: model.LocalState,
+    hashes: Map<str, str>,
+) -> Vec<model.Recording> {
+    send_candidates(list, drive, local, local.drive_send_formats, hashes)
+}
+
+/// Sendable recordings with a file of these formats still to write on Drive.
+pub fn send_candidates(
+    list: [model.Recording],
+    drive: Option<model.DriveListing>,
+    local: model.LocalState,
+    formats: [model.FileKind],
+    hashes: Map<str, str>,
+) -> Vec<model.Recording> {
+    let destination = drive_destination(local)
+    let out: Vec<model.Recording> = []
+    for r in sendable(list, local.errors) {
+        let wanted = false
+        for kind in [model.FileKind.Mp3, model.FileKind.Vtt, model.FileKind.Md] {
+            if wanted || !formats.any({ k => k == kind }) { continue }
+            let .Some(file) = r.phone_files.get(kind) else { continue }
+            wanted = if drive is .Some(d) && destination is .Some(to) {
+                drive_action(file.file_name, kind, hashes.get_cloned(file.file_name), to, d.entries, local.drive_receipts) != .Skip
+            } else {
+                true
+            }
+        }
+        if wanted { out.push(r.clone()) }
+    }
+    out
+}
+
+pub fn drive_destination(local: model.LocalState) -> Option<model.DriveDestination> {
+    let .Some(account) = local.drive_account else { return .None }
+    let .Some(folder_id) = local.chosen_folder_id else { return .None }
+    .Some(model.DriveDestination { account: account.clone(), folder_id: folder_id.clone() })
+}
+
+/// The files still missing, with the exclusions.
+pub fn to_transcribe(
+    recordings: [model.Recording],
+    selected: Option<Vec<str>>,
+    errors: Map<str, model.StepErrors>,
+    active: [str],
+) -> model.SelectionResult {
+    let chosen = try select_files(recordings, selected, errors, active, .Missing)
+    match chosen {
+        .Ok(plan) => model.SelectionResult { candidates: [p.recording.clone() for p in plan.plans], excluded: plan.excluded.clone() }
+        // `select_files` only refuses a redo request.
+        .Err(_) => model.SelectionResult { candidates: [], excluded: Map.new() }
+    }
+}
+
+/// « Aujourd'hui », « Hier », else the day in words, for example « Jeudi 29 octobre ».
+pub fn day_label(date: model.Date, today: model.Date) -> str {
+    if date == today { return "Aujourd'hui" }
+    if date == today.plus_days(-1) { return "Hier" }
+    let weekday = date.weekday_name()
+    let first = weekday[0..1].clone()
+    let rest = weekday[1..weekday.len()].clone()
+    "${std.text.ascii_upper_str(first)}$rest ${date.day} ${date.month_name()}"
+}
+
+/// First true rule: error, recovering, sending, transcribing, on Drive, ready, recovered, on box.
+priv fn display_state(
+    name: str,
+    files: model.PhoneFiles,
+    drive: Option<model.DriveListing>,
+    errors: Map<str, model.StepErrors>,
+    busy: model.Busy,
+) -> model.DisplayState {
+    if errors.get_cloned(name) is .Some(e) {
+        for slot in [e.recover.clone(), e.send.clone(), e.transcribe.clone()] {
+            if slot is .Some(message) { return .Error { message: message.clone() } }
+        }
+    }
+    if busy.recovering is .Some(n) && n == name { return .Recovering { percent: busy.recovering_percent } }
+    if busy.sending is .Some(n) && n == name { return .Sending }
+    if busy.transcribing is .Some(n) && n == name { return .Transcribing { percent: busy.transcribing_percent } }
+    if drive is .Some(d) && mp3_in_drive(name, d) && missing_files(files, d).is_empty() { return .OnDrive }
+    if files.mp3.is_some() && files.vtt.is_some() && files.md.is_some() { return .Ready }
+    if files.is_empty() { .OnBox } else { .Recovered }
+}

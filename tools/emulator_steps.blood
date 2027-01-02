@@ -1,0 +1,185 @@
+/// The life of a recording: servers set, transcribed, renamed, notified, deleted, interrupted and resumed.
+namespace tools
+
+priv const ADDRESS: str = "https://localhost:8443/v1"
+
+/// Taps the node saying `label`, swiping the page up until it shows. With `field`, the last node described
+/// so: a label above a field may say the same.
+priv fn reach(r: Run, label: str, field: bool = false) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for _ in 0..7 {
+        let at: Option<(i64, i64)> = .None
+        for n in screen(r)? {
+            if (n.desc == label || n.text == label) && n.y < 2200 {
+                if field || at is .None { at = .Some((n.x, n.y)) }
+            }
+        }
+        if at is .Some((x, y)) {
+            let _ = shell(r, "input tap $x $y")?
+            return
+        }
+        let _ = shell(r, "input swipe 540 1700 540 700 600")?
+    }
+    fail Broken { why: "« $label » n'est nulle part dans la page" }
+}
+
+/// Waits for a node saying `label`, as long as the application works.
+priv fn wait_for(r: Run, label: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for _ in 0..40 {
+        for n in screen(r)? {
+            if n.text == label || n.desc == label { return }
+        }
+    }
+    fail Broken { why: "« $label » n'arrive pas" }
+}
+
+/// Typing and BACK wait for the keyboard: BACK without it leaves the page.
+priv fn keyboard(r: Run) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for _ in 0..20 {
+        if shell(r, "dumpsys input_method")?.contains("mInputShown=true") { return }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    fail Broken { why: "le clavier ne s'ouvre pas" }
+}
+
+priv fn fill(r: Run, label: str, value: str, erase: bool = false) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    reach(r, label, true)?
+    keyboard(r)?
+    if erase { let _ = shell(r, "input keyevent MOVE_END; input keyevent 67 67 67 67 67 67")? }
+    let _ = shell(r, "input text $value")?
+    back(r)?
+}
+
+priv fn configure(mut r: Run) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    tap(r, "Réglages")?
+    tap(r, "Transcription")?
+    fill(r, "Adresse du serveur (/v1)", ADDRESS, true)?
+    fill(r, "Clé", "cle-essai")?
+    reach(r, "Enregistrer")?
+    stored(r, "localhost:8443")?
+    snap(mut r, "transcription réglée")?
+    back(r)?
+    tap(r, "Synthèse")?
+    fill(r, "Adresse du serveur (/v1)", ADDRESS, true)?
+    fill(r, "Clé", "cle-essai")?
+    fill(r, "Modèle", "modele-essai")?
+    reach(r, "Enregistrer")?
+    stored(r, "modele-essai")?
+    reach(r, "Tester")?
+    wait_for(r, "Test de synthèse réussi.")?
+    snap(mut r, "synthèse réglée")?
+    back(r)?
+    back(r)?
+}
+
+priv fn notified(mut r: Run) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let _ = shell(r, "cmd statusbar expand-notifications")?
+    wait_for(r, "Traitement terminé")?
+    std.sys.Stdio.eprintln("étape notification")
+    let _ = shell(r, "cmd statusbar collapse")?
+}
+
+/// Plays three seconds and pauses at the same place. No dump is read meanwhile: `uiautomator` waits for a still screen,
+/// which the bar of a playing file is not, and would answer after the end of this one of 10 seconds.
+priv fn play_and_pause(r: Run) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let n = find(r, "Lecture")?
+    let _ = shell(r, "input tap ${n.x} ${n.y}")?
+    std.sys.Clock.sleep(std.time.millis(3000))
+    let _ = shell(r, "input tap ${n.x} ${n.y}")?
+    if !paused_midway(screen(r)?.view_of()) { fail Broken { why: "la lecture n'a pas avancé puis fait pause avant la fin" } }
+}
+
+/// Whether the player is paused before the end of the silent file: its button says to play, and a time of it has passed.
+pub fn paused_midway(nodes: [Seen]) -> bool {
+    nodes.any({ n => n.desc == "Lecture" }) && nodes.any({ n => n.text.starts_with("0:0") && n.text != "0:00" })
+}
+
+/// A recording whose synthesis exists, opened from a cold start: its text must be in a TextView of Android, which
+/// the tree of the screen alone does not show.
+priv fn cold_open(mut r: Run, title: str) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let _ = shell(r, "am force-stop $APP_ID")?
+    launch(r)?
+    tap(r, title)?
+    std.sys.Clock.sleep(std.time.millis(3000))
+    let views = shell(r, "dumpsys activity top")?
+    if !text_laid(views) { fail Broken { why: "la synthèse ouverte à froid n'est pas dans une TextView" } }
+    std.sys.Stdio.eprintln("étape synthèse ouverte à froid")
+}
+
+/// Whether `dumpsys activity top` shows, in the activity of the app, a visible TextView of some height, such as
+/// `TextView{1a V..D 0,0-912,1368}`. The dump holds other activities too, the home screen and its `BubbleTextView`.
+pub fn text_laid(views: str) -> bool {
+    let ours = false
+    for line in views.split("\n") {
+        let said = line.trim()
+        if said.starts_with("ACTIVITY ") { ours = said.starts_with("ACTIVITY $APP_ID/") }
+        if !ours || !line.contains("TextView{") || !line.contains(" V") { continue }
+        if !line.contains(" 0,0-0,0") && !line.contains(",0-0,") { return true }
+    }
+    false
+}
+
+/// The phone folder holds the transcript and the synthesis of `name`.
+priv fn written(r: Run, name: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for _ in 0..10 {
+        if documented(shell(r, "ls $PHONE_DIR")?, name) { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail Broken { why: "$name : le VTT ou le MD manque dans le dossier du téléphone" }
+}
+
+/// The phone folder lost every file of `name`, and only those.
+priv fn removed(r: Run, name: str, kept: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for _ in 0..10 {
+        if deleted(shell(r, "ls $PHONE_DIR")?, name, kept) { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail Broken { why: "$name : des fichiers restent dans le dossier du téléphone, ou $kept a disparu" }
+}
+
+priv fn recording(mut r: Run) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    tap(r, "Call · 10:00")?
+    snap(mut r, "fiche")?
+    play_and_pause(r)?
+    snap(mut r, "lecture en pause")?
+    tap(r, "Créer le VTT et le MD")?
+    wait_for(r, "MD : Fait")?
+    written(r, "Call-20260102100000")?
+    snap(mut r, "synthèse faite")?
+    notified(mut r)?
+    tap(r, "Transcription")?
+    snap(mut r, "transcription")?
+    tap(r, "A ✎")?
+    fill(r, "Nom de A", "Camille")?
+    reach(r, "Enregistrer")?
+    wait_for(r, "Camille ✎")?
+    stored(r, "Camille")?
+    snap(mut r, "locuteur renommé")?
+    cold_open(mut r, "Call · 10:00")?
+    tap(r, "Plus d'actions")?
+    snap(mut r, "actions")?
+    tap(r, "Supprimer partout")?
+    snap(mut r, "confirmation de suppression")?
+    tap(r, "Supprimer")?
+    wait_for(r, "DICTÉE")?
+    removed(r, "Call-20260102100000", "Note-20260101090000.mp3")?
+    snap(mut r, "après suppression")?
+}
+
+priv fn interrupted(mut r: Run) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    server_mode("401")?
+    tap(r, "Note · 09:00")?
+    tap(r, "Créer le VTT et le MD")?
+    wait_for(r, "VTT : Erreur")?
+    snap(mut r, "erreur de transcription")?
+    server_mode("slow")?
+    tap(r, "Réessayer le VTT")?
+    wait_for(r, "Annuler la transcription")?
+    snap(mut r, "transcription en cours")?
+    let _ = shell(r, "am force-stop $APP_ID")?
+    launch(r)?
+    snap(mut r, "reprise après arrêt forcé")?
+    server_mode("")?
+    wait_for(r, "MD : Fait")?
+    written(r, "Note-20260101090000")?
+    snap(mut r, "reprise terminée")?
+}

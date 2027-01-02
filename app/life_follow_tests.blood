@@ -1,0 +1,272 @@
+/// One follower for all: who starts its service, who waits for it, and what a dead process leaves.
+namespace app
+
+/// A task of the one recording, left at `phase` by a process that died.
+priv fn fw_left(dir: str, phase: model.TranscriptionPhase) -> str needs { FlowMachine, state.DiskFake, model.FolderFake } {
+    let core = ck_core(fl_state())
+    let flows = app.Flows.new(core, dir)
+    let id = ""
+    try {
+        id = flows.coordinator.start(.Some([FL_NAME.clone()]), .Missing, false)?[0].clone()
+        let _ = core.repo.update({ mut s => s.transcription_tasks[0].phase = phase })
+    } catch { _ => { assert false } }
+    flows.release()
+    core.release()
+    id
+}
+
+/// The periodic job of the first task, beside the follower.
+priv fn fw_job(cores: std.sync.Channel<app.Core>, both: std.sync.Channel<app.Flows>) needs { FlowMachine } {
+    let core = try { cores.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let flows = try { both.recv()? } catch { std.sync.ChannelClosed {} => {
+        core.release()
+        return
+    } }
+    let tasks = core.repo.get().transcription_tasks.clone()
+    if !tasks.is_empty() { let _ = try flows.coordinator.run_bounded(tasks[0].local_id) }
+    flows.release()
+    core.release()
+}
+
+priv fn fw_follow(cores: std.sync.Channel<app.Core>, both: std.sync.Channel<app.Flows>) needs { FlowMachine } {
+    let core = try { cores.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let flows = try { both.recv()? } catch { std.sync.ChannelClosed {} => {
+        core.release()
+        return
+    } }
+    let _ = try follow(core, flows)
+    flows.release()
+    core.release()
+}
+
+/// The job and the follower at the same time, in a new process.
+priv fn fw_both(dir: str) needs { FlowMachine } {
+    let core = app.Core.new(open_repo(), app.LiveCell.new())
+    core.gate.on_foreground()
+    let flows = app.Flows.new(core, dir)
+    let cores: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+    let both: std.sync.Channel<app.Flows> = std.sync.Channel.unbounded()
+    for _ in 0..2 {
+        fl_core(cores, core.share())
+        fl_give(both, flows.share())
+    }
+    scope {
+        let a = fork { fw_job(cores, both) }
+        let b = fork { fw_follow(cores, both) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    cores.close_drain({ move left => left.release() })
+    both.close_drain({ move left => left.release() })
+    flows.release()
+    core.release()
+}
+
+test "a request starts the service each time, in the foreground or during a recovery; the follower alone never does" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/follow-1")
+        request_following(core)
+        request_following(core)
+        assert PhoneFake.started() == 2 && fl_count("launch") == 2
+        assert core.live.with({ mut v => v.works }) == 2
+        fl_job(core, flows, .Follow)
+        fl_job(core, flows, .Follow)
+        assert core.live.with({ mut v => (v.works, v.follower) }) == (0, 0)
+        core.gate.on_background()
+        request_following(core)
+        assert PhoneFake.started() == 2 && core.live.with({ mut v => v.works }) == 0
+        core.live.with({ mut v => v.live.recovering = true })
+        request_following(core)
+        assert PhoneFake.started() == 3
+        fl_job(core, flows, .Follow)
+        core.live.with({ mut v => v.live.recovering = false })
+        FlScript.say("submit", "direct")
+        try { read_phone(core)? } catch { _ => { assert false } }
+        fl_job(core, flows, fl_byhand())
+        assert model.FolderFake.content("folder", "Call-$FL_NAME.md").is_some()
+        assert PhoneFake.started() == 3
+        flows.release()
+        core.release()
+    }
+}
+
+test "the queue asks for the follower through the rule of the service" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let held = std.sync.Shared.new_mutex<app.Core>(core.share())
+        provide { work.Told.Following(move held) } {
+            work.Told.launch()
+            core.gate.on_background()
+            work.Told.launch()
+        }
+        assert PhoneFake.started() == 1 && fl_count("launch") == 1
+        core.release()
+    }
+}
+
+test "a request during the follower waits for its end; one after a stop makes a new follower" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/follow-2")
+        // Another follower runs, as far as the live state tells.
+        core.live.with({ mut v =>
+            v.follower = 7
+            v.followers = 7
+        })
+        let cores: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+        let both: std.sync.Channel<app.Flows> = std.sync.Channel.unbounded()
+        for _ in 0..2 {
+            fl_core(cores, core.share())
+            fl_give(both, flows.share())
+        }
+        scope {
+            let joined = fork { fw_follow(cores, both) }
+            while core.live.with({ mut v => v.follow_generation }) == 0 { ck_pause() }
+            for _ in 0..60 { ck_pause() }
+            assert !joined.is_finished()
+            core.live.with({ mut v => v.follower = 0 })
+            std.tasks.Task.join_ok(move joined)
+            // It only waited.
+            assert core.live.with({ mut v => v.followers }) == 7
+            core.live.with({ mut v =>
+                v.follower = 7
+                v.follow_stopped = 7
+            })
+            let renewed = fork { fw_follow(cores, both) }
+            while core.live.with({ mut v => v.follow_generation }) == 1 { ck_pause() }
+            core.live.with({ mut v => v.follower = 0 })
+            std.tasks.Task.join_ok(move renewed)
+            assert core.live.with({ mut v => v.followers }) == 8
+        }
+        cores.close_drain({ move left => left.release() })
+        both.close_drain({ move left => left.release() })
+        flows.release()
+        core.release()
+    }
+}
+
+test "the job and the follower at once submit once" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let _ = fw_left("/follow-3", .Pending)
+        FlScript.say("submit", "direct")
+        fw_both("/follow-3")
+        assert fl_count("submit") == 1 && fl_count("complete") == 1
+    }
+}
+
+test "a process that dies during the submission never submits again, by the job nor by the follower" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let _ = fw_left("/follow-4", .Submitting)
+        fw_both("/follow-4")
+        assert fl_count("submit") == 0 && fl_count("complete") == 0
+        let task = state.DiskFake.stored().transcription_tasks[0].clone()
+        assert task.phase == .UnknownSubmission && !task.phase.is_terminal()
+    }
+}
+
+test "a process that dies during the call of the synthesis waits a minute before the next one" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let id = fw_left("/follow-5", .Pending)
+        FlScript.say("submit", "direct")
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        let flows = app.Flows.new(core, "/follow-5")
+        try {
+            let _ = flows.coordinator.run_bounded(id)?
+            let _ = core.repo.update({ mut s =>
+                s.transcription_tasks[0].phase = .Synthesizing
+                if s.transcription_tasks[0].synthesis is .Some(found) {
+                    let work = found.clone()
+                    work.phase = .Calling
+                    work.attempts = 1
+                    s.transcription_tasks[0].synthesis = .Some(work)
+                }
+            })
+            let before = fl_count("complete")
+            let now = model.Now.ms()
+            assert flows.coordinator.run_bounded(id)? == .Resume
+            assert fl_count("complete") == before
+            let tasks = core.repo.get().transcription_tasks.clone()
+            assert tasks[0].synthesis is .Some(w) && w.phase == .Ready
+                && w.next_attempt_at_millis is .Some(at) && at >= now + 60_000
+            assert fl_count("submit") == 1
+        } catch { _ => { assert false } }
+        flows.release()
+        core.release()
+    }
+}
+
+test "a request by hand counts as a work until its follower ends" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/follow-4")
+        FlScript.say("submit", "held")
+        let cores: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+        let both: std.sync.Channel<app.Flows> = std.sync.Channel.unbounded()
+        fl_core(cores, core.share())
+        fl_give(both, flows.share())
+        scope {
+            let going = fork { fl_twin(cores, both) }
+            let sent = fl_await("submit")
+            let works = core.live.with({ mut v => v.works })
+            FlScript.record("let go")
+            std.tasks.Task.join_ok(move going)
+            assert sent && works == 1
+        }
+        assert core.live.with({ mut v => v.works }) == 0
+        cores.close_drain({ move left => left.release() })
+        both.close_drain({ move left => left.release() })
+        flows.release()
+        core.release()
+    }
+}
+
+/// Held on the first task while another request comes. The second task is then handed over, which blocks the third
+/// until the periodic job suspends it: only a new round that still excludes the second one waits long enough.
+test "a request made during a round forces another, with the same exclusions" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let id = fw_left("/follow-6", .Pending)
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        let flows = app.Flows.new(core, "/follow-6")
+        model.FolderFake.put("folder", "Call-20260101140000.mp3", ck_mp3())
+        let _ = core.repo.update({ mut s =>
+            let unknown = s.transcription_tasks[0].clone()
+            unknown.local_id = "unknown"
+            unknown.recording_name = "20260101130000"
+            unknown.phase = .UnknownSubmission
+            let last = s.transcription_tasks[0].clone()
+            last.local_id = "last"
+            last.recording_name = "20260101140000"
+            last.mp3_name = "Call-20260101140000.mp3"
+            last.vtt_name = "Call-20260101140000.vtt"
+            s.transcription_tasks.push(unknown)
+            s.transcription_tasks.push(last)
+        })
+        FlScript.say("submit", "held")
+        FlScript.say("submit", "direct")
+        let cores: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+        let both: std.sync.Channel<app.Flows> = std.sync.Channel.unbounded()
+        for _ in 0..2 {
+            fl_core(cores, core.share())
+            fl_give(both, flows.share())
+        }
+        scope {
+            let first = fork { fw_follow(cores, both) }
+            let held = fl_await("submit")
+            let asked = fork { fw_follow(cores, both) }
+            while core.live.with({ mut v => v.follow_generation }) < 2 { ck_pause() }
+            FlScript.record("let go")
+            let done = fl_await("unschedule")
+            for _ in 0..300 { ck_pause() }
+            let _ = core.repo.update({ mut s => for t in mut s.transcription_tasks { if t.local_id == "unknown" { t.suspended = true } } })
+            std.tasks.Task.join_ok(move first)
+            std.tasks.Task.join_ok(move asked)
+            assert held && done
+        }
+        assert fl_submitted() == [id.clone(), "last"]
+        cores.close_drain({ move left => left.release() })
+        both.close_drain({ move left => left.release() })
+        flows.release()
+        core.release()
+    }
+}

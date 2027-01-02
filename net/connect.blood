@@ -1,0 +1,106 @@
+namespace net
+
+/// Connects to one address.
+priv fn dial(tok: std.tasks.CancelToken, peer: Target, ip: str, connect_ms: i64, end: Option<u64>) -> std.os.Fd
+needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Lost } {
+    try { guard(tok, end, false)? } catch { e => fail stopped(e) }
+    let wait = connect_ms.to_u64()
+    if end is .Some(at) { wait = std.num.min(wait, at - std.num.min(at, now_ms())) }
+    wait = std.num.max(wait, 1)
+    let timeout = std.os.Timespec { sec: (wait / 1000).to_i64(), nsec: (wait % 1000 * 1_000_000).to_i64() }
+    let .Ok(address) = try std.sys.SocketAddr.parse(if ip.contains(":") { "[$ip]:${peer.port}" } else { "$ip:${peer.port}" }) else {
+        fail lost(unresolved(peer.host))
+    }
+    let fd = match move try std.sys.Net.connect(address, .Some(timeout)) {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            try { guard(tok, end, false)? } catch { over => fail stopped(over) }
+            fail lost("Connexion impossible à ${peer.host} (port ${peer.port}) : ${io_cause(e)}.")
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail lost(interrupted(e))
+    }
+    move fd
+}
+
+/// The certificates of the first directory that is not empty, less those that the user turned off in the settings:
+/// Android then keeps a file of the same name in `removed` (`SystemCertificateSource`). They are read again
+/// for each connection.
+priv fn load_roots(cert_dirs: [str], removed: str) -> tls.TrustStore needs { std.sys.Fs } fails { Trouble } {
+    for dir in cert_dirs {
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        if entries.is_empty() { continue }
+        let pem = std.bytes.Bytes.new()
+        for entry in entries {
+            if removed != "" && (std.sys.Fs.exists("$removed/${entry.name}") ?? false) { continue }
+            let .Ok(text) = try std.sys.Fs.read_regular_bounded("$dir/${entry.name}", 1_048_576) else { continue }
+            // A broken file is left out alone.
+            let .Ok(_) = try tls.TrustStore.from_pem(text.view_of()) else { continue }
+            pem.push_bytes(text)
+            pem.push_byte(10)
+        }
+        let .Ok(roots) = try tls.TrustStore.from_pem(pem) else { break }
+        if roots.len() > 0 { return move roots }
+        break
+    }
+    fail Trouble.NotSent { detail: UNTRUSTED }
+}
+
+/// What the handshake needs, prepared before it: a failure leaves nothing on the wire.
+priv fn client_config(cert_dirs: [str], removed: str, host: str) -> (tls.ClientConfig, [u8; 32])
+needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let roots = load_roots(cert_dirs, removed)?
+    let .Ok(name) = try tls.ServerName.parse(std.text.ascii_lower_str(host)) else {
+        fail Trouble.NotSent { detail: "Le certificat ne correspond pas au serveur $host." }
+    }
+    let .Ok(random) = try std.sys.Random.bytes(32) else { fail Trouble.NotSent { detail: "Échec de la connexion sécurisée avec le serveur." } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32u64 { seed[i] = random[i] }
+    (tls.ClientConfig { server_name: name, roots: move roots, alpn: ["http/1.1"] }, seed)
+}
+
+/// Another route cannot help a certificate that is refused.
+priv fn refused_tls(e: tls.Error, host: str) -> Lost {
+    Lost { trouble: Trouble.NotSent { detail: tls_message(e, host) }, next: !(e is .Cert { .. }) }
+}
+
+priv fn handshake(tok: std.tasks.CancelToken, setup: Setup, host: str, move fd: std.os.Fd) -> Pipe
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } fails { Lost } {
+    let (config, seed) = match move try { client_config(setup.cert_dirs.view_of(), setup.removed, host)? } {
+        .Ok(ready) => ready
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail stopped(e)
+        }
+    }
+    let started = now_ms()
+    // A server that has just accepted owes its handshake as soon.
+    let limit = setup.connect_ms.to_u64()
+    let hs = try { tls.io.Handshake.client(move config, move fd, seed, std.sys.Clock.wall(), started, limit)? } catch {
+        e => fail refused_tls(e, host)
+    }
+    let micros: u64 = 100
+    loop (h: tls.io.Handshake = move hs) {
+        if (try guard(tok, setup.end, false)) is .Err(stop) {
+            h.close()
+            fail stopped(stop)
+        }
+        if now_ms() >= started + limit {
+            h.close()
+            fail lost(TIMEOUT)
+        }
+        // `advance` says why a handshake fails, which `drive` does not.
+        let driven = try { h.advance()? } catch {
+            e => fail refused_tls(e, host)
+        }
+        match move driven {
+            .Open { stream } => return Pipe.Secure { stream }
+            .Waiting { hs: again } => {
+                pause(mut micros)
+                continue(move again)
+            }
+        }
+    }
+}

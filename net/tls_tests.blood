@@ -1,0 +1,95 @@
+namespace net
+
+priv fn test_server() -> tls.Server needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
+    let seed: Vec<u8> = std.text.from_hex(LEAF_SEED) ?? []
+    let key = tls.ServerKey.ed25519(tls.array32(seed.view_of()))
+    tls.Tls.open_server(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(LEAF_DER) ?? []], key, names: ["localhost"] }],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+    })?
+}
+
+/// Accepts one TLS connection, reads the request, answers, and returns what it read.
+priv fn serve_tls(listener: std.os.Fd, answer: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return [] }
+    tls_over(move fd, answer)
+}
+
+/// The same on a connection already open.
+priv fn tls_over(move fd: std.os.Fd, answer: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let built: Option<tls.Server> = try { test_server()? }
+    let .Some(identity) = move built else {
+        std.sys.Net.close_quiet(move fd)
+        return []
+    }
+    let started = try tls.io.Handshake.server_manual(identity, move fd, [9; 32])
+    tls.Tls.close_server(move identity)
+    let .Ok(hs) = move started else { return [] }
+    let micros: u64 = 100
+    let opened = loop (h: tls.io.Handshake = move hs) {
+        match move try { h.advance()? } {
+            .Err(_) => return []
+            .Ok(.Open { stream }) => break move stream
+            .Ok(.Waiting { hs: again }) => {
+                pause(mut micros)
+                continue(move again)
+            }
+        }
+    }
+    let raw = std.bytes.Bytes.new()
+    let stream = move opened
+    while !whole(raw.view_of()) {
+        let (next, flow) = stream.read(mut raw)
+        stream = move next
+        if flow is .Blocked { pause(mut micros) } else if !(flow is .Moved { .. }) { break }
+    }
+    let reply = std.bytes.of_str(answer)
+    let at: u64 = 0
+    while at < reply.len() || stream.wants_write() {
+        if at < reply.len() {
+            let (next, flow) = stream.write(reply.view_of()[at..])
+            stream = move next
+            if flow is .Moved { n } { at += n } else if flow is .Blocked { pause(mut micros) } else { break }
+        } else {
+            let _ = stream.flush()
+            pause(mut micros)
+        }
+    }
+    stream.close()
+    raw.view_of().to_vec()
+}
+
+test "https sends a large file and checks the certificate against the given roots" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        std.sys.Fs.create_dir("/certs")?
+        std.sys.Fs.write_atomic("/certs/root.pem", std.bytes.of_str(ROOT_PEM).view_of())?
+        // A broken file beside it must not lose the others.
+        std.sys.Fs.write_atomic("/certs/broken.pem", std.bytes.of_str("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n").view_of())?
+        std.sys.Fs.create_dir("/none")?
+        let audio: Vec<u8> = []
+        for _ in 0u64..300_000u64 { audio.push('z') }
+        model.FolderFake.put("f", "a.mp3", audio.view_of())
+        for trusted in [true, false] {
+            let dirs: Vec<str> = if trusted { ["/missing", "/certs"] } else { ["/none"] }
+            provide { Http.Live(move dirs, false, "") } {
+                let (listener, port) = listen()?
+                defer std.sys.Net.close_quiet(move listener)
+                let request = Request { method: "POST", url: "https://localhost:$port/v1", connect_ms: 10_000 }
+                let source = Source.File { folder: "f", name: "a.mp3", prefix: [], suffix: [], length: .Some(300000) }
+                let (result, raw) = scope {
+                    let server = fork { serve_tls(listener, ok("secure")) }
+                    let result = try { Http.send(request, source, { _ => () })? }
+                    (result, std.tasks.Task.join_ok(move server))
+                }
+                if trusted {
+                    assert body_of(result) == "secure"
+                    assert raw.len() > 300_000
+                } else {
+                    assert body_of(result) == "trouble: NotSent $UNTRUSTED"
+                }
+            }
+        }
+    }
+}

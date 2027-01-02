@@ -1,0 +1,142 @@
+/// What the person reads for each failure of the network.
+namespace net
+
+test "a gzip body that cannot be read fails, but not one of an error status" {
+    let one = std.compress.gzip.compress(std.bytes.of_str("abc").view_of())
+    for (code, body, wanted) in [
+        (200i32, one.clone(), "abc"),
+        (200i32, std.bytes.of_str("plain text"), "NotReadable"),
+        (200i32, one.view_of()[..one.len() - 3].to_vec(), "NotReadable"),
+        (503i32, std.bytes.of_str("plain text"), ""),
+    ] {
+        let head = Head { code, headers: [Header { name: "Content-Encoding", value: "gzip" }] }
+        match try { decoded(move head, body.view_of(), true)? } {
+            .Ok(r) => assert r.body == std.bytes.of_str(wanted)
+            .Err(e) => assert wanted == "NotReadable" && e == broken("Réponse compressée illisible.")
+        }
+    }
+}
+
+test "a chunked body that is wrong or cut fails, and so does one over the limit" {
+    let cases: Vec<(str, str)> = [
+        ("zz\r\n", UNREADABLE),
+        ("5 abc\r\n", UNREADABLE),
+        ("ffffffffffffffff\r\n", TOO_LARGE),
+        ("4000001\r\n", TOO_LARGE),
+        ("2\r\nabcd", UNREADABLE),
+        ("", CUT),
+        ("5\r\nab", CUT),
+        ("0\r\nT: 1", CUT),
+    ]
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            for case in cases {
+                let (body, wanted) = case
+                let (got, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$body")])?
+                assert body_of(got) == "trouble: NoResponse $wanted"
+            }
+            // An announced length over the limit is refused without waiting for the body.
+            let (got, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nContent-Length: ${BODY_LIMIT + 1}\r\n\r\n")])?
+            assert body_of(got) == "trouble: NoResponse $TOO_LARGE"
+            // Without a length, the limit is met while reading.
+            let pieces: Vec<Piece> = [piece("HTTP/1.1 200 OK\r\n\r\n")]
+            let block = "x".repeat(1_048_576)
+            for _ in 0..65 { pieces.push(piece(block)) }
+            let (got, _, _) = run(local("GET"), .None, pieces.view_of())?
+            assert body_of(got) == "trouble: NoResponse $TOO_LARGE"
+            let (got, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")])?
+            assert body_of(got) == "trouble: NoResponse $UNREADABLE"
+            for status in ["HTTP/1.2 200 OK", "HTTP/1.1x200 OK", "HTTP/1.1 2x0 OK", "HTTP/1.1 2000", "SSH-2.0"] {
+                let (got, _, _) = run(local("GET"), .None, [piece("$status\r\n\r\n")])?
+                assert body_of(got) == "trouble: NoResponse $UNREADABLE"
+            }
+        }
+    }
+}
+
+test "a header with a control character is named, but a value is never repeated" {
+    for (name, value, said) in [
+        ("X-A", "é\n", "En-tête HTTP invalide : X-A"),
+        ("X A", "v", "En-tête HTTP invalide : X A"),
+        ("Authorization", "Bearer k\u{1}", "En-tête HTTP invalide : Authorization"),
+        ("X-A", "a\té", ""),
+    ] {
+        let request = Request { method: "GET", url: "http://h/", headers: [Header { name: name.clone(), value: value.clone() }] }
+        match try { check_headers(request)? } {
+            .Err(e) => assert e == Trouble.NotSent { detail: said.clone() }
+            .Ok(_) => assert said == ""
+        }
+    }
+}
+
+test "a broken address is refused without being repeated, and a negative length too" {
+    for url in ["http://h:x1/", "http://h:70000/", "http://h:0/", "http://", "/upload/s1", "ftp://h/", "https://user:key@h/"] {
+        assert try { parse_url(url)? } is .Err(.NotSent { detail }) && detail == BAD_URL
+    }
+    let negative = Source.File { folder: "f", name: "a", prefix: [], suffix: [], length: .Some(-1) }
+    assert try { check_length(negative)? } is .Err(.NotSent { .. })
+}
+
+test "a failed socket or file says what happened" {
+    for (code, said) in [(104i32, "connexion coupée"), (32i32, "connexion coupée"), (111i32, "connexion refusée"), (113i32, "réseau injoignable"), (110i32, "délai dépassé"), (9i32, "erreur réseau")] {
+        assert io_cause(std.sys.io_of(code, "")) == said
+    }
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let gone = Source.Private { path: "/gone", prefix: [], suffix: [], length: .Some(3) }
+            let (missing, _, _) = run(local("PUT"), gone, [])?
+            assert body_of(missing) == "trouble: NoResponse $UNREADABLE_FILE"
+            model.FolderFake.fail_next("open", model.Failed { why: .Phone, message: "a.mp3" })
+            let (closed, _, _) = run(local("PUT"), .File { folder: "f", name: "a.mp3", prefix: [], suffix: [], length: .Some(3) }, [])?
+            assert body_of(closed) == "trouble: NoResponse a.mp3"
+        }
+    }
+}
+
+test "a failed TLS exchange says why in French" {
+    let at = tls.Phase.Connected
+    assert tls_message(.Cert { fault: .UnknownIssuer, depth: 0 }, "h") == UNTRUSTED
+    assert tls_message(.Cert { fault: .NameMismatch, depth: 0 }, "h") == "Le certificat ne correspond pas au serveur h."
+    assert tls_message(.Cert { fault: .Expired, depth: 0 }, "h") == "Certificat du serveur refusé (expiré ou invalide)."
+    assert tls_message(.Protocol { rule: .BadRecordMac, at }, "h") == "Échec de la connexion sécurisée avec le serveur."
+    assert tls_message(.Io { fault: std.sys.io_of(104, "") }, "h") == "Échange avec le serveur interrompu : connexion coupée."
+    assert step_of(.Failed { error: .Truncated { at } }) is .Ended
+}
+
+/// Reads the start of a handshake, answers `reply` and leaves.
+priv fn serve_raw(listener: std.os.Fd, reply: [u8]) needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    let raw = std.bytes.Bytes.new()
+    let _: Option<u64> = try std.sys.Net.recv_upto(fd, mut raw, 65536)
+    let _ = try std.sys.Net.send(fd, reply)
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "a server that is not a TLS one, refuses or leaves is told apart during the handshake" {
+    let failed = "Échec de la connexion sécurisée avec le serveur."
+    let cases: Vec<(Vec<u8>, str)> = [
+        (std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n"), failed.clone()),
+        ([21u8, 3u8, 3u8, 0u8, 2u8, 2u8, 40u8], failed),
+        ([], "Connexion coupée par le serveur."),
+    ]
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        std.sys.Fs.create_dir("/certs")?
+        let bare = try { client_config(["/certs"], "", "h")? }
+        assert bare is .Err(.NotSent { detail }) && detail == UNTRUSTED
+        std.sys.Fs.write_atomic("/certs/root.pem", std.bytes.of_str(ROOT_PEM).view_of())?
+        provide { Http.Live(["/certs"], false, "") } {
+            for case in cases {
+                let (reply, wanted) = case
+                let (listener, port) = listen()?
+                defer std.sys.Net.close_quiet(move listener)
+                let result = scope {
+                    let server = fork { serve_raw(listener, reply.view_of()) }
+                    let result = try { Http.send(Request { method: "GET", url: "https://localhost:$port/" }, .None, { _ => () })? }
+                    std.tasks.Task.join_ok(move server)
+                    result
+                }
+                assert body_of(result) == "trouble: NotSent $wanted"
+            }
+        }
+    }
+}

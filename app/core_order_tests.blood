@@ -1,0 +1,90 @@
+/// The line of a failed refresh or association comes before anything of the refresh that waits for it.
+namespace app
+
+struct CkHeld { lines: Vec<str> = [], writing: bool = false, released: bool = false }
+
+shareable service HeldLog {
+    /// Returns once an error line is about to be written.
+    fn wait_error();
+    fn release_error();
+    fn held_lines() -> Vec<str>;
+}
+
+/// A journal that is slow to write an error: the line waits for `release_error`.
+layer Log.Held: model.Log, HeldLog needs { std.tasks.Tasks } {
+    let shelf: std.sync.Shared<std.sync.Mutex<CkHeld>> = std.sync.Shared.new_mutex<CkHeld>(CkHeld {})
+
+    fn wait_error() { while !std.sync.Shared.with_mutex(shelf, { mut s => s.writing }) { ck_pause() } }
+    fn release_error() { std.sync.Shared.with_mutex(shelf, { mut s => s.released = true }) }
+    fn held_lines() -> Vec<str> { std.sync.Shared.with_mutex(shelf, { mut s => s.lines.clone() }) }
+
+    fn add(source: model.Source, message: str) {
+        std.sync.Shared.with_mutex(shelf, { mut s => s.lines.push("${source.name()} $message") })
+    }
+    fn error(source: model.Source, message: str) {
+        std.sync.Shared.with_mutex(shelf, { mut s => s.writing = true })
+        while !std.sync.Shared.with_mutex(shelf, { mut s => s.released }) { ck_pause() }
+        std.sync.Shared.with_mutex(shelf, { mut s => s.lines.push("${source.name()} erreur : $message") })
+    }
+}
+
+/// Whether a waiting refresh could start now.
+priv fn slot_free(core: app.Core) -> bool needs { model.Bell } {
+    provide { app.Indicator(core.live.lock()) } { core.refreshes.try_start() }
+}
+
+test "a failed association writes its line before the waiting refresh starts" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+    provide { Log.Held } {
+        let core = ck_core(ck_state())
+        BoxFake.refuse_close()
+        PhoneFake.lose_access()
+        let job = associate(core, "Recorder", "11:22:33:44:55:66")
+        let first = ck_sent(core)
+        let second = ck_sent(core)
+        scope {
+            let failing = fork { ck_run(first, job) }
+            HeldLog.wait_error()
+            assert !slot_free(core)
+            let waiting = fork { ck_run(second, .RefreshInForeground) }
+            HeldLog.release_error()
+            std.tasks.Task.join_ok(move failing)
+            std.tasks.Task.join_ok(move waiting)
+        }
+        let lines = HeldLog.held_lines()
+        assert lines.len() == 3u64
+        assert lines[0u64].starts_with("APP Boîtier associé")
+        assert lines[1u64] == "APP erreur : liaison bloquée"
+        assert lines[2u64].starts_with("FS erreur : Dossier du téléphone inaccessible")
+        assert !ck_live(core).refreshing
+        ck_end(move first)
+        ck_end(move second)
+        core.release()
+    }
+    }
+}
+
+test "a failed refresh writes its line before it gives its slot back" {
+    for job in [app.CoreJob.Refresh, app.CoreJob.RefreshInForeground] {
+        provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Folder.Memory, model.Now.Memory,
+            model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        provide { Log.Held } {
+            state.DiskFake.fail_with(.Some(model.Failed { why: .Other, message: "état illisible" }))
+            let core = ck_core(ck_state())
+            let sent = ck_sent(core)
+            scope {
+                let failing = fork { ck_run(sent, job.clone()) }
+                HeldLog.wait_error()
+                assert !slot_free(core)
+                HeldLog.release_error()
+                std.tasks.Task.join_ok(move failing)
+            }
+            assert HeldLog.held_lines() == ["APP erreur : état illisible"]
+            assert !ck_live(core).refreshing
+            ck_end(move sent)
+            core.release()
+        }
+        }
+    }
+}

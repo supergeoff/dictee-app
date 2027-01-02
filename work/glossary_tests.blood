@@ -1,0 +1,39 @@
+namespace work
+
+priv fn repeated(unit: str, count: u64, separator: str) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..count { parts.push(unit.clone()) }
+    std.text.join(parts, separator)
+}
+
+test "entries are the non blank lines, kept as they are" {
+    assert glossary_entries(" NeMo \nTerme (souvent entendu : a, b)") == [" NeMo ", "Terme (souvent entendu : a, b)"]
+    assert glossary_append("NeMo", "A\r\nB\n \n") == "NeMo\nA\nB"
+    assert glossary_append("a\rb", "") == "a\nb"
+}
+
+test "removing takes one line, an index out of range changes nothing" {
+    assert glossary_remove("A\nA\nB", 1) == "A\nB"
+    assert glossary_remove("A\n\n", 8) == "A\n\n"
+    assert glossary_remove("A", -1) == "A"
+}
+
+test "the limits are 500 lines then 20000 code points" {
+    assert glossary_validation_error("").is_none()
+    assert glossary_validation_error(repeated("a", 500, "\n")).is_none()
+    assert glossary_validation_error(repeated("a", 501, "\n")) == .Some("Le glossaire ne peut pas dépasser 500 lignes.")
+    assert glossary_validation_error(repeated("😀", 20_000, "")).is_none()
+    assert glossary_validation_error(repeated("😀", 20_001, "")) == .Some("Le glossaire ne peut pas dépasser 20 000 caractères.")
+}
+
+test "long or punctuated lines only raise an advisory" {
+    for text in ["Un deux trois quatre cinq six", "Phrase.", "Phrase!", "Phrase? "] { assert glossary_has_advisory(text) }
+    assert !glossary_has_advisory("NeMo\n  un  deux trois quatre cinq ")
+    assert GLOSSARY_ADVISORY.ends_with("tel quel.")
+    assert glossary_counter("a\nbé") == "2 / 500 lignes · 4 / 20 000 caractères"
+}
+
+test "the advisory separates words at ASCII spaces" {
+    for space in [" ", "\t"] { assert glossary_has_advisory("a${space}b c d e f") }
+    assert !glossary_has_advisory("a\u{A0}b c d e f")
+}

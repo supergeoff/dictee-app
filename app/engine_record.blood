@@ -1,0 +1,89 @@
+/// The player of the open recording, which the engine thread owns to, and the reading of its
+/// documents when they change.
+namespace app
+
+/// What the documents are read from.
+@derive(Eq)
+pub struct DocumentKeys {
+    pub name: str
+    pub md: Option<str> = .None
+    pub vtt: Option<str> = .None
+    pub md_size: i64 = 0
+    pub vtt_size: i64 = 0
+    pub revision: i64 = 0
+    pub md_hash: Option<str> = .None
+    pub vtt_hash: Option<str> = .None
+    /// Written after the MD: the page then names the model.
+    pub provenance: Vec<model.SynthesisProvenance> = []
+    /// These two also make the page be read again, whatever they say.
+    pub tasks: Vec<model.TranscriptionTask> = []
+    pub refreshing: bool = false
+}
+
+/// What the player and the documents depend on.
+@derive(Eq)
+pub struct RecordKeys {
+    pub audio: Option<(str, i64, i64)> = .None
+    pub documents: Option<app.DocumentKeys> = .None
+}
+
+pub struct RecordPlayer {
+    pub player: Option<droid.Player> = .None
+    pub keys: app.RecordKeys = app.RecordKeys {}
+    pub made: i64 = 0
+}
+
+/// The keys of the model shown. No player while a deletion confirmed from the page takes the file of the phone.
+pub fn record_keys(shown: screens.Model, name: Option<str>, cut: bool) -> app.RecordKeys {
+    let keys = app.RecordKeys {}
+    let .Some(open) = name else { return keys }
+    for r in shown.recordings {
+        if r.name != open { continue }
+        let files = r.phone_files
+        if files.mp3 is .Some(f) && !(shown.deleting && cut) { keys.audio = .Some((f.file_name.clone(), f.size, shown.phone_revision)) }
+        let md: Option<str> = if files.md is .Some(f) { .Some(f.file_name.clone()) } else { .None }
+        let md_size: i64 = if files.md is .Some(f) { f.size } else { 0 }
+        let vtt: Option<str> = if files.vtt is .Some(f) { .Some(f.file_name.clone()) } else { .None }
+        let vtt_size: i64 = if files.vtt is .Some(f) { f.size } else { 0 }
+        keys.documents = .Some(app.DocumentKeys {
+            name: open.clone(), md, vtt, md_size, vtt_size, revision: shown.phone_revision,
+            md_hash: if files.md is .Some(f) { shown.document_hashes.get_cloned(f.file_name) } else { .None },
+            vtt_hash: if files.vtt is .Some(f) { shown.document_hashes.get_cloned(f.file_name) } else { .None },
+            provenance: shown.local.synthesis_provenance.clone(), tasks: shown.local.transcription_tasks.clone(),
+            refreshing: shown.refreshing,
+        })
+    }
+    keys
+}
+
+pub fn player_view(p: app.RecordPlayer) -> Option<screens.PlayerView> {
+    let .Some(player) = p.player else { return .None }
+    let status: screens.PlayerStatus = match player.state.status {
+        .Preparing => .Preparing
+        .Ready => .Ready
+        .Failed => .Failed
+    }
+    .Some(screens.PlayerView {
+        status, playing: player.state.playing, position_ms: player.state.position_ms, duration_ms: player.state.duration_ms,
+    })
+}
+
+/// "lecture de <fichier> : <cause>", once, when the player has just failed.
+pub fn note_failure(mut p: app.RecordPlayer, was_failed: bool) needs { model.Log } {
+    if was_failed { return }
+    let .Some(player) = p.player else { return }
+    if player.state.status != .Failed { return }
+    let .Some((file, _, _)) = p.keys.audio else { return }
+    model.Log.error(.App, "lecture de $file : ${player.state.failure ?? ""}")
+}
+
+pub fn RecordPlayer.failed(p: app.RecordPlayer) -> bool {
+    p.player is .Some(player) && player.state.status == .Failed
+}
+
+pub fn release_player(mut p: app.RecordPlayer) needs { droid.Java } {
+    if p.player.take() is .Some(player) {
+        let gone = player
+        gone.release()
+    }
+}

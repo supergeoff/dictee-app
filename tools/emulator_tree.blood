@@ -1,0 +1,66 @@
+/// Drives the application in an emulator through `adb` and the accessibility tree.
+namespace tools
+
+/// What one node of the tree says, and where its middle is.
+@derive(Eq, Show)
+pub struct Seen {
+    pub text: str
+    pub desc: str
+    pub x: i64
+    pub y: i64
+}
+
+@derive(Copy)
+priv struct Box {
+    left: i64
+    top: i64
+    right: i64
+    bottom: i64
+}
+
+priv fn attribute(piece: str, name: str) -> str {
+    let node = " $piece"
+    let marker = " $name=\""
+    let at = node.find(marker) ?? node.len()
+    if at == node.len() { return "" }
+    let rest = node[at + marker.len()..node.len()]
+    let end = rest.find("\"") ?? rest.len()
+    rest[0..end].clone().replace("&apos;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&#10;", " ").replace("&amp;", "&").clone()
+}
+
+priv fn bounds(node: str) -> Box {
+    let parts: Vec<i64> = []
+    let number: i64 = 0
+    let inside = false
+    let text = attribute(node, "bounds")
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' {
+            number = number * 10 + (c - '0').to_i64()
+            inside = true
+        } else if inside {
+            parts.push(number)
+            number = 0
+            inside = false
+        }
+    }
+    if parts.len() != 4 { return Box { left: 0, top: 0, right: 0, bottom: 0 } }
+    Box { left: parts[0], top: parts[1], right: parts[2], bottom: parts[3] }
+}
+
+/// The nodes that say something, in the order of the tree. Classes and sizes are left out.
+pub fn seen(xml: str) -> Vec<Seen> {
+    let nodes = xml.split("<node ")
+    let out: Vec<Seen> = []
+    for node in nodes {
+        let text = attribute(node, "text")
+        let desc = attribute(node, "content-desc")
+        if text.is_empty() && desc.is_empty() { continue }
+        let b = bounds(node)
+        let x = (b.left + b.right) / 2
+        let y = (b.top + b.bottom) / 2
+        out.push(Seen { text: text.clone(), desc: desc.clone(), x, y })
+    }
+    out
+}

@@ -1,0 +1,45 @@
+/// The signature: the key of the release from the environment, else none. The development key of this machine
+/// only on demand, to install on an emulator.
+namespace tools
+
+/// The passwords reach apksigner through the environment, never its arguments. `None`: the APK stays unsigned.
+fn key_args(dev: bool) -> Option<Vec<str>> needs { Machine } fails { Failed } {
+    let store = env("DICTEE_KEYSTORE")
+    if store.is_empty() {
+        if !dev { return .None }
+        let debug = debug_key()?
+        return .Some(["--ks", debug, "--ks-pass", "pass:android"])
+    }
+    let alias = env("DICTEE_KEY_ALIAS")
+    if env("DICTEE_KEYSTORE_PASSWORD").is_empty() || alias.is_empty() {
+        complain("DICTEE_KEYSTORE est défini sans DICTEE_KEYSTORE_PASSWORD ou DICTEE_KEY_ALIAS : la variante release n'est pas signée.")
+        return .None
+    }
+    let key = if env("DICTEE_KEY_PASSWORD").is_empty() { "env:DICTEE_KEYSTORE_PASSWORD" } else { "env:DICTEE_KEY_PASSWORD" }
+    .Some(["--ks", store, "--ks-key-alias", alias, "--ks-pass", "env:DICTEE_KEYSTORE_PASSWORD", "--key-pass", key])
+}
+
+priv fn debug_key() -> str needs { Machine } fails { Failed } {
+    let path = home("/.android/debug.keystore")
+    if !exists(path) {
+        let _ = run("Signature", "mkdir", ["-p", home("/.android")])?
+        let _ = run("Signature", java("keytool"), [
+            "-genkeypair", "-keystore", path.clone(), "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey",
+            "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US",
+        ])?
+    }
+    path
+}
+
+/// `dev` signs with the development key when no key store is named.
+pub fn sign(dev: bool) needs { Machine } fails { Failed } {
+    // An APK signed before must not pass for this one.
+    let _ = run("Signature", "rm", ["-f", APK])?
+    let .Some(key) = key_args(dev)? else { return say("APK non signé : $UNSIGNED") }
+    // Schemes v2 and v3, all that Android 12 reads: no JAR signature, which would show the alias, and no `.idsig`.
+    let args: Vec<str> = ["sign", "--v1-signing-enabled", "false", "--v4-signing-enabled", "false"]
+    args.append_move(move key)
+    args.append_move(["--out", APK, UNSIGNED])
+    let _ = run("Signature", build_tool("apksigner"), args)?
+    say("APK : $APK")
+}

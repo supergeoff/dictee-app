@@ -1,0 +1,10 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "model", "box", "records", "state", "net", "drive", "work"
+        "jni", "screens", "droid", "app", "host", "robo", "tools"
+    ]
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

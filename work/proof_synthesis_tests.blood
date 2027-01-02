@@ -1,0 +1,48 @@
+namespace work
+
+/// The answer of the model comes back just as the task has been cancelled.
+priv layer Llm.Overtaken(held: std.sync.Shared<std.sync.Mutex<state.Repo>>): Llm needs { state.Disk, state.Alerts, model.Bell } {
+    fn complete(context: model.SynthesisContext, vtt: [u8]) -> Vec<u8> fails { model.Failed } {
+        std.sync.Shared.with_mutex(held, { mut repo =>
+            let _ = repo.update({ mut s => for t in mut s.transcription_tasks { t.phase = .Cancelled } })
+        })
+        std.bytes.of_str("# md\n")
+    }
+    fn subject(context: model.SynthesisContext, vtt: [u8]) -> Option<str> fails { model.Failed } { .None }
+    fn r#test(settings: model.SynthesisSettings, secret: str) fails { model.Failed } {}
+}
+
+test "an answer that comes after the cancellation is not kept, not even in the private file" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Schedule.Scripted, Told.Scripted } {
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.mp3", std.bytes.of_str("audio"))
+        let stt_key = model.Keys.save(.Transcription, "t")?
+        let llm_key = model.Keys.save(.Synthesis, "s")?
+        let repo = state.Repo.open()
+        let _ = repo.update({ mut s =>
+            s.phone_tree_uri = .Some("f")
+            s.transcription_settings = model.TranscriptionSettings { base_url: "https://stt.invalid/v1", credential_ref: .Some(stt_key.clone()) }
+            s.synthesis_settings = model.SynthesisSettings { base_url: "https://llm.invalid/v1", model: "m", credential_ref: .Some(llm_key.clone()) }
+        })
+        let dir = "/tmp/blood-work-proof-synthesis"
+        let safety = state.RecoverySafety.new(repo.share())
+        let other = std.sync.Shared.new_mutex<state.Repo>(repo.share())
+        let c = Coordinator.new(repo, safety, dir)
+        defer c.release()
+        provide { Llm.Overtaken(other) } {
+            try {
+                let id = c.start(.None, .Missing, false)?[0].clone()
+                Script.say("submit", "direct")
+                for _ in 0..4 { let _ = c.run_bounded(id)? }
+                let task = state.DiskFake.stored().transcription_tasks[0].clone()
+                assert task.phase == .Cancelled
+                assert task.synthesis is .Some(w) && w.staged_sha256.is_none()
+                assert !std.sys.Fs.exists("$dir/synthesis-$id.md")?
+            } catch { _ => { assert false } }
+            std.sync.Shared.release_mutex_with(move other) { move left => left.release() }
+        }
+    }
+    }
+    }
+}

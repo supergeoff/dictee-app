@@ -1,0 +1,138 @@
+namespace box
+
+priv const ADDRESS: str = "AA:BB:CC:DD:EE:FF"
+priv const CHANGED: str = "La valeur relue diffère du réglage demandé."
+priv const UNVERIFIED: str = "Réglage non vérifié. Reconnecte le boîtier avant de réessayer."
+
+priv fn status(noise: i32) -> model.BoxStatus {
+    model.BoxStatus { battery_percent: 71, total_mb: 100, free_mb: 50, noise, segment_duration: 0, backlight: 0 }
+}
+
+priv fn reading(noise: i32) -> BoxReading { BoxReading { address: ADDRESS.clone(), status: status(noise) } }
+
+priv fn local(noise: i32) -> model.LocalState {
+    model.LocalState { device_address: .Some(ADDRESS.clone()), box_status: .Some(status(noise)) }
+}
+
+test "a reading is applied only for the associated address" {
+    let state = local(0)
+    apply_reading(mut state, reading(5))
+    assert state.box_status == .Some(status(5))
+    apply_reading(mut state, BoxReading { address: "99", status: status(9) })
+    assert state.box_status == .Some(status(5))
+    let none = model.LocalState {}
+    apply_reading(mut none, reading(5))
+    assert none == model.LocalState {}
+}
+
+test "freshness needs the associated address and an open link" {
+    let a: Option<str> = .Some(ADDRESS.clone())
+    assert status_fresh(a, a, .Connected)
+    assert !status_fresh(a, a, .Offline)
+    assert !status_fresh(a, a, .Connecting)
+    assert !status_fresh(a, .Some("11"), .Connected)
+    assert !status_fresh(.None, a, .Connected)
+    assert !status_fresh(a, .None, .Connected)
+}
+
+test "one setting write at a time" {
+    let admission = Admission.new()
+    defer admission.release()
+    let other = admission.share()
+    defer other.release()
+    assert admission.try_start()
+    assert !other.try_start()
+    admission.finish()
+    assert other.try_start()
+}
+
+test "the message follows the acknowledgement and the read back" {
+    let setting = model.BoxSetting.Noise(.Moyen)
+    let ok = model.BoxSettingResult { accepted: true, status: status(9) }
+    assert setting_message(setting, ok) == "Réglage appliqué et vérifié par relecture."
+    assert setting_message(setting, model.BoxSettingResult { accepted: false, status: status(9) }) == "Le boîtier a refusé ce réglage."
+    assert setting_message(setting, model.BoxSettingResult { accepted: false, status: status(5) }) == "Le boîtier a refusé ce réglage."
+    assert setting_message(setting, model.BoxSettingResult { accepted: true, status: status(5) }) == CHANGED
+}
+
+priv fn accept(r: BoxReading) -> bool { r.address == ADDRESS }
+
+priv fn publish(p: Publisher, token: u64, noise: i32) -> Publication fails { model.Failed } {
+    p.publish(token, reading(noise), accept)?
+}
+
+test "opening and closing change the generation and clear the publication" {
+    let p = Publisher.new()
+    defer p.release()
+    let first = p.open()
+    let _ = publish(p, first, 5)?
+    p.close(first + 7)
+    assert p.publication().is_some()
+    p.close(first)
+    assert p.publication().is_none()
+    let second = p.open()
+    assert second != first
+    let _ = publish(p, second, 5)?
+    let _ = p.open()
+    assert p.publication().is_none()
+}
+
+test "publishing needs the current link and an accepted save" {
+    let p = Publisher.new()
+    defer p.release()
+    let old = p.open()
+    let token = p.open()
+    assert message_of(try p.publish(old, reading(5), { _ => true })) == "liaison Bluetooth remplacée"
+    let _ = publish(p, token, 1)?
+    let shared = p.share()
+    defer shared.release()
+    let seen_during_save = true
+    assert message_of(try p.publish(token, reading(5), { _ =>
+        seen_during_save = shared.publication().is_some()
+        false
+    })) == "lecture du boîtier non publiée"
+    assert !seen_during_save
+    assert p.publication().is_none()
+    let _ = publish(p, token, 1)?
+    assert message_of(try p.publish(token, reading(5), { _ => fail model.Failed { why: .Other, message: "disque plein" } })) == "disque plein"
+    assert p.publication().is_none()
+    assert message_of(try p.publish(token, reading(5), { _ =>
+        shared.close(token)
+        let _ = shared.open()
+        true
+    })) == "lecture du boîtier non publiée"
+    assert p.publication().is_none()
+}
+
+test "the fresh value and its message come from one publication" {
+    let p = Publisher.new()
+    defer p.release()
+    let token = p.open()
+    let published = publish(p, token, 5)?
+    let one: Option<Publication> = .Some(published.clone())
+    let message: Option<str> = .Some(CHANGED.clone())
+    let state = local(0)
+
+    let fresh = ui_publication(state, .Connected, one, one, message, one)
+    assert fresh.fresh && fresh.local.box_status == .Some(status(5)) && fresh.message == message
+
+    let late = ui_publication(state, .Connected, .None, one, message, one)
+    assert !late.fresh && late.local == state && late.message.is_none()
+
+    let stale = ui_publication(state, .Connected, one, .None, message, one)
+    assert !stale.fresh && stale.local == state && stale.message == .Some(UNVERIFIED.clone())
+
+    let offline = ui_publication(state, .Offline, one, one, message, one)
+    assert !offline.fresh && offline.message == .Some(UNVERIFIED.clone())
+
+    // The same reading published again is another publication.
+    let next: Option<Publication> = .Some(publish(p, token, 5)?)
+    let replaced = ui_publication(state, .Connected, next, next, message, one)
+    assert replaced.fresh && replaced.message == .Some(UNVERIFIED.clone())
+    assert ui_publication(state, .Connected, next, next, .None, one).message.is_none()
+    assert ui_publication(state, .Connected, next, next, message, .None).message == message
+
+    let other = model.LocalState { device_address: .Some("BB"), ..state.clone() }
+    let moved = ui_publication(other, .Connected, one, one, message, one)
+    assert !moved.fresh && moved.message == .Some(UNVERIFIED.clone())
+}

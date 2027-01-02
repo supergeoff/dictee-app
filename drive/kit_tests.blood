@@ -1,0 +1,60 @@
+/// Scripted answers, tokens that change after a clear, and readers of what left.
+namespace drive
+
+pub shareable service TokensFake {
+    fn cleared() -> Vec<str>;
+}
+
+priv struct Box {
+    cleared: Vec<str> = []
+}
+
+/// Gives `t1`, then `t2` after a clear, and so on.
+pub layer Tokens.Counting: Tokens, TokensFake {
+    let seen: std.sync.Shared<std.sync.Mutex<Box>> = std.sync.Shared.new_mutex<Box>(Box {})
+
+    fn token() -> str fails { model.Failed } {
+        std.sync.Shared.with_mutex(seen, { mut b => "t${b.cleared.len() + 1}" })
+    }
+
+    fn clear(token: str) fails { model.Failed } {
+        std.sync.Shared.with_mutex(seen, { mut b => b.cleared.push(token.clone()) })
+    }
+
+    fn cleared() -> Vec<str> {
+        std.sync.Shared.with_mutex(seen, { mut b => b.cleared.clone() })
+    }
+}
+
+priv fn reply(code: i32, body: str) needs { net.HttpFake } {
+    net.HttpFake.answer(net.Response { code, headers: [], body: std.bytes.of_str(body) })
+}
+
+priv fn session(location: str) needs { net.HttpFake } {
+    net.HttpFake.answer(net.Response { code: 200, headers: [net.Header { name: "location", value: location.clone() }], body: [] })
+}
+
+priv fn lines() -> Vec<str> needs { net.HttpFake } {
+    [ "${s.request.method} ${s.request.url}" for s in net.HttpFake.seen() ]
+}
+
+priv fn header_of(at: u64, name: str) -> str needs { net.HttpFake } {
+    let seen = net.HttpFake.seen()
+    net.header(seen[at].request.headers.view_of(), name) ?? "-"
+}
+
+priv fn body_of(at: u64) -> str needs { net.HttpFake } {
+    let seen = net.HttpFake.seen()
+    std.bytes.to_str(seen[at].body.view_of()) ?? "?"
+}
+
+priv fn url_of(at: u64) -> str needs { net.HttpFake } {
+    let seen = net.HttpFake.seen()
+    seen[at].request.url.clone()
+}
+
+priv fn names_of(headers: [net.Header]) -> str {
+    let out = ""
+    for h in headers { out.push("${h.name},") }
+    out
+}

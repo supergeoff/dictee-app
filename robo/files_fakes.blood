@@ -1,0 +1,258 @@
+/// What Robolectric lacks: a provider of documents, and the two classes of the Android Keystore. Their state is in
+/// the properties of the VM.
+namespace robo
+
+priv const ROOT: str = "primary:Download/Dictée"
+priv const AUTHORITY: str = "fake.documents"
+
+fn tree_address() -> str { "content://$AUTHORITY/tree/primary%3ADownload%2FDict%C3%A9e" }
+
+priv fn props() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("java/lang/System.getProperties()Ljava/util/Properties;", [])?.as_obj()
+}
+fn kept(name: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(props()?, "java/util/Map.get(Ljava/lang/Object;)Ljava/lang/Object;", [.Text { s: name.clone() }])?
+}
+fn keep(name: str, o: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.obj(props()?, "java/util/Map.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [.Text { s: name.clone() }, .Obj { o }])?
+}
+fn forget(name: str) needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.obj(props()?, "java/util/Map.remove(Ljava/lang/Object;)Ljava/lang/Object;", [.Text { s: name.clone() }])?
+}
+fn told(name: str) -> str needs { droid.Java } fails { droid.Thrown } {
+    let o = kept(name)?
+    if o.is_null() { "" } else { droid.Java.text(o) }
+}
+fn tell(name: str, value: str) needs { droid.Java } fails { droid.Thrown } { keep(name, droid.string(value)?)? }
+
+priv fn count() -> u64 needs { droid.Java } fails { droid.Thrown } {
+    std.num.parse_u64(told("fake.count")?) ?? 0
+}
+
+priv fn file_of(id: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let cache = droid.obj(droid.Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+    droid.Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: cache }, .Text { s: "fake-$id" }])?
+}
+
+/// A new document with this content.
+fn put(name: str, content: str) -> str needs { droid.Java } fails { droid.Thrown } {
+    let n = count()? + 1
+    tell("fake.count", "$n")?
+    let id: str = "doc$n"
+    tell("fake.name.$id", name)?
+    let out = droid.Java.make("java/io/FileOutputStream(Ljava/io/File;)", [.Obj { o: file_of(id)? }])?
+    droid.unit(out, "java/io/FileOutputStream.write([B)V", [.Bytes { b: std.bytes.of_str(content) }])?
+    droid.unit(out, "java/io/FileOutputStream.close()V", [])?
+    id
+}
+
+priv fn ids() -> Vec<str> needs { droid.Java } fails { droid.Thrown } {
+    let out: Vec<str> = []
+    for n in 1..=count()? {
+        if !told("fake.name.doc$n")?.is_empty() { out.push("doc$n") }
+    }
+    out
+}
+
+fn names() -> Vec<str> needs { droid.Java } fails { droid.Thrown } {
+    let out: Vec<str> = []
+    for id in ids()? { out.push(told("fake.name.$id")?) }
+    out.sort()
+    out
+}
+
+fn content_of(name: str) -> str needs { droid.Java } fails { droid.Thrown } {
+    for id in ids()? {
+        if told("fake.name.$id")? != name { continue }
+        let path = droid.text(file_of(id)?, "java/io/File.getPath()Ljava/lang/String;", [])? ?? ""
+        let stream = droid.Java.make("java/io/FileInputStream(Ljava/lang/String;)", [.Text { s: path }])?
+        let buffer = droid.Java.static_call("java/util/Arrays.copyOf([BI)[B", [.Bytes { b: [] }, .Int { v: 4096 }])?.as_obj()
+        let n = droid.int(stream, "java/io/InputStream.read([B)I", [.Obj { o: buffer }])?
+        droid.unit(stream, "java/io/InputStream.close()V", [])?
+        if n <= 0 { return "" }
+        let all = droid.Java.bytes(buffer)
+        return std.text.from_utf8_lossy(all[0..n.to_u64()])
+    }
+    "<absent>"
+}
+
+/// Empties the provider and its faults.
+fn reset() needs { droid.Java } fails { droid.Thrown } {
+    for id in ids()? { forget("fake.name.$id")? }
+    for name in ["fake.no_rename", "fake.deny", "fake.refuse_delete", "fake.fail_rename_to", "fake.unreadable", "fake.wrong_name", "fake.appear_at", "fake.queries"] {
+        forget(name)?
+    }
+}
+
+priv fn row_value(column: str, id: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    if column == "document_id" { return droid.string(id)? }
+    if column == "_display_name" {
+        let name = told("fake.name.$id")?
+        return if name == "<none>" { droid.NULL } else { droid.string(name)? }
+    }
+    if column == "_size" {
+        let n = droid.long(file_of(id)?, "java/io/File.length()J", [])?
+        return droid.Java.static_call("java/lang/Long.valueOf(J)Ljava/lang/Long;", [.Long { v: n }])?.as_obj()
+    }
+    let flags: i32 = if told("fake.no_rename")? == "1" { 4 } else { 68 }
+    droid.Java.static_call("java/lang/Integer.valueOf(I)Ljava/lang/Integer;", [.Int { v: flags }])?.as_obj()
+}
+
+priv fn raise(class: str) needs { droid.Java } {
+    try { droid.Java.raise(class, "fake")? } catch { e => droid.died(e) }
+}
+
+priv fn cursor(uri: droid.Obj, projection: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let path = droid.text(uri, "android/net/Uri.getPath()Ljava/lang/String;", [])? ?? ""
+    let columns = droid.texts(projection)
+    let listing = path.ends_with("/children")
+    let id = droid.text(uri, "android/net/Uri.getLastPathSegment()Ljava/lang/String;", [])? ?? ""
+    if listing {
+        if told("fake.deny")? == "1" {
+            raise("java/lang/SecurityException")
+            return droid.NULL
+        }
+        let asked = told("fake.queries")?
+        let q = (std.num.parse_u64(asked) ?? 0) + 1
+        tell("fake.queries", "$q")?
+        if told("fake.appear_at")? == "$q" { let _ = put("Note-20261030160502.md", "appeared")? }
+    } else if columns.len() == 1 && columns[0] == "_display_name" && told("fake.unreadable")? == "1" {
+        raise("java/lang/IllegalStateException")
+        return droid.NULL
+    }
+    let heads: Vec<droid.Obj> = []
+    for c in columns { heads.push(droid.string(c)?) }
+    let out = droid.Java.make("android/database/MatrixCursor([Ljava/lang/String;)",
+        [.Obj { o: droid.Java.new_array("java/lang/String", heads)? }])?
+    let rows: Vec<str> = if listing { ids()? } else { [id.clone()] }
+    for row in rows {
+        let values: Vec<droid.Obj> = []
+        for c in columns { values.push(if row == ROOT { droid.string(ROOT)? } else { row_value(c, row)? }) }
+        droid.unit(out, "android/database/MatrixCursor.addRow([Ljava/lang/Object;)V",
+            [.Obj { o: droid.Java.new_array("java/lang/Object", values)? }])?
+    }
+    out
+}
+
+priv fn called(method: str, extras: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let bundle = "android/os/Bundle"
+    let uri = droid.obj(extras, "$bundle.getParcelable(Ljava/lang/String;)Landroid/os/Parcelable;", [.Text { s: "uri" }])?
+    let name = droid.text(extras, "$bundle.getString(Ljava/lang/String;)Ljava/lang/String;", [.Text { s: "_display_name" }])? ?? ""
+    let id = droid.text(uri, "android/net/Uri.getLastPathSegment()Ljava/lang/String;", [])? ?? ""
+    let out = droid.Java.make("$bundle()", [])?
+    let made: str = ""
+    if method == "android:createDocument" {
+        tell("fake.mime", droid.text(extras, "$bundle.getString(Ljava/lang/String;)Ljava/lang/String;", [.Text { s: "mime_type" }])? ?? "")?
+        made = put(name, "")?
+    } else if method == "android:renameDocument" {
+        if told("fake.fail_rename_to")? == name || (told("fake.fail_part")? == "1" && told("fake.name.$id")?.ends_with(".part")) {
+            raise("java/lang/IllegalStateException")
+            return droid.NULL
+        }
+        let given: str = if told("fake.wrong_name")? == name && told("fake.name.$id")?.ends_with(".part") { "$name (1)" } else { name.clone() }
+        tell("fake.name.$id", given)?
+        made = id.clone()
+    } else if method == "android:deleteDocument" {
+        if told("fake.refuse_delete")? == "1" {
+            raise("java/lang/SecurityException")
+            return droid.NULL
+        }
+        forget("fake.name.$id")?
+        return out
+    } else {
+        return out
+    }
+    let tree = droid.parse_uri(tree_address())?
+    let at = droid.Java.static_call("android/provider/DocumentsContract.buildDocumentUriUsingTree(Landroid/net/Uri;Ljava/lang/String;)Landroid/net/Uri;",
+        [.Obj { o: tree }, .Text { s: made }])?.as_obj()
+    droid.unit(out, "$bundle.putParcelable(Ljava/lang/String;Landroid/os/Parcelable;)V", [.Text { s: "uri" }, .Obj { o: at }])?
+    out
+}
+
+@export("Java_top_supergeoff_fake_Documents_onCreate")
+pub fn documents_create(_env: u64, _this: u64) -> bool { true }
+
+@export("Java_top_supergeoff_fake_Documents_query")
+pub fn documents_query(env: u64, _this: u64, uri: u64, projection: u64, _s: u64, _a: u64, _o: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { cursor(droid.Obj.from_raw(uri), droid.Obj.from_raw(projection))?.raw() } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_fake_Documents_openFile")
+pub fn documents_open(env: u64, _this: u64, uri: u64, mode: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let id = droid.text(droid.Obj.from_raw(uri), "android/net/Uri.getLastPathSegment()Ljava/lang/String;", [])? ?? ""
+            let pfd = "android/os/ParcelFileDescriptor"
+            let bits = droid.Java.static_call("$pfd.parseMode(Ljava/lang/String;)I", [.Obj { o: droid.Obj.from_raw(mode) }])?.as_int()
+            droid.Java.static_call("$pfd.open(Ljava/io/File;I)L$pfd;", [.Obj { o: file_of(id)? }, .Int { v: bits }])?.as_obj().raw()
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_fake_Documents_call")
+pub fn documents_call(env: u64, _this: u64, method: u64, _arg: u64, extras: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { called(droid.Java.text(droid.Obj.from_raw(method)), droid.Obj.from_raw(extras))?.raw() } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+/// Puts the two classes behind the real provider `AndroidKeyStore`, with no key.
+fn install_keystore() needs { droid.Java } fails { droid.Thrown } {
+    let provider = droid.Java.make("android/security/keystore2/AndroidKeyStoreProvider()", [])?
+    for (service, class) in [("KeyStore.AndroidKeyStore", "KeyStore"), ("KeyGenerator.AES", "KeyMaker")] {
+        let _ = droid.obj(provider, "java/security/Provider.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            [.Text { s: service.clone() }, .Text { s: "top.supergeoff.fake.$class" }])?
+    }
+    remove_keystore()?
+    let _ = droid.Java.static_call("java/security/Security.addProvider(Ljava/security/Provider;)I", [.Obj { o: provider }])?
+}
+fn remove_keystore() needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.Java.static_call("java/security/Security.removeProvider(Ljava/lang/String;)V", [.Text { s: "AndroidKeyStore" }])?
+}
+
+@export("Java_top_supergeoff_fake_KeyStore_engineLoad")
+pub fn store_load(_env: u64, _this: u64, _from: u64, _password: u64) {}
+
+@export("Java_top_supergeoff_fake_KeyStore_engineGetKey")
+pub fn store_get_key(env: u64, _this: u64, alias: u64, _password: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { kept("fake.key.${droid.Java.text(droid.Obj.from_raw(alias))}")?.raw() } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_fake_KeyMaker_engineInit")
+pub fn maker_init(env: u64, _this: u64, spec: u64, _random: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try { keep("fake.spec", droid.Obj.from_raw(spec))? } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_fake_KeyMaker_engineGenerateKey")
+pub fn maker_generate(env: u64, _this: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let spec = kept("fake.spec")?
+            let alias = droid.text(spec, "android/security/keystore/KeyGenParameterSpec.getKeystoreAlias()Ljava/lang/String;", [])? ?? ""
+            let made = droid.Java.static_call("javax/crypto/KeyGenerator.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
+                [.Text { s: "AES" }, .Text { s: "SunJCE" }])?.as_obj()
+            droid.unit(made, "javax/crypto/KeyGenerator.init(I)V", [.Int { v: 256 }])?
+            let key = droid.obj(made, "javax/crypto/KeyGenerator.generateKey()Ljavax/crypto/SecretKey;", [])?
+            keep("fake.key.$alias", key)?
+            key.raw()
+        } catch { e => droid.died(e) } }
+    } }
+}

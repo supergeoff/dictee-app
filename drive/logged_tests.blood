@@ -1,0 +1,49 @@
+namespace drive
+
+/// A clock that gives the listed nanoseconds, one per reading.
+priv layer model.Now.Scripted(times: Vec<u64>): model.Now {
+    let next: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn ms() -> i64 { 0 }
+    fn nanos() -> u64 {
+        let at = std.sync.Shared.with_mutex(next, { mut n =>
+            n += 1
+            n - 1
+        })
+        times[at]
+    }
+    fn local(ms: i64) -> model.DateTime { model.DateTime.from_ms(ms) }
+}
+
+priv fn call(method: str, url: str) needs { net.Http } {
+    let request = net.Request { method: method.clone(), url: url.clone() }
+    let _ = (try net.Http.send(request, .None, { _ => () })).is_ok()
+}
+
+test "each request is journalised with its raw path, status, duration and size, or its failure" {
+    let times: Vec<u64> = [0, 1_500_000, 5, 1_000_004, 0, 999_999, 0, 0, 0]
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, model.Log.Memory, model.Now.Scripted(times) } {
+        provide { net.Http.Logged } {
+            let hundred = ""
+            for _ in 0u64..100u64 { hundred.push("x") }
+            reply(200, "é😀abc")
+            reply(401, "")
+            reply(500, hundred)
+            net.HttpFake.refuse(.NoResponse { detail: "Connexion perdue" })
+            net.HttpFake.refuse(.NotSent { detail: "IOException" })
+            net.HttpFake.refuse(.Cancelled)
+            call("GET", "https://api.example.invalid/drive/v3/files?q=secret&x=%20")
+            call("PATCH", "https://api.example.invalid/a%20b/c%2Fd")
+            call("POST", "https://api.example.invalid")
+            call("GET", "https://api.example.invalid/f?k=1")
+            call("PUT", "https://api.example.invalid/f")
+            call("GET", "https://api.example.invalid/f")
+            assert model.LogFake.lines() == [
+                "DRIVE GET /drive/v3/files 200 · 1 ms · 9 o",
+                "DRIVE PATCH /a%20b/c%2Fd 401 · 0 ms · 0 o",
+                "DRIVE POST  500 · 0 ms · 100 o",
+                "DRIVE GET /f échec : Connexion perdue",
+                "DRIVE PUT /f échec : IOException",
+            ]
+        }
+    }
+}

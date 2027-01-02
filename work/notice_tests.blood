@@ -1,0 +1,68 @@
+namespace work
+
+priv fn task(phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "t",
+        recording_name: "20261030160502",
+        mp3_name: "Call-20261030160502.mp3",
+        vtt_name: "Call-20261030160502.vtt",
+        folder_uri: "f",
+        mp3_sha256: "",
+        server_address: "",
+        encrypted_key_ref: "",
+        language: "fr",
+        model: "m",
+        phase,
+    }
+}
+
+priv fn synthesis(phase: model.SynthesisPhase, move reason: Option<str>) -> model.SynthesisWork {
+    model.SynthesisWork {
+        phase,
+        md_name: "a.md",
+        replace_md: false,
+        context: .None,
+        attempts: 0,
+        next_attempt_at_millis: .None,
+        staged_sha256: .None,
+        suspension_reason: reason,
+    }
+}
+
+priv fn text_of(previous: model.TranscriptionTask, next: model.TranscriptionTask) -> str {
+    if processing_result_notice(previous, next) is .Some(n) { "${n.title} | ${n.text}" } else { "" }
+}
+
+test "nothing is told for no change or a cancellation" {
+    assert text_of(task(.Pending), task(.Pending)) == ""
+    assert text_of(task(.CancelRequested), task(.Failed)) == ""
+    assert text_of(task(.Tracking), task(.Cancelled)) == ""
+}
+
+test "success needs the VTT and the MD, told once" {
+    let done = task(.Completed)
+    done.synthesis = .Some(synthesis(.Completed, .None))
+    assert text_of(task(.Saving), done) == "Traitement terminé | Call · 30 oct. 2026 16:05:02 — VTT et MD créés."
+    done.mp3_name = "x.mp3"
+    assert text_of(task(.Saving), done) == "Traitement terminé | Enregistrement — VTT et MD créés."
+    let again = done.clone()
+    again.error = .Some("e")
+    assert text_of(done, again) == ""
+}
+
+test "an interruption gives its first new reason" {
+    let label = "Traitement interrompu | Call · 30 oct. 2026 16:05:02 — "
+    let failed = task(.Failed)
+    assert text_of(task(.Tracking), failed) == "${label}Le traitement a échoué."
+    failed.error = .Some("Panne")
+    assert text_of(task(.Tracking), failed) == "${label}Panne"
+    let paused = task(.Tracking)
+    paused.suspended = true
+    paused.suspension_reason = .Some("Clé absente")
+    assert text_of(task(.Tracking), paused) == "${label}Clé absente"
+    paused.suspension_reason = .Some("  ")
+    assert text_of(task(.Tracking), paused) == ""
+    let stopped = task(.Synthesizing)
+    stopped.synthesis = .Some(synthesis(.Suspended, .Some("Modèle absent")))
+    assert text_of(task(.Synthesizing), stopped) == "${label}Modèle absent"
+}

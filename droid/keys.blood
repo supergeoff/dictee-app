@@ -1,0 +1,138 @@
+/// The encrypted keys, in the preferences and under the Android Keystore aliases of version 0.13.1: the value is
+/// Base64 of the IV followed by the AES-GCM output.
+namespace droid
+
+priv const CIPHER: str = "javax/crypto/Cipher"
+priv const KEY_STORE: str = "java/security/KeyStore"
+priv const PREFS: str = "android/content/SharedPreferences"
+priv const EDITOR: str = "android/content/SharedPreferences$$Editor"
+priv const SPEC: str = "android/security/keystore/KeyGenParameterSpec$$Builder"
+priv const IV_BYTES: i32 = 12
+/// `Base64.NO_WRAP`.
+priv const NO_WRAP: i32 = 2
+pub const KEY_UNREADABLE: str = "Clé de transcription inaccessible. Vérifie les réglages."
+
+/// Where each kind lives.
+pub struct KeyPlace { pub alias: str, pub preferences: str }
+pub fn key_place(kind: model.KeyKind) -> KeyPlace {
+    match kind {
+        .Transcription => KeyPlace { alias: "transcription-credentials-v1", preferences: "transcription-credentials" }
+        .Synthesis => KeyPlace { alias: "synthesis-credentials-v1", preferences: "synthesis-credentials" }
+    }
+}
+
+priv fn unreadable() -> model.Failed { model.Failed { why: .Key, message: KEY_UNREADABLE.clone(), detail: KEY_UNREADABLE.clone() } }
+
+/// No message and no cause of the provider ever leaves: they could hold the key.
+pub layer Keys.Live: model.Keys needs { Java } {
+    let lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn save(kind: model.KeyKind, secret: str) -> str fails { model.Failed } {
+        std.sync.Shared.with_mutex(lock, { mut _n =>
+            Java.enter()
+            defer Java.leave()
+            try { save_key(kind, secret)? } catch {
+                Thrown { .. } => fail unreadable()
+                model.Failed { .. } => fail unreadable()
+            }
+        })
+    }
+
+    fn read(kind: model.KeyKind, key_ref: str) -> str fails { model.Failed } {
+        std.sync.Shared.with_mutex(lock, { mut _n =>
+            Java.enter()
+            defer Java.leave()
+            try { read_key(kind, key_ref)? } catch {
+                Thrown { .. } => fail unreadable()
+                model.Failed { .. } => fail unreadable()
+            }
+        })
+    }
+
+    fn remove(kind: model.KeyKind, key_ref: str) fails { model.Failed } {
+        std.sync.Shared.with_mutex(lock, { mut _n =>
+            Java.enter()
+            defer Java.leave()
+            try { remove_key(kind, key_ref)? } catch {
+                Thrown { .. } => fail unreadable()
+                model.Failed { .. } => fail unreadable()
+            }
+        })
+    }
+}
+
+priv fn preferences(kind: model.KeyKind) -> Obj needs { Java } fails { Thrown } {
+    // MODE_PRIVATE is 0.
+    obj(Java.app(), "android/content/Context.getSharedPreferences(Ljava/lang/String;I)L$PREFS;",
+        [.Text { s: key_place(kind).preferences.clone() }, .Int { v: 0 }])?
+}
+
+priv fn commit(edit: Obj) needs { Java } fails { Thrown, model.Failed } {
+    if !bool(edit, "$EDITOR.commit()Z", [])? { fail unreadable() }
+}
+
+priv fn save_key(kind: model.KeyKind, secret: str) -> str needs { Java } fails { Thrown, model.Failed } {
+    let cipher = gcm()?
+    unit(cipher, "$CIPHER.init(ILjava/security/Key;)V", [.Int { v: 1 }, .Obj { o: key(kind, true)? }])?
+    let sealed = Java.bytes(obj(cipher, "$CIPHER.doFinal([B)[B", [.Bytes { b: std.bytes.of_str(secret) }])?)
+    let id = Java.static_call("java/util/UUID.randomUUID()Ljava/util/UUID;", [])?.as_obj()
+    let key_ref = text(id, "java/util/UUID.toString()Ljava/lang/String;", [])? ?? ""
+    let data: Vec<u8> = Java.bytes(obj(cipher, "$CIPHER.getIV()[B", [])?)
+    data.append_move(sealed)
+    let encoded = Java.static_call("android/util/Base64.encodeToString([BI)Ljava/lang/String;",
+        [.Bytes { b: data }, .Int { v: NO_WRAP }])?.as_obj()
+    let edit = obj(preferences(kind)?, "$PREFS.edit()L$EDITOR;", [])?
+    let _ = obj(edit, "$EDITOR.putString(Ljava/lang/String;Ljava/lang/String;)L$EDITOR;",
+        [.Text { s: key_ref.clone() }, .Obj { o: encoded }])?
+    commit(edit)?
+    key_ref
+}
+
+priv fn read_key(kind: model.KeyKind, key_ref: str) -> str needs { Java } fails { Thrown, model.Failed } {
+    let kept = text(preferences(kind)?, "$PREFS.getString(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        [.Text { s: key_ref.clone() }, .MaybeText { s: .None }])?
+    let .Some(encoded) = kept else { fail unreadable() }
+    let data: Vec<u8> = Java.bytes(Java.static_call("android/util/Base64.decode(Ljava/lang/String;I)[B",
+        [.Text { s: encoded.clone() }, .Int { v: NO_WRAP }])?.as_obj())
+    if data.len() <= IV_BYTES.to_u64() { fail unreadable() }
+    let cipher = gcm()?
+    let spec = Java.make("javax/crypto/spec/GCMParameterSpec(I[B)",
+        [.Int { v: 128 }, .Bytes { b: data[0..IV_BYTES.to_u64()].to_vec() }])?
+    unit(cipher, "$CIPHER.init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+        [.Int { v: 2 }, .Obj { o: key(kind, false)? }, .Obj { o: spec }])?
+    let plain = obj(cipher, "$CIPHER.doFinal([B)[B", [.Bytes { b: data[IV_BYTES.to_u64()..data.len()].to_vec() }])?
+    // Java replaces what is not UTF-8.
+    Java.text(Java.make("java/lang/String([BLjava/lang/String;)", [.Obj { o: plain }, .Text { s: "UTF-8" }])?)
+}
+
+priv fn remove_key(kind: model.KeyKind, key_ref: str) needs { Java } fails { Thrown, model.Failed } {
+    let edit = obj(preferences(kind)?, "$PREFS.edit()L$EDITOR;", [])?
+    let _ = obj(edit, "$EDITOR.remove(Ljava/lang/String;)L$EDITOR;", [.Text { s: key_ref.clone() }])?
+    commit(edit)?
+}
+
+priv fn gcm() -> Obj needs { Java } fails { Thrown } {
+    Java.static_call("$CIPHER.getInstance(Ljava/lang/String;)L$CIPHER;", [.Text { s: "AES/GCM/NoPadding" }])?.as_obj()
+}
+
+/// The key of the alias. Only a save may create it.
+priv fn key(kind: model.KeyKind, create: bool) -> Obj needs { Java } fails { Thrown, model.Failed } {
+    let alias = key_place(kind).alias.clone()
+    let store = Java.static_call("$KEY_STORE.getInstance(Ljava/lang/String;)L$KEY_STORE;", [.Text { s: "AndroidKeyStore" }])?.as_obj()
+    unit(store, "$KEY_STORE.load(Ljava/security/KeyStore$$LoadStoreParameter;)V", [.Obj { o: NULL }])?
+    let kept = obj(store, "$KEY_STORE.getKey(Ljava/lang/String;[C)Ljava/security/Key;", [.Text { s: alias.clone() }, .Obj { o: NULL }])?
+    if !kept.is_null() { return kept }
+    if !create { fail unreadable() }
+    // PURPOSE_ENCRYPT | PURPOSE_DECRYPT.
+    let builder = Java.make("$SPEC(Ljava/lang/String;I)", [.Text { s: alias }, .Int { v: 3 }])?
+    let modes: Vec<Obj> = [string("GCM")?]
+    let _ = obj(builder, "$SPEC.setBlockModes([Ljava/lang/String;)L$SPEC;", [.Obj { o: Java.new_array("java/lang/String", modes)? }])?
+    let paddings: Vec<Obj> = [string("NoPadding")?]
+    let _ = obj(builder, "$SPEC.setEncryptionPaddings([Ljava/lang/String;)L$SPEC;",
+        [.Obj { o: Java.new_array("java/lang/String", paddings)? }])?
+    let spec = obj(builder, "$SPEC.build()Landroid/security/keystore/KeyGenParameterSpec;", [])?
+    let generator = Java.static_call("javax/crypto/KeyGenerator.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
+        [.Text { s: "AES" }, .Text { s: "AndroidKeyStore" }])?.as_obj()
+    unit(generator, "javax/crypto/KeyGenerator.init(Ljava/security/spec/AlgorithmParameterSpec;)V", [.Obj { o: spec }])?
+    obj(generator, "javax/crypto/KeyGenerator.generateKey()Ljavax/crypto/SecretKey;", [])?
+}

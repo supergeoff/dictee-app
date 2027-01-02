@@ -1,0 +1,193 @@
+/// "Supprimer partout" and "Libérer l'espace": the request, the confirmation, the execution.
+namespace app
+
+/// The names that a transcription, an automatic request, a recovery or a sending is using.
+pub fn deletion_protected_names(local: model.LocalState, recovery_names: [str], send_names: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in local.transcription_tasks {
+        if !t.phase.is_terminal() && !names.contains(t.recording_name) { names.push(t.recording_name.clone()) }
+    }
+    for r in local.automatic_processing_requests {
+        if !names.contains(r.recording_name) { names.push(r.recording_name.clone()) }
+    }
+    for n in recovery_names { if !names.contains(n) { names.push(n.clone()) } }
+    for n in send_names { if !names.contains(n) { names.push(n.clone()) } }
+    names
+}
+
+/// The names of the deletion already busy: one is enough to block the batch.
+pub fn unified_deletion_busy_names(names: [str], protected_names: [str], admitted: [str]) -> Vec<str> {
+    [n.clone() for n in names if protected_names.any({ p => p == n }) || admitted.any({ a => a == n })]
+}
+
+/// The names of `local` and of the works in progress.
+fn protected_now(core: app.Core, local: model.LocalState) -> Vec<str> {
+    let (recovery, send) = core.live.with({ mut v => (v.live.recovery_names.clone(), v.live.send_names.clone()) })
+    deletion_protected_names(local, recovery, send)
+}
+
+/// The plan from the current state. A folder not read is seen as empty and said unreadable;
+/// "Supprimer partout" uses the Drive listing even when Drive is off.
+priv fn deletion_plan(
+    core: app.Core,
+    mode: model.DeletionMode,
+    names: Vec<str>,
+    local: model.LocalState,
+    protected_names: Vec<str>,
+) -> model.UnifiedDeletionPlan needs { app.BoxHost, model.Log, model.Now } fails { model.Failed } {
+    let phone = core.live.with({ mut v => v.phone.clone() })
+    let readable = phone.ok && local.phone_tree_uri is .Some(chosen) && phone.folder_uri is .Some(read) && read == chosen
+    if !readable { phone.files = [] }
+    let current = core_model(core, local, phone)
+    let listing = core.live.with({ mut v => v.drive.clone() })
+    let drive: Option<model.DriveListing> = if mode == .Everywhere || local.drive_enabled { listing } else { .None }
+    records.plan_unified_deletion(mode, current.recordings.view_of(), names, protected_names, drive, local,
+        local.device_address.clone(), local.phone_tree_uri.clone(), current.document_hashes.clone(),
+        readable || local.phone_tree_uri.is_none())?
+}
+
+priv fn notice(core: app.Core, message: str) needs { model.Bell } {
+    core.live.update({ mut v => v.live.notice = .Some(message.clone()) })
+}
+
+/// Prepares the confirmation. No window without a target; the Bluetooth permission only for a box level.
+pub fn request_deletion(core: app.Core, mode: model.DeletionMode, names: Vec<str>)
+needs { app.BoxHost, app.Phone, model.Bell, model.Log, model.Now } {
+    if core.repo.problem().is_some() { return }
+    let local = core.repo.get()
+    if core.live.with({ mut v => v.live.deleting }) {
+        notice(core, "Suppression en cours.")
+        return
+    }
+    let plan = try {
+        deletion_plan(core, mode, names, local, protected_now(core, local))?
+    } catch {
+        e => {
+            model.Log.error(.App, e.message)
+            return
+        }
+    }
+    if plan.targets.is_empty() {
+        notice(core, "Rien à supprimer.")
+        return
+    }
+    if plan.targets.any({ t => t.box }) && !app.Phone.has_bluetooth() {
+        ask_bluetooth(core, .RequestDeletion { mode, names: names.clone() })
+        return
+    }
+    core.live.update({ mut v => if !v.live.deleting { v.live.deletion_request = .Some(plan.clone()) } })
+}
+
+pub fn cancel_deletion(core: app.Core) needs { model.Bell } {
+    core.live.update({ mut v => v.live.deletion_request = .None })
+}
+
+pub fn dismiss_notice(core: app.Core) needs { model.Bell } {
+    core.live.update({ mut v => v.live.notice = .None })
+}
+
+/// Some when the deletion is admitted: the request is taken and counted as a work.
+pub fn confirm_deletion(core: app.Core) -> Option<app.CoreJob> needs { model.Bell } {
+    let admitted: Option<model.UnifiedDeletionPlan> = core.live.with({ mut v =>
+        let .Some(request) = v.live.deletion_request else { return .None }
+        if v.live.deleting || !records.unified_deletion_can_confirm(request, false) { return .None }
+        let plan = request.clone()
+        v.live.deletion_request = .None
+        v.live.deleting = true
+        v.live.notice = .None
+        v.deletion_cuts_player = v.record_name is .Some(_) && plan.targets.any({ t => t.phone })
+        v.works += 1
+        Option.Some(move plan)
+    })
+    let .Some(plan) = admitted else { return .None }
+    model.Bell.ring()
+    .Some(.ConfirmDeletion { plan: plan.clone() })
+}
+
+pub fn confirmed_deletion(core: app.Core, plan: model.UnifiedDeletionPlan) needs { CoreMachine } {
+    start_work(core)
+    try { run_unified_deletion(core, plan)? } catch {
+        e => if e.why == .Cancelled {
+            model.Log.error(.App, "Suppression interrompue ; état non vérifié.")
+        } else {
+            model.Log.error(.App, "suppression : ${e.message}")
+            notice(core, "Suppression incomplète : ${e.message} (voir le journal)")
+        }
+    }
+    core.live.update({ mut v =>
+        v.live.deleting = false
+        v.works -= 1
+    })
+}
+
+priv struct Executed {
+    plan: model.UnifiedDeletionPlan
+    busy: Vec<str> = []
+    dropped: Vec<str> = []
+    failures: Vec<str> = []
+}
+
+/// The whole execution holds the transfer lock and the deletion guard of the targets, so the levels do
+/// not take the lock again.
+priv fn run_unified_deletion(core: app.Core, plan: model.UnifiedDeletionPlan) needs { CoreMachine }
+fails { model.Failed } {
+    let names: Vec<str> = []
+    for t in plan.targets { if !names.contains(t.name) { names.push(t.name.clone()) } }
+    let done = core.safety.with_transfer_lock({ =>
+        core.deletion_guard.with_deletion(names.view_of(), { admitted => delete_guarded(core, plan, names, admitted)? })?
+    })?
+    if !done.busy.is_empty() {
+        let busy = done.busy.clone()
+        busy.sort()
+        notice(core, "Enregistrements occupés : ${std.text.join(busy, ", ")}")
+        return
+    }
+    if !done.dropped.is_empty() {
+        model.Log.add(.App, "Suppression réduite, l'état a changé depuis la confirmation : ${std.text.join(done.dropped, ", ")}")
+    }
+    if done.plan.targets.any({ t => t.phone }) { read_phone(core)? }
+    if done.plan.targets.any({ t => !t.drive_files.is_empty() }) { read_drive(core)? }
+    for failure in done.failures { model.Log.error(failure_source(failure), failure) }
+    let text = records.unified_deletion_notice(done.failures.view_of(), done.dropped.view_of())
+    core.live.update({ mut v => v.live.notice = text.clone() })
+}
+
+priv fn delete_guarded(core: app.Core, plan: model.UnifiedDeletionPlan, names: Vec<str>, admitted: Vec<str>)
+-> Executed needs { CoreMachine } fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    let local = core.repo.get()
+    let protected_names = protected_now(core, local)
+    let busy = unified_deletion_busy_names(names.view_of(), protected_names.view_of(), admitted.view_of())
+    if !busy.is_empty() { return Executed { plan: plan.clone(), busy } }
+    // The confirmed plan may be old: folder, hashes and errors are read again, only the intersection goes.
+    let revalidated = records.restrict_deletion(plan, fresh_deletion_plan(core, plan)?)
+    let out = Executed { plan: revalidated.plan.clone(), dropped: revalidated.dropped.clone() }
+    if out.plan.targets.is_empty() { return move out }
+    let outcome = records.execute_unified_deletion(
+        out.plan,
+        { file => try app.Cloud.trash(file.id) },
+        { phone_names => try delete_on_phone(core, out.plan.folder_uri.clone(), phone_names) },
+        { box_names => try delete_on_box(core, out.plan.box_address.clone(), box_names) },
+        { ids => try forget_receipts(core, ids) },
+    )?
+    out.failures = outcome.failures.clone()
+    move out
+}
+
+priv fn forget_receipts(core: app.Core, ids: Vec<str>) needs { state.Disk, model.Bell } fails { model.Failed } {
+    let _ = core.repo.update_durably({ mut s => state.without_drive_receipts(mut s, ids.clone()) })?
+}
+
+priv fn fresh_deletion_plan(core: app.Core, plan: model.UnifiedDeletionPlan) -> model.UnifiedDeletionPlan
+needs { CoreMachine } fails { model.Failed } {
+    let local = core.repo.get()
+    if local.phone_tree_uri is .Some(_) { read_phone(core)? }
+    deletion_plan(core, plan.mode, [t.name.clone() for t in plan.targets], local, [])?
+}
+
+priv fn failure_source(failure: str) -> model.Source {
+    if failure.starts_with("Drive") { .Drive }
+    else if failure.starts_with("Téléphone") { .Fs }
+    else if failure.starts_with("Boîtier") { .Ble }
+    else { .App }
+}

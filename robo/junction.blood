@@ -1,0 +1,156 @@
+/// What only shows once the parts are wired together, over Robolectric.
+namespace robo
+
+priv const RECORDING: str = "20261030160502"
+
+/// Starts the application again over `text`, as after the death of the process. Gives its engine.
+fn restarted(first: u64, text: str) -> u64 needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    until("premier moteur") { => !app.shown(first).version.is_empty() }
+    put_state(text)?
+    app.create(app.context(first), droid.Java.app())?
+    let next = engine_now()?
+    assert next != first
+    next
+}
+
+fn encoded(s: model.LocalState) -> str needs { droid.Java } {
+    state.encode_state(s) catch { e => {
+        droid.log_error(e.message)
+        ""
+    } }
+}
+
+/// What version 0.13.1 left in `files/synthesis` is found by the start, which removes that of an ended task
+///.
+@export("Java_top_supergeoff_dictee_RoboJunction_stagedSynthesisIsFound")
+pub fn junction_staged(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            let context = model.SynthesisContext {
+                base_url: "https://llm.invalid/v1", credential_ref: "k", model: "m", prompt_template: "Résume.",
+                metadata: model.PromptMetadata { r#type: "Note", date: "1er janvier 2026", duree: "1:00" },
+                system_prompt: .Some("Résume."), vtt_sha256: .Some("h"),
+            }
+            let task = model.TranscriptionTask {
+                local_id: "tache", recording_name: "20260101120000", mp3_name: "a.mp3", vtt_name: "a.vtt",
+                folder_uri: "content://essai.invalid/tree/a", mp3_sha256: "h", server_address: "https://stt.invalid/v1",
+                encrypted_key_ref: "k", language: "fr", model: "m", phase: .Completed,
+                synthesis: .Some(model.SynthesisWork {
+                    phase: .Completed, md_name: "a.md", replace_md: false, context: .Some(context), attempts: 1,
+                    next_attempt_at_millis: .None, staged_sha256: .None, suspension_reason: .None,
+                }),
+            }
+            let staged = std.path.join(droid.files_dir(), "synthesis/synthesis-tache.md")
+            std.sys.Fs.make_dir_all(std.path.join(droid.files_dir(), "synthesis")) catch { _ => { assert false } }
+            std.sys.Fs.write(staged, std.bytes.of_str("# Note")) catch { _ => { assert false } }
+            let engine = restarted(first, encoded(model.LocalState { transcription_tasks: [task] }))?
+            until("chargement") { => app.shown(engine).initialized }
+            until("synthèse privée retirée") { => (try std.sys.Fs.exists(staged)) == .Ok(false) }
+            passed("RoboJunction.stagedSynthesisIsFound")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// An activity made again starts from the list: the sheet of the former one goes with it, and the same
+/// recording is read again when it is opened again.
+@export("Java_top_supergeoff_dictee_RoboJunction_activityIsMadeAgain")
+pub fn junction_again(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            folder_setup()?
+            let _ = put("Note-$RECORDING.md", "# Note")?
+            droid.keep_folder(tree_address()) catch { _ => { assert false } }
+            let engine = restarted(first, encoded(model.LocalState { phone_tree_uri: .Some(tree_address()) }))?
+            let (controller, _) = component("Activity", "MainActivity", "setup")?
+            until("liste") { => app.shown(engine).recordings.len() == 1 }
+            let open: screens.Msg = .ShowRecording { name: .Some(RECORDING.clone()) }
+            app.post(engine, .Act { msg: open.clone() })
+            until("document") { => app.shown(engine).record is .Some(r) && r.document is .Read { .. } }
+            app.post(engine, .Act { msg: .Settings { ask: .OpenJournal } })
+            until("journal") { => app.shown(engine).settings.journal is .Some(_) }
+
+            // Both follow each other before the engine hears of the first, as when the system makes it again.
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.destroy()Lorg/robolectric/android/controller/ActivityController;", [])?
+            let _ = component("Activity", "MainActivity", "setup")?
+            until("fiche quittée") { => app.shown(engine).record is .None && app.shown(engine).settings.journal is .None }
+            app.post(engine, .Act { msg: open.clone() })
+            until("document relu") { => app.shown(engine).record is .Some(r) && r.document is .Read { .. } }
+            passed("RoboJunction.activityIsMadeAgain")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The start drops the journal of the days before, on a thread of the engine: `app.create`, which the main thread
+/// calls, declares no access to the files.
+@export("Java_top_supergeoff_dictee_RoboJunction_startPurgesTheJournal")
+pub fn junction_purge(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            until("premier moteur") { => journal_text(droid.files_dir()).contains("APP dictee ") }
+            let old = std.path.join(droid.files_dir(), "journal/journal-2020-01-01.txt")
+            std.sys.Fs.write(old, std.bytes.of_str("10:00:00 APP vieille\n")) catch { _ => { assert false } }
+            let _ = restarted(first, encoded(model.LocalState {}))?
+            until("journal purgé") { => (try std.sys.Fs.exists(old)) == .Ok(false) }
+            passed("RoboJunction.startPurgesTheJournal")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// An export that fails is said and journalised.
+@export("Java_top_supergeoff_dictee_RoboJunction_failedExportIsJournalised")
+pub fn junction_export(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Host } { try {
+            let _ = component("Activity", "MainActivity", "setup")?
+            until("chargement") { => app.shown(engine).initialized }
+            // A file where the folder goes.
+            let cache = droid.obj(droid.Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+            let path = droid.text(cache, "java/io/File.getPath()Ljava/lang/String;", [])? ?? ""
+            std.sys.Fs.write(std.path.join(path, "export"), std.bytes.of_str("x")) catch { _ => { assert false } }
+            app.post(engine, .Act { msg: .Settings { ask: .ExportJournal } })
+            let files = droid.files_dir()
+            until("journal") { => journal_text(files).contains("APP erreur : export du journal : ") }
+            until("message") { => try {
+                let shown = droid.Java.static_call("org/robolectric/shadows/ShadowToast.getTextOfLatestToast()Ljava/lang/String;", [])?.as_obj()
+                !shown.is_null() && droid.Java.text(shown) == "Export impossible"
+            } catch { e => droid.died(e) } }
+            // LENGTH_SHORT.
+            let toast = droid.Java.static_call("org/robolectric/shadows/ShadowToast.getLatestToast()Landroid/widget/Toast;", [])?.as_obj()
+            assert droid.int(toast, "android/widget/Toast.getDuration()I", [])? == 0
+            passed("RoboJunction.failedExportIsJournalised")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// Android publishes the provider before `Application.onCreate`: a call from another app waits for the engine.
+@export("Java_top_supergeoff_dictee_RoboJunction_shareWaitsForTheEngine")
+pub fn junction_share(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Host, std.tasks.PoolTasks } { try {
+            let provider = droid.Java.static_call("org/robolectric/Robolectric.setupContentProvider(Ljava/lang/Class;Ljava/lang/String;)Landroid/content/ContentProvider;",
+                [.Obj { o: droid.Java.class("top/supergeoff/dictee/FileShare")? }, .Text { s: "top.supergeoff.dictee.files" }])?.as_obj()
+            let uri = droid.parse_uri("content://top.supergeoff.dictee.files/export/journal.txt")?
+            let member = "top/supergeoff/dictee/App.engine:J"
+            settle()
+            droid.Java.set_static_long(member, 0)?
+            let kind: Option<str> = .None
+            scope {
+                let late = fork {
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    droid.Java.enter()
+                    try { droid.Java.set_static_long(member, engine.to_i64())? } catch { e => droid.died(e) }
+                    droid.Java.leave()
+                }
+                kind = try { droid.text(provider, "android/content/ContentProvider.getType(Landroid/net/Uri;)Ljava/lang/String;", [.Obj { o: uri }])? } catch { e => droid.died(e) }
+                let _ = std.tasks.Task.join(move late)
+            }
+            assert kind == .Some("text/plain")
+            passed("RoboJunction.shareWaitsForTheEngine")?
+        } catch { e => droid.died(e) } }
+    } }
+}

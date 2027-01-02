@@ -1,0 +1,131 @@
+/// Server addresses, and which stored addresses and contexts of a task may be used.
+namespace state
+
+/// A task active with an invalid frozen address stays suspended.
+pub const INVALID_TASK_ADDRESS_REASON: str = "Adresse de serveur invalide. Cette tâche ne peut pas changer de serveur ; crée une nouvelle tâche après avoir vérifié les réglages."
+pub const INVALID_TASK_CONTEXT_REASON: str = "Contexte de transcription incomplet. Cette tâche ne peut pas changer de contexte ; crée une nouvelle tâche après avoir vérifié les réglages."
+pub const INVALID_SYNTHESIS_ADDRESS_REASON: str = "Adresse de synthèse invalide. Cette tâche ne peut pas changer de serveur ; crée une nouvelle tâche après avoir vérifié les réglages."
+pub const INVALID_ADDRESS_MESSAGE: str = "Adresse invalide. Utilise une adresse HTTP(S) terminée par /v1, sans identifiants, requête ni fragment."
+
+/// `/v1` alone, or `http(s)://host[:port]/v1` as Android's `java.net.URI` reads it.
+pub fn is_valid_transcription_base_url(value: str) -> bool {
+    if value == "/v1" { return true }
+    let from: u64 = if value.starts_with("http://") { 7 } else if value.starts_with("https://") { 8 } else { return false }
+    if !value.ends_with("/v1") || value.len() < from + 3 { return false }
+    let authority = value[from..value.len() - 3].clone()
+    if authority.starts_with("[") {
+        let found = try authority.find("]")
+        let .Ok(close) = found else { return false }
+        return is_ipv6(authority[1..close]) && is_port_suffix(authority[close + 1..authority.len()])
+    }
+    let found = try authority.find(":")
+    let cut = match found {
+        .Ok(i) => i
+        .Err(_) => authority.len()
+    }
+    is_host(authority[0..cut]) && is_port_suffix(authority[cut..authority.len()])
+}
+
+pub fn is_valid_synthesis_base_url(value: str) -> bool { is_valid_transcription_base_url(value) }
+
+/// Empty, or `:` and a port from 1 to 65535.
+priv fn is_port_suffix(s: str) -> bool {
+    if s.is_empty() { return true }
+    if !s.starts_with(":") || s.len() == 1 { return false }
+    let port: u64 = 0
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u64()
+        if port > 65535 { return false }
+    }
+    port > 0
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_alpha(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn is_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        let n: u64 = 0
+        for i in 0..part.len() {
+            if !is_digit(part.byte(i)) { return false }
+            n = n * 10 + (part.byte(i) - '0').to_u64()
+            if n > 255 { return false }
+        }
+    }
+    true
+}
+
+/// Android also allows `_` in a label, except first. With several labels the last one starts with a letter.
+priv fn is_host(s: str) -> bool {
+    if is_ipv4(s) { return true }
+    let name = if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s.clone() }
+    let labels = name.split(".")
+    for label in labels {
+        if label.is_empty() || label.starts_with("-") || label.starts_with("_") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !is_alpha(c) && !is_digit(c) && c != '-' && c != '_' { return false }
+        }
+    }
+    labels.len() == 1 || is_alpha(labels[labels.len() - 1].byte(0))
+}
+
+/// An IPv6 literal, with an optional zone such as `%wlan0`.
+priv fn is_ipv6(s: str) -> bool {
+    let address = s.clone()
+    let zone = try s.find("%")
+    if zone is .Ok(at) {
+        if at + 1 == s.len() { return false }
+        for i in at + 1..s.len() {
+            let c = s.byte(i)
+            if !is_alpha(c) && !is_digit(c) && c != '_' && c != '.' { return false }
+        }
+        address = s[0..at].clone()
+    }
+    address.contains(":") && (try std.sys.IpAddr.parse(address)).is_ok()
+}
+
+/// A synthesis made from an existing VTT, with no transcription context at all.
+pub fn is_synthesis_only_task(task: model.TranscriptionTask) -> bool {
+    task.phase == .Synthesizing && task.synthesis.is_some() && task.server_address.is_empty()
+        && task.mp3_sha256.is_empty() && task.encrypted_key_ref.is_empty() && task.language.is_empty()
+        && task.model.is_empty()
+}
+
+pub fn has_complete_transcription_context(task: model.TranscriptionTask) -> bool {
+    !model.is_blank(task.mp3_sha256) && !model.is_blank(task.encrypted_key_ref) && !model.is_blank(task.language)
+        && !model.is_blank(task.model)
+}
+
+priv fn has_reason(reason: Option<str>, wanted: str) -> bool {
+    if reason is .Some(r) { r == wanted } else { false }
+}
+
+pub fn is_safe_stored_task_address(task: model.TranscriptionTask) -> bool {
+    is_synthesis_only_task(task)
+        || task.server_address != "/v1" && is_valid_transcription_base_url(task.server_address)
+        || task.server_address.is_empty() && (task.phase.is_terminal()
+            || task.suspended && has_reason(task.suspension_reason, INVALID_TASK_ADDRESS_REASON))
+}
+
+pub fn is_safe_stored_task_context(task: model.TranscriptionTask) -> bool {
+    is_synthesis_only_task(task) || has_complete_transcription_context(task) || task.phase.is_terminal() || task.suspended
+}
+
+pub fn is_safe_stored_synthesis_address(work: Option<model.SynthesisWork>) -> bool {
+    let .Some(w) = work else { return true }
+    let .Some(context) = w.context.clone() else { return true }
+    context.base_url != "/v1" && is_valid_transcription_base_url(context.base_url)
+        || context.base_url.is_empty() && (w.phase == .Completed || w.phase == .Cancelled
+            || w.phase == .Suspended && has_reason(w.suspension_reason, INVALID_SYNTHESIS_ADDRESS_REASON))
+}
+
+pub fn has_valid_synthesis_context(work: model.SynthesisWork) -> bool {
+    work.context.is_some() || work.phase == .WaitingVtt || work.phase == .Suspended || work.phase == .Cancelled
+}

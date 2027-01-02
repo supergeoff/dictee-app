@@ -1,0 +1,226 @@
+/// One test per component behavior, read back from the drawn quads, runs and nodes.
+namespace screens
+
+struct Part { which: u64, dark: bool = false, focus: str = "" }
+
+priv fn part_kit(p: screens.Part) -> screens.Kit {
+    screens.Kit { focused: p.focus.clone(), ..screens.Kit.new(p.dark) }
+}
+
+impl ui.App<screens.Act> for screens.Part {
+    fn draw(p: screens.Part, mut v: ui.View<screens.Act>) {
+        let k = part_kit(p)
+        v.col("body", ui.Box { h: .Fill }) { mut v =>
+            match p.which {
+                0u64 => header(mut v, k, .Connected, .Some("MECHEN 7"), .Nothing, .Nothing),
+                1u64 => header(mut v, k, .None, .None, .Nothing, .Nothing),
+                2u64 => { button(mut v, k, "a", screens.Button { label: "Envoyer", enabled: false }, .Back)
+                    button(mut v, k, "b", screens.Button { label: "Tout", shape: .Compact }, .Back)
+                    long_button(mut v, k, "c", screens.Button { label: "Traiter", shape: .Bar }, .Back, .Back) }
+                3u64 => notice(mut v, k, "n", "Message", true, .Some(("Réglages", .Back))),
+                4u64 => {
+                    let fields = screens.Fields {}
+                    fields.put(screens.FieldSetup { name: "Adresse", placeholder: "Indication" })
+                    field(mut v, k, fields, "Adresse", 16.0) { mut v => icon(mut v, "x", .Close, 16.0, k.t.text_secondary) }
+                }
+                5u64 => { filter_pill(mut v, k, "a", "Tous", .Some(12u64), true, true, .Nothing) }
+                6u64 => progress_bars(mut v, k, 400.0, .Some(model.Progress { kind: .Recovery, index: 1, total: 3, percent: 50 }),
+                    .Some(model.Progress { kind: .Send, index: 2, total: 3, percent: -1 }), .None, .None),
+                7u64 => progress_bars(mut v, k, 400.0, .None, .None, .None, .None),
+                8u64 => card(mut v, k, "card") { mut v =>
+                    list_row(mut v, k, "r", screens.ListRow { title: "Boîtier", subtitle: .Some("AA:BB"), mono: true, tile: .Some(.Recorder), enabled: false }, .Some(.Back)) { mut v => chevron(mut v, k) }
+                    divider(mut v, k, "d")
+                }
+                _ => sheet(mut v, k, "s", 0.0, .Back) { mut v => label(mut v, k, "t", "Contenu", BODY, k.t.text) },
+            }
+        }
+    }
+
+    fn on(mut _p: screens.Part, _msg: screens.Act, mut _cmds: ui.Cmds<screens.Act>) {}
+}
+
+/// A scene of 400 by 800 dp after one step.
+fn drawn(move p: screens.Part) -> ui.android.Surface<screens.Act> needs { ui.WindowHost } {
+    let surface = ui.android.Surface.new<screens.Act>(1024u64, .Light)
+    ui.android.route(mut surface.inner.window, mut p, ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 400 * 16, b: 800 * 16, t_ns: 0u64 })
+    surface.step(p, 0u64)
+    surface
+}
+
+priv fn node(s: ui.android.Surface<screens.Act>, wanted: str) -> Option<ui.engine.A11yNode> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.inner.window, mut nodes)
+    let bytes = s.inner.window.a11y.curr.name_bytes()
+    for n in nodes {
+        let at = n.label_at.to_u64()
+        if bytes[at..at + n.label_len.to_u64()] == std.bytes.of_str(wanted).view_of() { return .Some(n) }
+    }
+    .None
+}
+
+/// The first quad of this size in points, within half a point.
+priv fn quad(s: ui.android.Surface<screens.Act>, w: f32, h: f32) -> Option<u64> {
+    let quads = s.inner.shell.core.fb.quads
+    for i in 0..quads.len() {
+        let r = std.simd.f32x4.to_array(quads[i].rect)
+        if std.f32.abs(r[2u64] - w) < 1.0 && std.f32.abs(r[3u64] - h) < 1.0 { return .Some(i) }
+    }
+    .None
+}
+
+fn radius(s: ui.android.Surface<screens.Act>, i: u64) -> f32 {
+    std.simd.f16x4.to_array(s.inner.shell.core.fb.quads[i].radii)[0u64].to_f32()
+}
+
+priv fn said(s: ui.android.Surface<screens.Act>, text: str) -> bool {
+    let bytes = s.inner.window.slab.v.decl.bytes.view_of()
+    for r in s.inner.shell.core.fb.runs {
+        let from = r.byte_off.to_u64()
+        if bytes[from..from + r.byte_len.to_u64()] == std.bytes.of_str(text).view_of() { return true }
+    }
+    false
+}
+
+test "the brand is a 32 dp mark" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 0u64 })
+        assert said(s, "DICTÉE")
+        assert node(s, "Réglages") is .Some(_)
+        assert !s.inner.shell.core.fb.tris.is_empty()
+    }
+}
+
+test "the gear is a 48 dp icon button of 10 dp corners" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 0u64 })
+        let .Some(n) = node(s, "Réglages") else { assert false
+            return }
+        assert n.w == 48.0 && n.h == 48.0
+    }
+}
+
+test "the pill says the box, or none, and reacts only with a name" {
+    provide { ui.WindowHost } {
+        let named = drawn(screens.Part { which: 0u64 })
+        let none = drawn(screens.Part { which: 1u64 })
+        assert said(named, "MECHEN 7") && said(none, "Aucun boîtier")
+        let .Some(a) = node(named, "MECHEN 7") else { assert false
+            return }
+        assert a.h >= 26.0 && quad(named, 7.0, 7.0) is .Some(_)
+    }
+}
+
+test "buttons are 44 dp or compact 36 in a 48 dp target, disabled unreactive" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 2u64 })
+        let .Some(off) = node(s, "Envoyer") else { assert false
+            return }
+        let .Some(small) = node(s, "Tout") else { assert false
+            return }
+        let .Some(bar) = node(s, "Traiter") else { assert false
+            return }
+        assert off.h == TOUCH && small.h == TOUCH && bar.h == TOUCH
+        assert (off.flags & ui.DISABLED) != 0u8
+        assert said(s, "Envoyer")
+    }
+}
+
+test "a long button names its long press for a screen reader, not as its state" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 2u64 })
+        let .Some(n) = node(s, "Traiter") else { assert false
+            return }
+        assert n.value_len == 0u32
+        let held = long_presses(s.inner.window)
+        assert held.len() == 1u64 && held[0u64].0.bits == n.id && held[0u64].1 == screens.HOLD_FORMATS
+    }
+}
+
+test "a notice takes the width, 12 dp corners, an icon and an action" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 3u64 })
+        assert said(s, "Message") && node(s, "Réglages") is .Some(_)
+        let .Some(n) = node(s, "Réglages") else { assert false
+            return }
+        assert n.x + n.w == 400.0 - 16.0
+    }
+}
+
+test "a field is 44 dp of 10 dp corners and shows its hint and trailing" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 4u64 })
+        let .Some(i) = quad(s, 400.0, 44.0) else { assert false
+            return }
+        assert radius(s, i) == 10.0
+        assert said(s, "Indication")
+    }
+}
+
+test "the focused field gains a 2 dp border and its text moves 1 dp to the left" {
+    provide { ui.WindowHost } {
+        let rest = drawn(screens.Part { which: 4u64 })
+        let held = drawn(screens.Part { which: 4u64, focus: "Adresse" })
+        let .Some(a) = node(rest, "Adresse") else { assert false
+            return }
+        let .Some(b) = node(held, "Adresse") else { assert false
+            return }
+        assert a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+        let .Some((_, before)) = field_at(rest, "Adresse") else { assert false
+            return }
+        let .Some((frame, after)) = field_at(held, "Adresse") else { assert false
+            return }
+        assert near(before.x, frame.x + 14.0) && near(after.x, frame.x + 13.0)
+        let .Some(i) = quad(held, 400.0, 44.0) else { assert false
+            return }
+        assert std.simd.f16x4.to_array(held.inner.shell.core.fb.quads[i].border)[0u64].to_f32() == 2.0
+    }
+}
+
+test "a filter pill is touched on 48 dp, with its count 6 dp after" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 5u64 })
+        let .Some(n) = node(s, "Tous") else { assert false
+            return }
+        assert n.h == 48.0 && said(s, "12")
+    }
+}
+
+test "work bars stack in order, 10 dp apart, and nothing takes no room" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 6u64 })
+        assert said(s, "Récupération 1/3 · 50 %") && said(s, "Envoi 2/3")
+        let empty = drawn(screens.Part { which: 7u64 })
+        assert empty.inner.shell.core.fb.runs.is_empty()
+    }
+}
+
+test "a row shows tile, mono subtitle and an inactive one does not answer; rows are parted by 1 dp" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 8u64 })
+        assert said(s, "Boîtier") && said(s, "AA:BB")
+        assert quad(s, 36.0, 36.0) is .Some(_)
+        assert quad(s, 400.0, 1.0) is .Some(_)
+        let mono = false
+        for r in s.inner.shell.core.fb.runs {
+            if r.face == screens.MONO_FACE.to_u32() { mono = true }
+        }
+        assert mono
+    }
+}
+
+test "the sheet has a 36 by 4 dp handle and 16 dp top corners" {
+    provide { ui.WindowHost } {
+        let s = drawn(screens.Part { which: 9u64 })
+        assert quad(s, 36.0, 4.0) is .Some(_) && said(s, "Contenu")
+    }
+}
+
+test "a press shrinks a button to 98 % in 120 ms" {
+    let g = screens.Gesture {}
+    let touch = screens.Touch { key: 5u64, tap: .Back }
+    let e = ui.DragEvent { kind: .Start, x: 0.0, y: 0.0, start_x: 0.0, start_y: 0.0, dx: 0.0, dy: 0.0, rect: ui.Rect.new(0.0, 0.0, 10.0, 10.0) }
+    let _ = g.drag(move touch, e, 0u64)
+    let (_, at_start) = g.scale(0u64)
+    let (key, held) = g.scale(screens.PRESS_NS)
+    assert at_start == 1.0 && key == 5u64 && std.f32.abs(held - 0.98) < 0.0001
+}

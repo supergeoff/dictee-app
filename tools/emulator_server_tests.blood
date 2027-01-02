@@ -1,0 +1,16 @@
+namespace tools
+
+test "the fake server answers the transcription protocol and its chosen errors" {
+    assert answered("POST", "/v1/audio/transcriptions", "", 0).1.contains("queued")
+    assert answered("GET", "/v1/audio/transcriptions/essai1?response_format=vtt", "", 0).1.contains("in_progress")
+    assert answered("GET", "/v1/audio/transcriptions/essai1?response_format=vtt", "", 2).1.contains("WEBVTT\\n")
+    assert answered("POST", "/v1/chat/completions", "", 0).1.contains("assistant")
+    assert answered("GET", "/v1/models", "401", 0).0 == 401
+}
+
+test "a chunked or sized request is waited for in full" {
+    let chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+    assert complete(std.bytes.of_str(chunked))
+    assert !complete(std.bytes.of_str(chunked[0..chunked.len() - 2]))
+    assert !complete(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nab"))
+}

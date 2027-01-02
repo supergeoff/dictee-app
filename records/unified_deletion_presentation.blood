@@ -1,0 +1,61 @@
+/// Texts of the confirmation and of the notice after a deletion.
+namespace records
+
+pub fn unified_deletion_title(plan: model.UnifiedDeletionPlan) -> str {
+    if plan.mode == .Everywhere { "Supprimer partout ?" } else { "Libérer l'espace ?" }
+}
+
+priv fn add_level(mut levels: Vec<str>, n: u64, label: str) {
+    if n > 0 { levels.push("$n $label") }
+}
+
+pub fn unified_deletion_body(plan: model.UnifiedDeletionPlan) -> Vec<str> {
+    let lines: Vec<str> = []
+    let count = plan.targets.len()
+    if count == 1 && plan.labels.get_view(plan.targets[0].name) is .Some(label) {
+        lines.push("Enregistrement : $label.")
+    }
+    if count > 0 {
+        let levels: Vec<str> = []
+        let boxes: u64 = 0
+        let phones: u64 = 0
+        let drives: u64 = 0
+        for t in plan.targets {
+            if t.box { boxes += 1 }
+            if t.phone { phones += 1 }
+            if !t.drive_files.is_empty() { drives += 1 }
+        }
+        add_level(mut levels, boxes, "du boîtier")
+        add_level(mut levels, phones, "du téléphone")
+        add_level(mut levels, drives, "de Drive")
+        let verb = if count == 1 { "enregistrement sera effacé" } else { "enregistrements seront effacés" }
+        lines.push("$count $verb : ${std.text.join(levels, ", ")}.")
+    }
+    if plan.mode == .FreeSpace { lines.push("Les copies Drive sont conservées.") }
+    let lost = plan.mp3_lost_names.len()
+    if lost == 1 { lines.push("Le MP3 ne sera plus conservé nulle part.") }
+    if lost > 1 { lines.push("Le MP3 de $lost enregistrements ne sera plus conservé nulle part.") }
+    if plan.drive_skipped { lines.push("Drive est désactivé : ses copies ne sont pas touchées.") }
+    if plan.drive_unreadable { lines.push("Drive illisible : ses copies ne seront pas touchées.") }
+    if plan.phone_unreadable { lines.push("Dossier du téléphone illisible : ses fichiers ne seront pas touchés.") }
+    if !plan.blocked_names.is_empty() {
+        lines.push("Enregistrements occupés : ${std.text.join(plan.blocked_names, ", ")}. Attends la fin de leur traitement.")
+    }
+    lines
+}
+
+pub fn unified_deletion_can_confirm(plan: model.UnifiedDeletionPlan, executing: bool) -> bool {
+    !executing && !plan.targets.is_empty() && plan.blocked_names.is_empty()
+}
+
+pub fn unified_deletion_failure_text(failures: [str]) -> Option<str> {
+    if failures.is_empty() { return .None }
+    .Some("Suppression incomplète : ${failures[0]} (voir le journal)")
+}
+
+/// A failure wins over a reduced plan.
+pub fn unified_deletion_notice(failures: [str], dropped: [str]) -> Option<str> {
+    if unified_deletion_failure_text(failures) is .Some(text) { return .Some(text.clone()) }
+    if dropped.is_empty() { return .None }
+    .Some("Suppression réduite : l'état a changé depuis la confirmation (voir le journal)")
+}

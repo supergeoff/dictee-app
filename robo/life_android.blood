@@ -1,0 +1,158 @@
+/// What the activity and the threads ask of Android, over Robolectric.
+namespace robo
+
+priv const SHADOW_APP: str = "org/robolectric/shadows/ShadowApplication"
+priv const SHADOW_ACTIVITY: str = "org/robolectric/shadows/ShadowActivity"
+
+priv fn shadow_app() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Application;)L$SHADOW_APP;",
+        [.Obj { o: droid.Java.app() }])?.as_obj()
+}
+
+/// The class of the next service started, or an empty text.
+priv fn next_service() -> str needs { droid.Java } fails { droid.Thrown } {
+    let intent = droid.obj(shadow_app()?, "$SHADOW_APP.getNextStartedService()Landroid/content/Intent;", [])?
+    if intent.is_null() { return "" }
+    let target = droid.obj(intent, "android/content/Intent.getComponent()Landroid/content/ComponentName;", [])?
+    droid.text(target, "android/content/ComponentName.getClassName()Ljava/lang/String;", [])? ?? ""
+}
+
+priv fn asked_permissions(shadow: droid.Obj) -> (i32, Vec<str>) needs { droid.Java } fails { droid.Thrown } {
+    let request = droid.obj(shadow, "$SHADOW_ACTIVITY.getLastRequestedPermission()L$SHADOW_ACTIVITY$$PermissionsRequest;", [])?
+    if request.is_null() { return (0, []) }
+    let names = droid.Java.field(request, "$SHADOW_ACTIVITY$$PermissionsRequest.requestedPermissions:[Ljava/lang/String;")?.as_obj()
+    (droid.Java.field(request, "$SHADOW_ACTIVITY$$PermissionsRequest.requestCode:I")?.as_int(),
+        [droid.Java.text(n) for n in droid.Java.items(names)])
+}
+
+/// The action of an intent started for a result.
+priv fn action_of(started: droid.Obj) -> str needs { droid.Java } fails { droid.Thrown } {
+    let intent = droid.Java.field(started, "$SHADOW_ACTIVITY$$IntentForResult.intent:Landroid/content/Intent;")?.as_obj()
+    droid.text(intent, "android/content/Intent.getAction()Ljava/lang/String;", [])? ?? ""
+}
+
+/// The permissions and the folder asked by the engine, and its messages
+///.
+@export("Java_top_supergeoff_dictee_RoboAndroid_activityAsks")
+pub fn android_asks(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            until("chargement") { => app.shown(engine).initialized }
+            let shadow = droid.Java.keep(droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Activity;)L$SHADOW_ACTIVITY;",
+                [.Obj { o: activity }])?.as_obj())
+
+            app.post(engine, .Chore { work: .Ask { request: .BluetoothPermission } })
+            until("Bluetooth") { => try { asked_permissions(shadow)?.0 == app.REQUEST_BLUETOOTH } catch { e => droid.died(e) } }
+            assert asked_permissions(shadow)?.1 == ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"]
+            app.post(engine, .Chore { work: .Ask { request: .NotificationPermission } })
+            until("notifications") { => try { asked_permissions(shadow)?.0 == 5 } catch { e => droid.died(e) } }
+            assert asked_permissions(shadow)?.1 == ["android.permission.POST_NOTIFICATIONS"]
+
+            app.post(engine, .Chore { work: .Ask { request: .PickPhoneFolder } })
+            let started: droid.Obj = droid.NULL
+            until("dossier") { => try {
+                if started.is_null() {
+                    let next = droid.obj(shadow, "$SHADOW_ACTIVITY.getNextStartedActivityForResult()L$SHADOW_ACTIVITY$$IntentForResult;", [])?
+                    // A permission request is recorded as a started activity too: it is passed over.
+                    if !next.is_null() && action_of(next)? == "android.intent.action.OPEN_DOCUMENT_TREE" {
+                        started = droid.Java.keep(next)
+                    }
+                }
+                !started.is_null()
+            } catch { e => droid.died(e) } }
+            let intent = droid.Java.field(started, "$SHADOW_ACTIVITY$$IntentForResult.intent:Landroid/content/Intent;")?.as_obj()
+            let initial = droid.obj(intent, "android/content/Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;",
+                [.Text { s: "android.provider.extra.INITIAL_URI" }])?
+            assert droid.text(initial, "java/lang/Object.toString()Ljava/lang/String;", [])?
+                == .Some("content://com.android.externalstorage.documents/document/primary%3ADownload")
+            // A cancelled choice gives no folder.
+            assert droid.picked_folder(0, intent)? == .None
+
+            app.post(engine, .SaveFailed { reason: "disque plein" })
+            until("message") { => try {
+                let shown = droid.Java.static_call("org/robolectric/shadows/ShadowToast.getTextOfLatestToast()Ljava/lang/String;", [])?.as_obj()
+                !shown.is_null() && droid.Java.text(shown) == "Impossible d'enregistrer l'état local : disque plein"
+            } catch { e => droid.died(e) } }
+            passed("RoboAndroid.activityAsks")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A launch of the queue starts the service from the foreground only, and a work starts it with
+/// `startForegroundService`.
+@export("Java_top_supergeoff_dictee_RoboAndroid_launchInForegroundOnly")
+pub fn android_launch(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            until("premier moteur") { => !app.shown(first).version.is_empty() }
+            // An unfinished task is on disk, and the process starts again.
+            let task = model.TranscriptionTask {
+                local_id: "tache", recording_name: "20260101120000", mp3_name: "a.mp3", vtt_name: "a.vtt",
+                folder_uri: "content://essai.invalid/tree/a", mp3_sha256: "h", server_address: "https://stt.invalid/v1",
+                encrypted_key_ref: "k", language: "fr", model: "m", phase: .Pending,
+            }
+            let json = state.encode_state(model.LocalState { transcription_tasks: [task] }) catch { e => {
+                droid.log_error(e.message)
+                ""
+            } }
+            std.sys.Fs.write(std.path.join(droid.files_dir(), "state.json"), std.bytes.of_str(json)) catch { _ => { assert false } }
+            app.create(app.context(first), droid.Java.app())?
+            let engine = droid.static_long(env, "engine")
+            let (controller, _) = component("Activity", "MainActivity", "create")?
+            until("chargement") { => app.shown(engine).initialized }
+            app.post(engine, .Act { msg: .SetTheme { theme: .Dark } })
+            until("après la reprise") { => app.shown(engine).dark }
+            assert next_service()? == ""
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.start()Lorg/robolectric/android/controller/ActivityController;", [])?
+            let seen = ""
+            until("service") { => try {
+                if seen.is_empty() { seen = next_service()? }
+                !seen.is_empty()
+            } catch { e => droid.died(e) } }
+            assert seen == "top.supergeoff.dictee.WorkService"
+            passed("RoboAndroid.launchInForegroundOnly")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The wake lock, the type with Bluetooth, a second start and an unchanged text
+@export("Java_top_supergeoff_dictee_RoboAndroid_serviceKeepsItsNotification")
+pub fn android_service(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            grant("android.permission.BLUETOOTH_CONNECT")?
+            let (controller, service) = component("Service", "WorkService", "create")?
+            let seen = droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Service;)Lorg/robolectric/shadows/ShadowService;",
+                [.Obj { o: service }])?.as_obj()
+            assert droid.int(seen, "org/robolectric/shadows/ShadowService.getForegroundServiceType()I", [])? == 17
+            let lock = droid.Java.keep(droid.Java.static_call("org/robolectric/shadows/ShadowPowerManager.getLatestWakeLock()Landroid/os/PowerManager$$WakeLock;", [])?.as_obj())
+            assert droid.bool(lock, "android/os/PowerManager$$WakeLock.isHeld()Z", [])?
+
+            let manager = droid.system_service("notification")?
+            app.chore(engine, .ServiceText { text: "Envoi 1/2" })
+            until("texte") { => try { !active_notices()?.is_empty() } catch { e => droid.died(e) } }
+            droid.unit(manager, "android/app/NotificationManager.cancel(I)V", [.Int { v: 1 }])?
+            // The same text is not published again.
+            app.chore(engine, .ServiceText { text: "Envoi 1/2" })
+            app.chore(engine, .Toast { message: "après" })
+            until("corvées") { => try {
+                droid.Java.static_call("org/robolectric/shadows/ShadowToast.shownToastCount()I", [])?.as_int() > 0
+            } catch { e => droid.died(e) } }
+            assert active_notices()?.is_empty()
+            // A new start shows the text it had.
+            let _ = droid.int(service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I",
+                [.Obj { o: droid.NULL }, .Int { v: 0 }, .Int { v: 3 }])?
+            let notice = droid.obj(seen, "org/robolectric/shadows/ShadowService.getLastForegroundNotification()Landroid/app/Notification;", [])?
+            assert extra(notice, "android.text")? == "Envoi 1/2"
+            until("arrêt") { => try { droid.bool(seen, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])? } catch { e => droid.died(e) } }
+            assert droid.int(seen, "org/robolectric/shadows/ShadowService.getStopSelfResultId()I", [])? == 3
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ServiceController.destroy()Lorg/robolectric/android/controller/ServiceController;", [])?
+            assert !droid.bool(lock, "android/os/PowerManager$$WakeLock.isHeld()Z", [])?
+            passed("RoboAndroid.serviceKeepsItsNotification")?
+        } catch { e => droid.died(e) } }
+    } }
+}

@@ -1,0 +1,123 @@
+/// The card of the four stages.
+namespace screens
+
+priv fn stage_name(s: model.PipelineStage) -> str {
+    match s {
+        .Phone => "Téléphone",
+        .Vtt => "VTT",
+        .Md => "MD",
+        .Drive => "Drive",
+    }
+}
+
+pub fn stage_ink(t: screens.Theme, step: model.PipelineStep) -> u32 {
+    match step.status {
+        .Done => t.success,
+        .Error => t.destructive,
+        .Running => t.primary,
+        .Waiting => t.warning,
+        .Todo => if step.reason is .Some(_) { t.warning } else { t.text_secondary },
+    }
+}
+
+/// The line to each neighbour, then the round of the stage.
+priv fn marker(mut v: ui.View<screens.Act>, k: screens.Kit, steps: Vec<model.PipelineStep>, i: u64, width: f32) {
+    let step = steps[i]
+    let status = step.status
+    let border = screens.color(k.t.border)
+    let done = screens.color(screens.faded(k.t.success, 0.55))
+    let left = if i > 0u64 && steps[i - 1u64].status == .Done { done } else { border }
+    let right = if status == .Done { done } else { border }
+    let back = screens.color(match status {
+        .Done => k.t.success_surface,
+        .Error => k.t.destructive_surface,
+        _ => k.t.surface,
+    })
+    let ink = screens.color(stage_ink(k.t, step))
+    let last = i + 1u64 == steps.len()
+    v.stack("marker", ui.Box { h: .Fixed { pt: 24.0 } }) { mut v =>
+        v.canvas("round", ui.Size { w: width, h: 24.0 }, |mut c, time| {
+            let (x, y): (f32, f32) = (width / 2.0, 12.0)
+            if i > 0u64 { c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(x - 18.0, y), ui.canvas.StrokeStyle { width: 2.0, ink: left }) }
+            if !last { c.line(ui.canvas.Pt.new(x + 18.0, y), ui.canvas.Pt.new(width, y), ui.canvas.StrokeStyle { width: 2.0, ink: right }) }
+            let at = ui.canvas.Pt.new(x, y)
+            c.arc(at, 6.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 12.0, ink: back })
+            let pen = ui.canvas.StrokeStyle { width: 1.5, ink }
+            match status {
+                .Done | .Error => {}
+                .Running => {
+                    // One turn in 1.2 s, an arc of 260 degrees.
+                    let from = time.cycle_ns(1_200_000_000u64) * std.f32.TAU - std.f32.TAU / 4.0
+                    c.arc(at, 11.0, from, from + std.f32.TAU * 260.0 / 360.0, pen)
+                }
+                .Waiting => {
+                    // Dashes of 4 dp and holes of 3 dp.
+                    let around: f32 = std.f32.TAU * 11.0
+                    let turn = 0.0f32
+                    while turn < around {
+                        c.arc(at, 11.0, turn / 11.0, std.num.min<f32>(turn + 4.0, around) / 11.0, pen)
+                        turn += 7.0
+                    }
+                }
+                .Todo => c.arc(at, 11.0, 0.0, std.f32.TAU, pen),
+            }
+        })
+        if status == .Done || status == .Error {
+            v.row("mark", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                label(mut v, k, "sign", if status == .Done { "✓" } else { "!" }, CAPTION_STRONG, stage_ink(k.t, step))
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn centered(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, s: screens.Type, ink: u32) {
+    para(mut v, k, key, content, s, ink, true)
+}
+
+priv fn reason_block(mut v: ui.View<screens.Act>, k: screens.Kit, p: model.PipelinePresentation, reason: model.PipelineReason, width: f32) {
+    let index: u64 = 0u64
+    for i in 0..p.steps.len() { if p.steps[i].stage == reason.stage { index = i } }
+    let bg = match p.steps[index].status {
+        .Error => k.t.destructive_surface,
+        .Waiting => k.t.warning_surface,
+        _ => k.t.muted,
+    }
+    let fill = screens.color(bg)
+    let tip = width * (index.to_f32() + 0.5) / p.steps.len().to_f32()
+    v.col("reason", ui.Box {}) { mut v =>
+        // 12 dp above the block, of which the tip takes the last 5: it adds no height, as `drawBehind`.
+        gap(mut v, "above", 0.0, 7.0)
+        v.canvas("tip", ui.Size { w: width, h: 5.0 }, |mut c, _| {
+            c.tri_solid(ui.canvas.Pt.new(tip - 5.0, 5.0), ui.canvas.Pt.new(tip, 0.0), ui.canvas.Pt.new(tip + 5.0, 5.0), fill, 0u32)
+        })
+        let style = v.style(ui.Style { bg: .Some(fill), radius: RADIUS })
+        v.col("block", ui.Box { pad: ui.Insets.all(12.0), style }) { mut v =>
+            para(mut v, k, "text", "${stage_name(reason.stage)} · ${reason.text}", CAPTION, k.t.text)
+        }
+    }
+}
+
+pub fn pipeline_card(mut v: ui.View<screens.Act>, k: screens.Kit, p: model.PipelinePresentation, width: f32) {
+    let inner = width - 24.0
+    let column = inner / 4.0
+    card(mut v, k, "pipeline") { mut v =>
+        v.col("body", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+            v.row("stages", ui.Box { align: .Start }) { mut v =>
+                for i in 0..p.steps.len() {
+                    let step = p.steps[i]
+                    v.col_ix(i, ui.Box { w: .Fixed { pt: column }, gap: 4.0, align: .Center }) { mut v =>
+                        marker(mut v, k, p.steps, i, column)
+                        // The column says both, once.
+                        centered(mut v, k, "name", stage_name(step.stage), CAPTION_STRONG, k.t.text)
+                        v.decorative()
+                        centered(mut v, k, "label", step.label, MICRO, stage_ink(k.t, step))
+                        v.decorative()
+                    }
+                    v.describe_label("${stage_name(step.stage)} : ${step.label}")
+                }
+            }
+            if p.reason is .Some(reason) { reason_block(mut v, k, p, reason, inner) }
+        }
+    }
+}

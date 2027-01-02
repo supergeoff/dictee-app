@@ -1,0 +1,97 @@
+/// Reading of the box bound to its link, and the messages of a setting write.
+namespace box
+
+pub const SETTING_UNVERIFIED: str = "Réglage non vérifié. Reconnecte le boîtier avant de réessayer."
+
+@derive(std.Json, Eq)
+pub struct BoxReading {
+    pub address: str
+    pub status: model.BoxStatus
+}
+
+/// The change to save durably: a reading of another address is ignored.
+pub fn apply_reading(mut state: model.LocalState, reading: BoxReading) {
+    if state.device_address is .Some(address) && address == reading.address {
+        state.box_status = .Some(reading.status)
+    }
+}
+
+pub fn status_fresh(associated: Option<str>, reading: Option<str>, link: model.LinkStatus) -> bool {
+    let .Some(address) = associated else { return false }
+    reading is .Some(read) && read == address && link == .Connected
+}
+
+@derive(std.Json, Eq)
+pub struct UiPublication {
+    pub local: model.LocalState
+    pub fresh: bool
+    pub message: Option<str>
+}
+
+priv fn same_publication(a: Option<Publication>, b: Option<Publication>) -> bool {
+    a is .Some(x) && b is .Some(y) && x.id == y.id
+}
+
+/// The fresh value and its message come from the same durable publication.
+pub fn ui_publication(
+    local: model.LocalState,
+    link: model.LinkStatus,
+    publication: Option<Publication>,
+    current: Option<Publication>,
+    message: Option<str>,
+    message_publication: Option<Publication>,
+) -> UiPublication {
+    let reading: Option<Publication> = if publication is .Some(p) && same_publication(publication, current)
+        && status_fresh(local.device_address, .Some(p.reading.address.clone()), link) {
+        .Some(p.clone())
+    } else {
+        .None
+    }
+    let shown = local.clone()
+    if reading is .Some(r) { shown.box_status = .Some(r.reading.status) }
+    let text: Option<str> = if message.is_none() || message_publication.is_none() || same_publication(message_publication, reading) {
+        message.clone()
+    } else if current is .Some(c) && same_publication(message_publication, current)
+        && status_fresh(local.device_address, .Some(c.reading.address.clone()), link) {
+        .None
+    } else {
+        .Some(SETTING_UNVERIFIED.clone())
+    }
+    UiPublication { local: shown, fresh: reading.is_some(), message: text }
+}
+
+/// One setting write at a time.
+pub linear struct Admission {
+    priv active: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+pub fn Admission.new() -> Admission { Admission { active: std.sync.Shared.new_mutex<bool>(false) } }
+
+pub fn Admission.try_start(a: Admission) -> bool {
+    std.sync.Shared.with_mutex(a.active, { mut active =>
+        let admitted = !active
+        active = true
+        admitted
+    })
+}
+
+pub fn Admission.finish(a: Admission) {
+    std.sync.Shared.with_mutex(a.active, { mut active => active = false })
+}
+
+pub fn Admission.share(a: Admission) -> Admission { Admission { active: a.active.share() } }
+
+pub fn Admission.release(move a: Admission) {
+    let Admission { active } = a
+    std.sync.Shared.release_mutex(move active)
+}
+
+pub fn setting_message(setting: model.BoxSetting, result: model.BoxSettingResult) -> str {
+    if !result.accepted {
+        "Le boîtier a refusé ce réglage."
+    } else if setting_applied(setting, result.status) {
+        "Réglage appliqué et vérifié par relecture."
+    } else {
+        "La valeur relue diffère du réglage demandé."
+    }
+}

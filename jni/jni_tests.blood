@@ -1,0 +1,192 @@
+/// Pure unit tests for `pkg/jni`: null-env/null-ref guards,
+/// embedded-NUL rejection before vtable dereference.
+namespace jni;
+
+/// A table with no function: every call must fail before reading it.
+priv fn blank() -> Table { Table { env: [0; 233], vm: [0; 8], java_vm: 0 } }
+
+test "JniEnv.null fails with NullEnv without dereferencing across wrappers" {
+    let env = JniEnv.from_raw(0, blank())
+    let empty_args: [JValue] = []
+    let empty_bytes: [u8] = []
+    let buf: Vec<u8> = [0, 0, 0, 0]
+    provide { std.Unsafe } {
+        let cls = JClass.from_raw(0x10)
+        let obj = JObject.from_raw(0x20)
+        let arr = JByteArray.from_raw(0x40)
+        let mid = JMethodId.from_raw(0x50)
+        provide { JniCall } {
+            assert (try { exception_check(env)? }) is .Err(.NullEnv)
+            assert (try { exception_clear(env)? }) is .Err(.NullEnv)
+            assert (try { exception_occurred(env)? }) is .Err(.NullEnv)
+            assert (try { find_class(env, "java/lang/Object")? }) is .Err(.NullEnv)
+            assert (try { get_object_class(env, obj)? }) is .Err(.NullEnv)
+            assert (try { get_method_id(env, cls, "toString", "()Ljava/lang/String;")? }) is .Err(.NullEnv)
+            assert (try { get_static_method_id(env, cls, "valueOf", "(I)Ljava/lang/String;")? }) is .Err(.NullEnv)
+            assert (try { get_field_id(env, cls, "value", "I")? }) is .Err(.NullEnv)
+            assert (try { get_static_field_id(env, cls, "MAX_VALUE", "I")? }) is .Err(.NullEnv)
+            assert (try { new_global_ref(env, obj)?.into_raw() }) is .Err(.NullEnv)
+            let g = GlobalRef.from_raw(0x60)
+            assert (try { delete_global_ref(env, move g)? }) is .Err(.NullEnv)
+            assert (try { push_local_frame(env, 16)? }) is .Err(.NullEnv)
+            assert (try { pop_local_frame(env, obj)? }) is .Err(.NullEnv)
+            assert (try { is_same_object(env, obj, obj)? }) is .Err(.NullEnv)
+            assert (try { is_instance_of(env, obj, cls)? }) is .Err(.NullEnv)
+            assert (try { new_object_a(env, cls, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_object_method_a(env, obj, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_boolean_method_a(env, obj, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_int_method_a(env, obj, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_long_method_a(env, obj, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_void_method_a(env, obj, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_static_object_method_a(env, cls, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_static_boolean_method_a(env, cls, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_static_int_method_a(env, cls, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_static_long_method_a(env, cls, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { call_static_void_method_a(env, cls, mid, empty_args)? }) is .Err(.NullEnv)
+            assert (try { new_string_utf(env, "hello")? }) is .Err(.NullEnv)
+            assert (try { get_array_length(env, arr)? }) is .Err(.NullEnv)
+            assert (try { new_byte_array(env, 8)? }) is .Err(.NullEnv)
+            assert (try { get_byte_array_region(env, arr, 0, mut buf)? }) is .Err(.NullEnv)
+            assert (try { set_byte_array_region(env, arr, 0, empty_bytes)? }) is .Err(.NullEnv)
+        }
+    }
+}
+
+test "embedded NUL fails with EmbeddedNul before reading the vtable" {
+    provide { std.Unsafe } {
+        // Non-null unmapped sentinel: dereferencing it would fault instead of returning EmbeddedNul.
+        let fake_env = JniEnv.from_raw(0x1000, blank())
+        let null_env = JniEnv.from_raw(0, blank())
+        let cls = JClass.from_raw(0x10)
+        provide { JniCall } {
+            assert (try { find_class(fake_env, "java/lang/\0Object")? }) is .Err(.EmbeddedNul)
+            assert (try { find_class(null_env, "\0")? }) is .Err(.EmbeddedNul)
+            assert (try { get_method_id(fake_env, cls, "bad\0name", "()V")? }) is .Err(.EmbeddedNul)
+            assert (try { get_method_id(fake_env, cls, "ok", "(\0)V")? }) is .Err(.EmbeddedNul)
+            assert (try { get_static_method_id(fake_env, cls, "s\0", "()V")? }) is .Err(.EmbeddedNul)
+            assert (try { get_field_id(fake_env, cls, "f\0", "I")? }) is .Err(.EmbeddedNul)
+            assert (try { get_static_field_id(fake_env, cls, "f", "I\0")? }) is .Err(.EmbeddedNul)
+            assert (try { new_string_utf(fake_env, "hi\0there")? }) is .Err(.EmbeddedNul)
+            assert (try { new_string_utf(null_env, "trail\0")? }) is .Err(.EmbeddedNul)
+        }
+    }
+}
+
+test "null required refs and negative sizes fail before reading the vtable" {
+    provide { std.Unsafe } {
+        let fake_env = JniEnv.from_raw(0x1000, blank())
+        let cls = JClass.from_raw(0x10)
+        let obj = JObject.from_raw(0x20)
+        let arr = JByteArray.from_raw(0x30)
+        let mid = JMethodId.from_raw(0x40)
+        let empty_args: [JValue] = []
+        let buf: Vec<u8> = [1, 2]
+        provide { JniCall } {
+            assert (try { get_object_class(fake_env, JObject.from_raw(0))? }) is .Err(.NullRef)
+            assert (try { get_method_id(fake_env, JClass.from_raw(0), "m", "()V")? }) is .Err(.NullRef)
+            assert (try { is_instance_of(fake_env, obj, JClass.from_raw(0))? }) is .Err(.NullRef)
+            assert (try { new_global_ref(fake_env, JObject.from_raw(0))?.into_raw() }) is .Err(.NullRef)
+            assert (try { call_void_method_a(fake_env, JObject.from_raw(0), mid, empty_args)? }) is .Err(.NullRef)
+            assert (try { call_void_method_a(fake_env, obj, JMethodId.from_raw(0), empty_args)? }) is .Err(.NullRef)
+            assert (try { new_object_a(fake_env, cls, JMethodId.from_raw(0), empty_args)? }) is .Err(.NullRef)
+            assert (try { get_array_length(fake_env, JByteArray.from_raw(0))? }) is .Err(.NullRef)
+            assert (try { push_local_frame(fake_env, -1)? }) is .Err(.Failed { code: -6 })
+            assert (try { new_byte_array(fake_env, -4)? }) is .Err(.Failed { code: -6 })
+            assert (try { get_byte_array_region(fake_env, arr, -1, mut buf)? }) is .Err(.Failed { code: -6 })
+            assert (try { set_byte_array_region(fake_env, arr, -1, buf)? }) is .Err(.Failed { code: -6 })
+            // Zero-length region copies succeed without dereferencing the vtable.
+            let empty: Vec<u8> = []
+            assert (try { get_byte_array_region(fake_env, arr, 0, mut empty)? }) is .Ok(_)
+            assert (try { set_byte_array_region(fake_env, arr, 0, empty)? }) is .Ok(_)
+            // Deleting a null GlobalRef with a non-null env is a no-op.
+            let ng = GlobalRef.from_raw(0)
+            assert (try { delete_global_ref(fake_env, move ng)? }) is .Ok(_)
+        }
+    }
+}
+
+test "to_cstr_bytes encodes BMP verbatim and supplementary scalars as Modified UTF-8" {
+    let cases: [(str, [u8])] = [
+        ("", [0x00]),
+        ("abc", [0x61, 0x62, 0x63, 0x00]),
+        ("\u{80}", [0xC2, 0x80, 0x00]),
+        ("\u{20AC}", [0xE2, 0x82, 0xAC, 0x00]),
+        ("\u{FFFF}", [0xEF, 0xBF, 0xBF, 0x00]),
+        ("\u{10000}", [0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80, 0x00]),
+        ("Hi 👋", [0x48, 0x69, 0x20, 0xED, 0xA0, 0xBD, 0xED, 0xB1, 0x8B, 0x00]),
+        ("\u{1F600}", [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0x00]),
+        ("\u{10FFFF}", [0xED, 0xAF, 0xBF, 0xED, 0xBF, 0xBF, 0x00]),
+        (
+            "👋😀",
+            [0xED, 0xA0, 0xBD, 0xED, 0xB1, 0x8B, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0x00],
+        ),
+    ]
+    for (input, want) in cases {
+        let got = to_cstr_bytes(input)?
+        assert got.view_of() == want
+    }
+}
+
+test "string wrappers accept supplementary UTF-8 and reject embedded NUL before vtable read" {
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let env = JniEnv.from_raw(0, blank())
+            let fake_env = JniEnv.from_raw(0x1000, blank())
+            let cls = JClass.from_raw(1)
+            let emoji = "Hi 👋"
+            assert (try new_string_utf(env, emoji)) is .Err(.NullEnv)
+            assert (try find_class(env, emoji)) is .Err(.NullEnv)
+            assert (try get_method_id(env, cls, emoji, "()V")) is .Err(.NullEnv)
+            assert (try get_method_id(env, cls, "m", emoji)) is .Err(.NullEnv)
+            assert (try new_string_utf(fake_env, "👋\0")) is .Err(.EmbeddedNul)
+        }
+    }
+}
+
+test "to_cstr_bytes rejects malformed UTF-8 byte slices with InvalidUtf8" {
+    let bad: [[u8]] = [
+        [0xF0, 0x9F, 0x91],
+        [0xC0, 0x80],
+        [0xF0, 0x80, 0x80, 0x80],
+        [0xED, 0xA0, 0x80],
+        [0xF4, 0x90, 0x80, 0x80],
+        [0xF5, 0x80, 0x80, 0x80],
+        [0x80],
+    ]
+    for sample in bad {
+        assert (try to_cstr_bytes(sample)) is .Err(.InvalidUtf8)
+    }
+}
+
+test "byte array region rejects start + len overflow before vtable read" {
+    provide { std.Unsafe } {
+        provide { jni.JniCall } {
+            let env = jni.JniEnv.from_raw(1u64, blank())
+            let arr = jni.JByteArray.from_raw(1u64)
+            let one: [u8; 1] = [7u8]
+            let mut_out: [u8; 1] = [0u8]
+            assert (try jni.get_byte_array_region(env, arr, std.i32.MAX, mut mut_out)) is Result.Err(jni.JniError.Failed { code: jni.JNI_EINVAL })
+            assert (try jni.set_byte_array_region(env, arr, std.i32.MAX, one)) is Result.Err(jni.JniError.Failed { code: jni.JNI_EINVAL })
+            let empty: [u8; 0] = []
+            let empty_mut: [u8; 0] = []
+            jni.get_byte_array_region(env, arr, std.i32.MAX, mut empty_mut)?
+            jni.set_byte_array_region(env, arr, std.i32.MAX, empty)?
+        }
+    }
+}
+
+test "Android field and object array guards run before vtable access" {
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let e = JniEnv.from_raw(1, blank())
+            let c = JClass.from_raw(1)
+            let obj = JObject.from_raw(1)
+            assert (try get_object_field(e, obj, JFieldId.from_raw(0))) is .Err(.NullRef)
+            assert (try get_int_field(e, obj, JFieldId.from_raw(0))) is .Err(.NullRef)
+            assert (try set_int_field(e, obj, JFieldId.from_raw(0), 1)) is .Err(.NullRef)
+            assert (try get_static_int_field(e, c, JFieldId.from_raw(0))) is .Err(.NullRef)
+            assert (try new_object_array(e, 1, JClass.from_raw(0), JObject.from_raw(0))) is .Err(.NullRef)
+            assert (try new_object_array(e, -1, c, JObject.from_raw(0))) is .Err(_)
+        }
+    }
+}

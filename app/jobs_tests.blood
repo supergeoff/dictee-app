@@ -1,0 +1,50 @@
+namespace app
+
+test "a theme choice is written to the state and rings" {
+    provide { state.Disk.Memory, model.Bell.Memory } {
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        let job = app.Job.SetTheme { theme: .Dark }
+        assert job.in_order()
+        run_job(core, job)
+        assert state.DiskFake.stored().theme == .Dark
+        assert model.BellFake.rings() == 1
+        state.DiskFake.fail_with(.Some(model.Failed { why: .StateNotPublished, message: "disque plein" }))
+        run_job(core, .SetTheme { theme: .Light })
+        assert core.repo.get().theme == .Dark
+        assert state.DiskFake.failed_saves().len() == 1
+        core.release()
+    }
+}
+
+test "a failed loading is told and can be tried again" {
+    provide { state.Disk.Memory, model.Bell.Memory } {
+        state.DiskFake.fail_with(.Some(model.Failed { why: .Other, message: "state.json illisible" }))
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        assert core.repo.problem() is .Some(_)
+        state.DiskFake.fail_with(.None)
+        run_job(core, .RetryState)
+        assert core.repo.problem().is_none()
+        assert state.DiskFake.saves() == 0
+        core.release()
+    }
+}
+
+test "the start writes the version and counts the old MP3" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, state.Journal.Live("files/journal") } {
+        try {
+            std.sys.Fs.make_dir_all("files/audio")?
+            std.sys.Fs.write("files/audio/a.mp3", [1])?
+            std.sys.Fs.write("files/audio/b.txt", [1])?
+        } catch { std.sys.IoError { .. } => { assert false } }
+        start_journal("files", "9.9", "15")
+        let lines = try state.Journal.lines()
+        match lines {
+            .Ok(found) => {
+                assert found.len() == 2
+                assert found[0].message == "dictee 9.9 sur Android 15"
+                assert found[1].message == "1 MP3 de la version 0.1.5 restent dans le stockage interne"
+            }
+            .Err(_) => { assert false }
+        }
+    }
+}

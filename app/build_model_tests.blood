@@ -1,0 +1,110 @@
+namespace app
+
+fn built_from(s: app.Sources) -> app.Built {
+    provide { model.Now.Memory } { build_model(s) }
+}
+
+fn built(move local: model.LocalState, move live: app.Live = app.Live {}, link: model.LinkStatus = .None) -> screens.Model {
+    built_from(app.Sources { local, live, link }).model
+}
+
+fn associated() -> model.LocalState { model.LocalState { device_address: .Some("AA:BB:CC:00:11:22") } }
+
+test "nothing read yet is a loading, a failed reading says why" {
+    let loading = initial_model(.None, true, "9.9")
+    assert !loading.initialized && loading.initialization_error.is_none() && loading.dark
+    let failed = initial_model(.Some("lecture refusée"), false, "9.9")
+    assert !failed.initialized && failed.initialization_error == .Some("lecture refusée")
+    let ready = built(model.LocalState {})
+    assert ready.initialized && ready.recordings.is_empty() && ready.link == .None && ready.message.is_none()
+}
+
+test "the theme follows the choice, else the phone" {
+    for (theme, system, dark) in [(model.ThemeChoice.System, true, true), (.System, false, false), (.Dark, false, true), (.Light, true, false)] {
+        let local = model.LocalState { theme }
+        assert built_from(app.Sources { local, system_dark: system }).model.dark == dark
+    }
+}
+
+test "without a box there is no link, with one the link shows" {
+    assert built(model.LocalState {}, app.Live {}, .Connected).link == .None
+    assert built(associated(), app.Live {}, .Connecting).link == .Connecting
+}
+
+test "a reading of a box list counts as a refresh" {
+    assert built(model.LocalState {}, app.Live { connecting_box_lists: 1 }).refreshing
+    assert built(model.LocalState {}, app.Live { refreshing: true }).refreshing
+    assert !built(model.LocalState {}).refreshing
+}
+
+test "only a published reading of the connected box is fresh" {
+    let status = model.BoxStatus { battery_percent: 50, total_mb: 1, free_mb: 1, noise: 0, segment_duration: 0, backlight: 0 }
+    let publication = box.Publication { id: 1, reading: box.BoxReading { address: "AA:BB:CC:00:11:22", status } }
+    let sources = app.Sources { local: associated(), link: .Connected, publication: .Some(publication.clone()) }
+    let shown = built_from(sources).model
+    assert shown.box_status_fresh && shown.local.box_status.is_some()
+    let stale = app.Live { message: .Some("Réglage appliqué."), message_publication: .Some(publication.clone()) }
+    let gone = built(associated(), move stale, .Offline)
+    assert !gone.box_status_fresh && gone.message == .Some(box.SETTING_UNVERIFIED)
+}
+
+test "the works in progress and the folder path show" {
+    let local = model.LocalState {
+        phone_tree_uri: .Some("content://com.android.externalstorage.documents/tree/primary%3ADictee%2Fessai")
+        box_list: [model.Entry { name: "20300102030405", size: 12, flag: -1 }]
+    }
+    let live = app.Live { recovery_name: .Some("20300102030405") }
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("a.vtt", "00")
+    let phone = app.PhoneSnapshot { ok: true, revision: 3, document_hashes: move hashes, folder_uri: local.phone_tree_uri.clone() }
+    let out = built_from(app.Sources { local, live, phone })
+    assert out.model.recordings.len() == 1 && out.model.recordings[0].state is .Recovering { .. }
+    assert out.model.phone_folder == .Some("Dictee/essai")
+    assert out.model.document_hashes.len() == 1 && out.model.phone_revision == 3
+    assert out.unknown_flags.len() == 1
+    assert unknown_flag_line(out.unknown_flags[0]) == "20300102030405 : indicateur absent, type Note retenu"
+    assert unknown_flag_line(app.UnknownFlag { name: "n", flag: 7 }) == "n : indicateur 07 inconnu, type Note retenu"
+    assert display_path("content://x/autre") == "content://x/autre"
+}
+
+test "a row knows that its MD was made from another VTT" {
+    let provenance = model.SynthesisProvenance {
+        folder_uri: "folder", md_name: "Note-20300102030405.md", model: "m", vtt_sha256: "v1", md_sha256: "d1",
+    }
+    let files: Vec<model.PhoneFile> = [
+        model.PhoneFile { file_name: "Note-20300102030405.md", size: 3 },
+        model.PhoneFile { file_name: "Note-20300102030405.vtt", size: 9 },
+    ]
+    for (vtt, md, badge, step) in [("v1", "d1", "MD", "MD : Fait"), ("v2", "d1", "VTT", "MD : Ancien VTT")] {
+        let hashes: Map<str, str> = Map.new()
+        hashes.insert(files[0].file_name.clone(), md.clone())
+        hashes.insert(files[1].file_name.clone(), vtt.clone())
+        let local = model.LocalState { phone_tree_uri: .Some("folder"), synthesis_provenance: [provenance.clone()] }
+        let phone = app.PhoneSnapshot { ok: true, files: files.clone(), document_hashes: move hashes, folder_uri: .Some("folder") }
+        let shown = built_from(app.Sources { local, phone }).model
+        assert shown.rows.len() == 1 && shown.rows[0].badge == badge
+        assert shown.rows[0].steps.any({ s => s.1 == step })
+    }
+}
+
+priv fn bm_task(name: str, phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: name.clone(), recording_name: name.clone(), mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "f",
+        mp3_sha256: "", server_address: "", encrypted_key_ref: "", language: "", model: "", phase,
+    }
+}
+
+test "progress follows the oldest active task and ignores suspended ones" {
+    assert current_transcription([]).is_none()
+    let tracking = bm_task("20261102000000", .Tracking)
+    tracking.progress = .Some(0.4)
+    let parked = bm_task("20261104000000", .Tracking)
+    parked.suspended = true
+    let tasks = [tracking, bm_task("20261101000000", .Completed), bm_task("20261103000000", .Pending), parked]
+    let found = current_transcription(tasks) ?? ("", model.Progress { kind: .Recovery, index: 0, total: 0, percent: 0 })
+    assert found.0 == "20261102000000"
+    assert found.1 == model.Progress { kind: .Transcription, index: 1, total: 2, percent: 40 }
+    assert (current_transcription([bm_task("20261102000000", .Tracking)]) ?? found).1.percent == -1
+    let synthesis = current_transcription([bm_task("20261102000000", .Synthesizing)]) ?? found
+    assert synthesis.1.label() == "Synthèse 1/1"
+}

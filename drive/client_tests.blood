@@ -1,0 +1,244 @@
+namespace drive
+
+priv const FOLDER_FIELDS: str = "fields=id%2Cname%2CmimeType%2Ctrashed%2Ccapabilities%28canAddChildren%29"
+
+test "values are encoded as a form, and a quote and a backslash are escaped in q" {
+    assert enc("a b+c*-._~é'()!,:/") == "a+b%2Bc*-._%7E%C3%A9%27%28%29%21%2C%3A%2F"
+    assert segment("a b+") == "a%20b%2B"
+    assert escape("a\\b'c") == "a\\\\b\\'c"
+}
+
+test "a checked folder is asked with its fields and the token" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, "{\"id\":\"P1\",\"name\":\"Dictées\",\"mimeType\":\"application/vnd.google-apps.folder\",\"trashed\":false,\"capabilities\":{\"canAddChildren\":true}}")
+        let folder = check_folder("P1")?
+        assert folder.id == "P1" && folder.name == "Dictées"
+        assert lines() == ["GET https://www.googleapis.com/drive/v3/files/P1?$FOLDER_FIELDS"]
+        assert header_of(0, "Authorization") == "Bearer t1"
+        let seen = net.HttpFake.seen()
+        assert seen[0].request.connect_ms == 30_000 && seen[0].request.idle_ms == 120_000 && seen[0].request.total_ms is .None
+    }
+}
+
+priv fn refusal(body: str) -> str needs { net.Http, net.HttpFake, Tokens } {
+    reply(200, body)
+    try {
+        let _ = check_folder("P1")?
+        "accepted"
+    } catch {
+        e => if e.why == (model.Why.Drive { code: 0 }) { e.message.clone() } else { "other" }
+    }
+}
+
+test "an unusable chosen folder is refused with its reason, in order" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        assert refusal("{\"name\":\"note.txt\",\"mimeType\":\"text/plain\",\"trashed\":true}") == "« note.txt » n'est pas un dossier"
+        assert refusal("{\"mimeType\":\"application/vnd.google-apps.folder\",\"trashed\":true}") == "le dossier « P1 » est dans la corbeille"
+        let shared = "Drive n'autorise pas l'app à ajouter des fichiers dans « Partagé »"
+        assert refusal("{\"name\":\"Partagé\",\"mimeType\":\"application/vnd.google-apps.folder\",\"capabilities\":{\"canAddChildren\":false}}") == shared
+        assert refusal("{\"name\":\"Partagé\",\"mimeType\":\"application/vnd.google-apps.folder\"}") == shared
+    }
+}
+
+test "a folder is searched everywhere, escaped, and the first one is taken" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, "{}")
+        assert find_folder("a'b")? is .None
+        assert lines()[0] == "GET https://www.googleapis.com/drive/v3/files?q=name+%3D+%27a%5C%27b%27+and+mimeType+%3D+%27application%2Fvnd.google-apps.folder%27+and+trashed+%3D+false&fields=files%28id%2Cname%29&spaces=drive"
+        reply(200, "{\"files\":[{\"id\":\"M1\",\"name\":\"Dictée\"},{\"id\":\"M2\",\"name\":\"Dictée\"}]}")
+        let found = find_folder("Dictée")?
+        let .Some(folder) = found else {
+            assert false
+            return
+        }
+        assert folder.id == "M1"
+    }
+}
+
+test "a folder is created at the root with a JSON body" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, "{\"id\":\"M1\"}")
+        let folder = create_folder("Dictée")?
+        assert folder.id == "M1" && folder.name == "Dictée"
+        assert lines() == ["POST https://www.googleapis.com/drive/v3/files?fields=id%2Cname"]
+        assert header_of(0, "Content-Type") == "application/json; charset=UTF-8"
+        assert body_of(0) == "{\"name\":\"Dictée\",\"mimeType\":\"application/vnd.google-apps.folder\",\"parents\":[\"root\"]}"
+    }
+}
+
+test "the list follows every page and keeps homonyms" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, "{\"nextPageToken\":\"page 2\",\"files\":[{\"id\":\"A1\",\"name\":\"note.md\",\"size\":\"3\"}]}")
+        reply(200, "{\"files\":[{\"id\":\"A2\",\"name\":\"note.md\"}]}")
+        let entries = list_entries("F'1")?
+        assert entries.len() == 2 && entries[0].id == "A1" && entries[0].size == 3 && entries[1].size == 0
+        let first = "GET https://www.googleapis.com/drive/v3/files?q=%27F%5C%271%27+in+parents+and+trashed+%3D+false&fields=nextPageToken%2Cfiles%28id%2Cname%2Csize%29&pageSize=1000"
+        assert lines() == [first.clone(), "$first&pageToken=page+2"]
+        reply(200, "{\"files\":[{\"id\":\"A1\",\"name\":\"note.md\",\"size\":\"3\"},{\"id\":\"A2\",\"name\":\"note.md\",\"size\":\"x\"}]}")
+        assert list_entries("F1")?[1].size == 0
+    }
+}
+
+priv fn listing_failure(body: str) -> str needs { net.Http, net.HttpFake, Tokens } {
+    reply(200, body)
+    try {
+        let _ = list_entries("F1")?
+        "listed"
+    } catch {
+        e => e.message.clone()
+    }
+}
+
+test "an entry needs an id and a name" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        for id in ["\"\"", "\" \""] {
+            assert listing_failure("{\"files\":[{\"id\":$id,\"name\":\"n\"}]}") == "identifiant Drive absent"
+        }
+        assert listing_failure("{\"files\":[{\"id\":\"A\"}]}") == "nom Drive absent"
+    }
+}
+
+test "the account address is read from about, or nothing" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, "{\"user\":{\"emailAddress\":\"user@example.com\"}}")
+        assert account_email()? == .Some("user@example.com")
+        assert lines() == ["GET https://www.googleapis.com/drive/v3/about?fields=user%28emailAddress%29"]
+        for body in ["{\"user\":{}}", "{}", "{\"user\":{\"emailAddress\":null}}", "{\"user\":{\"emailAddress\":\" \"}}"] {
+            reply(200, body)
+            assert account_email()? is .None
+        }
+    }
+}
+
+priv fn about_failure() -> (str, i32) needs { net.Http, Tokens } {
+    try {
+        let _ = account_email()?
+        ("read", 0)
+    } catch {
+        e => (e.message.clone(), if e.why is .Drive { code } { code } else { -1 })
+    }
+}
+
+test "a 401 clears the token and asks again once" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(401, "")
+        reply(200, "{\"user\":{\"emailAddress\":\"u@example.com\"}}")
+        assert account_email()? == .Some("u@example.com")
+        assert header_of(0, "Authorization") == "Bearer t1" && header_of(1, "Authorization") == "Bearer t2"
+        assert TokensFake.cleared() == ["t1"]
+        reply(401, "{}")
+        reply(401, "{}")
+        let (message, code) = about_failure()
+        assert message == "Accès Google à renouveler" && code == 401
+        assert lines().len() == 4
+    }
+}
+
+test "another status fails with the message of the error, or the start of the body" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(403, "{\"error\":{\"message\":\"Insufficient Permission\"}}")
+        let (message, code) = about_failure()
+        assert message == "Drive a répondu 403 : Insufficient Permission" && code == 403
+        let long = ""
+        for _ in 0u64..250u64 { long.push("é") }
+        reply(503, long)
+        let (cut, _) = about_failure()
+        assert model.utf16_len(cut) == model.utf16_len("Drive a répondu 503 : ") + 200
+        assert lines().len() == 2
+    }
+}
+
+test "a network failure is not tried again" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        net.HttpFake.refuse(.NoResponse { detail: "coupé" })
+        let (message, _) = about_failure()
+        assert message == "coupé"
+        assert lines().len() == 1
+    }
+}
+
+test "a file goes to the trash, and one already gone counts as done" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, "{}")
+        trash("FILE 1")?
+        assert lines() == ["PATCH https://www.googleapis.com/drive/v3/files/FILE%201?supportsAllDrives=true"]
+        assert body_of(0) == "{\"trashed\":true}"
+        reply(404, "{\"error\":{\"message\":\"File not found\"}}")
+        trash("FILE1")?
+        reply(403, "non")
+        let refused = try trash("FILE1")
+        assert refused.is_err()
+    }
+}
+
+priv fn store(existing: Option<str>) -> Result<model.DriveFile, model.Failed> needs { net.Http, Tokens, model.Folder } {
+    let content = net.Source.Bytes { bytes: std.bytes.of_str("abc") }
+    try { store_file("F1", "note.md", "text/markdown", 3, content, existing, { _ => () })? }
+}
+
+test "a new file is announced then sent in one PUT" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        session("https://upload.example/s1")
+        reply(200, "{\"id\":\"X1\",\"name\":\"note.md\"}")
+        let .Ok(file) = store(.None) else {
+            assert false
+            return
+        }
+        assert file.id == "X1" && file.size == -1
+        assert lines() == [
+            "POST https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id%2Cname%2Csize",
+            "PUT https://upload.example/s1",
+        ]
+        let seen = net.HttpFake.seen()
+        assert names_of(seen[0].request.headers.view_of()) == "X-Upload-Content-Type,X-Upload-Content-Length,Authorization,Content-Type,"
+        assert header_of(0, "X-Upload-Content-Type") == "text/markdown" && header_of(0, "X-Upload-Content-Length") == "3"
+        assert body_of(0) == "{\"name\":\"note.md\",\"mimeType\":\"text/markdown\",\"parents\":[\"F1\"]}"
+        assert names_of(seen[1].request.headers.view_of()) == "Authorization,Content-Type,"
+        assert header_of(1, "Content-Type") == "text/markdown"
+        assert body_of(1) == "abc"
+        assert model.FileKind.Mp3.mime() == "audio/mpeg" && model.FileKind.Vtt.mime() == "text/vtt"
+    }
+}
+
+test "a replaced file is patched without parents, and a 401 of the PUT sends it again" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        session("https://upload.example/s1")
+        reply(401, "")
+        reply(200, "{\"id\":\"X1\",\"name\":\"note.md\",\"size\":\"3\"}")
+        assert store(.Some("X 1")).is_ok()
+        assert lines()[0] == "PATCH https://www.googleapis.com/upload/drive/v3/files/X%201?uploadType=resumable&fields=id%2Cname%2Csize"
+        assert body_of(0) == "{\"name\":\"note.md\",\"mimeType\":\"text/markdown\"}"
+        assert url_of(2) == "https://upload.example/s1" && body_of(2) == "abc"
+        assert header_of(2, "Authorization") == "Bearer t2"
+    }
+}
+
+test "a refused announce sends no content, and an answer without address or id fails" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(403, "{\"error\":{\"message\":\"Interdit\"}}")
+        assert store(.Some("X1")).is_err()
+        assert lines().len() == 1
+        reply(201, "{}")
+        let .Err(e) = store(.None) else {
+            assert false
+            return
+        }
+        assert e.message == "adresse de téléversement absente" && e.why == (model.Why.Drive { code: 201 })
+        session("https://upload.example/s1")
+        reply(200, "{\"id\":null,\"name\":\"n\"}")
+        assert store(.None).is_err()
+    }
+}
+
+test "repeated headers are joined, and the body is read as UTF-8 whatever it holds" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        let places: Vec<net.Header> = [net.Header { name: "Location", value: "https://a" }, net.Header { name: "LOCATION", value: "b" }]
+        net.HttpFake.answer(net.Response { code: 200, headers: move places, body: [] })
+        reply(200, "{\"id\":\"X\",\"name\":\"n\"}")
+        assert store(.None).is_ok()
+        assert url_of(1) == "https://a,b"
+        net.HttpFake.answer(net.Response { code: 500, headers: [], body: [0xC3u8] })
+        let (message, _) = about_failure()
+        assert message == "Drive a répondu 500 : \u{FFFD}"
+    }
+}

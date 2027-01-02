@@ -1,0 +1,86 @@
+/// What the engine expects of the box, of Drive, of Android and of the processing queue. `host` gives the
+/// `.Live` layers; the tests give their `.Memory` ones.
+namespace app
+
+pub const PHONE_FOLDER_LOST: str = "Dossier du téléphone inaccessible. Choisis-le de nouveau dans Réglages."
+pub const OUT_OF_RANGE: str = "Boîtier hors de portée."
+
+/// The link to the box, one session at a time. The layer also answers `box.Link` for the session held.
+pub shareable service BoxHost {
+    fn status() -> model.LinkStatus;
+    /// Reads the listing, opening the link first if needed.
+    fn list(address: str) -> Vec<model.Entry> fails { model.Failed };
+    /// Writes one setting, reads the state back and publishes it.
+    fn write_setting(address: str, setting: model.BoxSetting) -> (model.BoxSettingResult, box.Publication)
+        fails { model.Failed };
+    /// Waits for the link and keeps it for the caller, who then speaks over `box.Link` and calls `done`.
+    fn hold(address: str) fails { model.Failed };
+    /// Ends the session: a failure closes the link.
+    fn done(failure: Option<model.Failed>);
+    fn disconnect() fails { model.Failed };
+}
+
+/// The Drive calls of the engine.
+pub shareable service Cloud {
+    /// False when the user has to give the access; a failure when it cannot be told.
+    fn authorize() -> bool fails { model.Failed };
+    fn list_entries(folder_id: str) -> Vec<model.DriveFile> fails { model.Failed };
+    fn account_email() -> Option<str> fails { model.Failed };
+    fn trash(file_id: str) fails { model.Failed };
+}
+
+/// What the activity alone can ask to the system.
+@derive(Eq, Copy)
+pub enum Request { BluetoothPermission, NotificationPermission, PickPhoneFolder }
+
+/// What waits for the answer of the system.
+@derive(Eq)
+pub enum Resume {
+    Recover { names: Option<Vec<str>>, process_after: bool }
+    ConnectBox
+    RequestDeletion { mode: model.DeletionMode, names: Vec<str> }
+    OpenSearch
+}
+
+/// The request code of the Bluetooth permissions.
+pub const REQUEST_BLUETOOTH: i32 = 1
+
+/// Android, seen from any thread.
+pub shareable service Phone {
+    fn has_bluetooth() -> bool;
+    fn ask(request: app.Request);
+    /// Starts the foreground service; a refusal of the system is only journalised.
+    fn start_work();
+    fn needs_notification_permission() -> bool;
+    fn has_access(folder: str) -> bool;
+    fn keep_folder(folder: str) fails { model.Failed };
+    /// A refusal is ignored.
+    fn release_folder(folder: str);
+    fn cache_dir() -> str;
+}
+
+/// The processing queue, as the life cycle and the recovery use it.
+pub shareable service Processing {
+    /// `transcriptionCoordinator.reconcile()`.
+    fn reconcile_tasks() fails { model.Failed };
+    /// `automaticProcessingCoordinator.reconcile()`.
+    fn reconcile_automatic() fails { model.Failed };
+    /// `transcriptionStarter.resume(..)`.
+    fn resume_following() fails { model.Failed };
+}
+
+/// The indicator of the refresh, shown through the volatile state.
+pub layer Indicator(move cell: std.sync.Shared<std.sync.Mutex<app.Volatile>>): records.RefreshView
+needs { model.Bell } {
+    fn refreshing(on: bool) {
+        std.sync.Shared.with_mutex(cell, { mut v => v.live.refreshing = on })
+        model.Bell.ring()
+    }
+}
+
+/// Keeps a reading of the box if it is of the associated one, and says whether it was.
+pub fn save_box_reading(repo: state.Repo, reading: box.BoxReading) -> bool
+needs { state.Disk, model.Bell } fails { model.Failed } {
+    let saved = repo.update_durably({ mut s => box.apply_reading(mut s, reading) })?
+    saved.device_address is .Some(address) && address == reading.address
+}

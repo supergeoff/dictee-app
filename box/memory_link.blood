@@ -1,0 +1,143 @@
+/// A scripted box for tests: notifications arrive at virtual times of `model.Now.Memory`.
+namespace box
+
+@derive(std.Json, Eq)
+pub enum Happening {
+    Notify { notification: Notification }
+    Cut
+    /// The wait itself fails, as a cancellation does.
+    Fail { failure: model.Failed }
+}
+
+/// `delay_ms` counts from the previous event, or from the write that triggered it.
+@derive(std.Json, Eq)
+pub struct Event {
+    pub delay_ms: i64 = 0
+    pub what: Happening
+}
+
+/// A frame as the box sends it: little-endian CRC.
+pub fn device_frame(cmd: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0xA0, 0x0A, 0x01, cmd, payload.len().to_u8()]
+    for b in payload { out.push(b) }
+    let crc = crc16(out)
+    out.push(crc.to_u8())
+    out.push((crc >> 8).to_u8())
+    out
+}
+
+/// Raw bytes on the command characteristic.
+pub fn raw_reply(bytes: [u8], delay_ms: i64 = 0) -> Event {
+    Event { delay_ms, what: .Notify(Notification { channel: .Command, bytes: bytes.to_vec(), source: "0011203a" }) }
+}
+
+pub fn reply(cmd: u8, payload: [u8], delay_ms: i64 = 0) -> Event { raw_reply(device_frame(cmd, payload), delay_ms) }
+
+/// File audio in packets of 244 bytes.
+pub fn file_audio(bytes: [u8], delay_ms: i64 = 0) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 244, bytes.len())
+        let n = Notification { channel: .FileAudio, bytes: bytes[at..end].to_vec(), source: "0011204a" }
+        out.push(Event { delay_ms, what: .Notify(n) })
+        at = end
+    }
+    out
+}
+
+pub fn live_audio(bytes: [u8], delay_ms: i64 = 0) -> Event {
+    Event { delay_ms, what: .Notify(Notification { channel: .RecordAudio, bytes: bytes.to_vec(), source: "0011201a" }) }
+}
+
+pub fn cut(delay_ms: i64 = 0) -> Event { Event { delay_ms, what: .Cut } }
+
+pub shareable service LinkFake {
+    /// What the next write of `cmd` triggers. The last batch of a command is reused.
+    fn on(cmd: u8, events: Vec<Event>);
+    fn written() -> Vec<Vec<u8>>;
+    fn closed() -> bool;
+}
+
+priv struct Due {
+    at: i64
+    what: Happening
+}
+
+priv struct Wire {
+    rules: Map<u8, Vec<Vec<Event>>> = Map.new()
+    queue: Vec<Due> = []
+    written: Vec<Vec<u8>> = []
+    cut: bool = false
+    closed: bool = false
+}
+
+pub layer Link.Memory: Link, LinkFake needs { model.Now, model.NowFake } {
+    let wire: std.sync.Shared<std.sync.Mutex<Wire>> = std.sync.Shared.new_mutex<Wire>(Wire {})
+
+    fn on(cmd: u8, events: Vec<Event>) {
+        std.sync.Shared.with_mutex(wire, { mut w =>
+            let batches = w.rules.get_cloned(cmd) ?? []
+            batches.push(events.clone())
+            w.rules.insert(cmd, batches)
+        })
+    }
+
+    fn write(frame: [u8]) fails { model.Failed } {
+        let now = model.Now.ms()
+        std.sync.Shared.with_mutex(wire, { mut w =>
+            w.written.push(frame.to_vec())
+            let cmd = frame[3]
+            let batches = w.rules.get_cloned(cmd) ?? []
+            if !batches.is_empty() {
+                let at = now
+                for e in batches[0] {
+                    at += e.delay_ms
+                    w.queue.push(Due { at, what: e.what.clone() })
+                }
+                if batches.len() > 1 { w.rules.insert(cmd, batches.slice(1, batches.len())) }
+            }
+        })
+    }
+
+    fn next(timeout_ms: i64) -> Next fails { model.Failed } {
+        let now = model.Now.ms()
+        let (result, waited, failure) = std.sync.Shared.with_mutex(wire, { mut w =>
+            if w.cut {
+                (Next.Closed, 0i64, Option<model.Failed>.None)
+            } else if !w.queue.is_empty() && w.queue[0].at <= now + timeout_ms {
+                let waited = std.num.max(w.queue[0].at - now, 0)
+                let what = w.queue[0].what.clone()
+                w.queue = w.queue.slice(1, w.queue.len())
+                match move what {
+                    .Notify(notification) => (Next.Got(notification.clone()), waited, Option<model.Failed>.None)
+                    .Cut => {
+                        w.cut = true
+                        (Next.Closed, waited, Option<model.Failed>.None)
+                    }
+                    .Fail(failure) => (Next.Closed, waited, Option<model.Failed>.Some(failure.clone()))
+                }
+            } else {
+                (Next.TimedOut, timeout_ms, Option<model.Failed>.None)
+            }
+        })
+        model.NowFake.advance(waited)
+        if failure is .Some(f) { fail f.clone() }
+        result
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex(wire, { mut w =>
+            w.cut = true
+            w.closed = true
+        })
+    }
+
+    fn written() -> Vec<Vec<u8>> {
+        std.sync.Shared.with_mutex(wire, { mut w => w.written.clone() })
+    }
+
+    fn closed() -> bool {
+        std.sync.Shared.with_mutex(wire, { mut w => w.closed })
+    }
+}

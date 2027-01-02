@@ -1,0 +1,90 @@
+/// The state of the playback of one MP3, without Android: each step says what the player has to do.
+namespace droid
+
+/// How often the position is read while playing.
+pub const PLAYBACK_POLL_MS: u64 = 250
+
+@derive(Copy, Eq)
+pub enum PlaybackStatus { Preparing, Ready, Failed }
+
+@derive(Copy, Eq)
+pub enum PlayerCommand { Start, Pause, Seek { ms: i32 }, Release }
+
+pub struct Playback {
+    pub status: PlaybackStatus = .Preparing
+    pub playing: bool = false
+    pub position_ms: i32 = 0
+    pub duration_ms: i32 = 0
+    /// Asked before the player was ready.
+    pub pending_ms: Option<i32> = .None
+    /// The technical cause of a failure, for the journal line « lecture de <fichier> : <cause> ».
+    pub failure: Option<str> = .None
+}
+
+/// Play or pause. Nothing until the player is ready.
+pub fn Playback.toggle(mut p: Playback) -> Vec<PlayerCommand> {
+    if p.status != .Ready { return [] }
+    p.playing = !p.playing
+    let command: PlayerCommand = if p.playing { .Start } else { .Pause }
+    [command]
+}
+
+/// Pause, when the activity stops. The caller then reads the position.
+pub fn Playback.pause(mut p: Playback) -> Vec<PlayerCommand> {
+    if !p.playing || p.status != .Ready { return [] }
+    p.playing = false
+    [.Pause]
+}
+
+/// Goes to a position and plays, also while the player is still preparing.
+pub fn Playback.play_from(mut p: Playback, ms: i64) -> Vec<PlayerCommand> {
+    let target = std.num.clamp(ms, 0, 2147483647).to_i32()
+    match p.status {
+        .Failed => []
+        .Preparing => {
+            p.pending_ms = .Some(target)
+            []
+        }
+        .Ready => p.start_at(target)
+    }
+}
+
+priv fn Playback.start_at(mut p: Playback, target: i32) -> Vec<PlayerCommand> {
+    let clamped = if p.duration_ms > 0 { std.num.min(target, p.duration_ms) } else { target }
+    p.position_ms = clamped
+    let out: Vec<PlayerCommand> = [.Seek { ms: clamped }]
+    if !p.playing { out.push(.Start) }
+    p.playing = true
+    out
+}
+
+/// Goes to a fraction of the duration, without changing whether it plays.
+pub fn Playback.seek(mut p: Playback, fraction: f32) -> Vec<PlayerCommand> {
+    if p.status != .Ready { return [] }
+    let target = (std.num.clamp(fraction, 0.0, 1.0) * p.duration_ms.to_f64().to_f32()).to_i32()
+    p.position_ms = target
+    [.Seek { ms: target }]
+}
+
+pub fn Playback.prepared(mut p: Playback, duration_ms: i32) -> Vec<PlayerCommand> {
+    p.duration_ms = std.num.max(duration_ms, 0)
+    p.status = .Ready
+    let .Some(start) = p.pending_ms else { return [] }
+    p.pending_ms = .None
+    p.start_at(start)
+}
+
+pub fn Playback.completed(mut p: Playback) {
+    p.playing = false
+    p.position_ms = 0
+}
+
+/// A failed player never starts again.
+pub fn Playback.fail(mut p: Playback, reason: str) -> Vec<PlayerCommand> {
+    p.playing = false
+    p.status = .Failed
+    p.failure = .Some(reason.clone())
+    [.Release]
+}
+
+pub fn player_error_reason(what: i32, extra: i32) -> str { "erreur du lecteur $what ($extra)" }

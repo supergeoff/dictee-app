@@ -1,0 +1,276 @@
+namespace app
+
+test "a request by hand goes to the VTT and the MD of the phone" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/staged-1")
+        FlScript.say("submit", "direct")
+        try { read_phone(core)? } catch { _ => { assert false } }
+        fl_job(core, flows, fl_byhand())
+        assert model.FolderFake.content("folder", "Call-$FL_NAME.vtt") == .Some(std.bytes.of_str(FL_VTT))
+        assert model.FolderFake.content("folder", "Call-$FL_NAME.md") == .Some(std.bytes.of_str("# md\n"))
+        assert core.live.with({ mut v => (v.works, v.follower) }) == (0, 0)
+        try { read_phone(core)? } catch { _ => { assert false } }
+        // The names of the speakers are written in the VTT and the MD is made again.
+        let labels: Vec<model.SpeakerLabel> = []
+        try { labels = work.speaker_labels(std.bytes.of_str(FL_VTT).view_of())? } catch { _ => { assert false } }
+        fl_job(core, flows, .Rename { name: FL_NAME.clone(), renames: [
+            work.SpeakerRename { label: labels[0].clone(), to: "Alix" },
+        ] })
+        let vtt = std.text.from_utf8_lossy(model.FolderFake.content("folder", "Call-$FL_NAME.vtt") ?? [])
+        assert vtt.contains("Alix")
+        assert fl_count("complete") == 2
+        flows.release()
+        core.release()
+    }
+}
+
+test "the process dies at each step of a processing and the next one finishes it, submitted once" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        for cut in 0..3u64 {
+            let core = ck_core(fl_state())
+            let flows = app.Flows.new(core, "/staged-2")
+            let before = fl_count("submit")
+            FlScript.say("submit", "queued")
+            FlScript.say("get", "completed")
+            try {
+                let ids = flows.coordinator.start(.Some([FL_NAME.clone()]), .Missing, false)?
+                for _ in 0..cut { let _ = flows.coordinator.run_bounded(ids[0])? }
+            } catch { _ => { assert false } }
+            flows.release()
+            core.release()
+            let again = app.Core.new(open_repo(), app.LiveCell.new())
+            again.gate.on_foreground()
+            let next = app.Flows.new(again, "/staged-2")
+            let launched = fl_count("launch")
+            resume_following(again)
+            assert fl_count("launch") == launched + 1
+            request_following(again)
+            fl_job(again, next, .Follow)
+            assert again.live.with({ mut v => v.works }) == 0
+            assert model.FolderFake.content("folder", "Call-$FL_NAME.md").is_some()
+            assert fl_count("submit") == before + 1
+            try {
+                model.Folder.delete("folder", "Call-$FL_NAME.vtt")?
+                model.Folder.delete("folder", "Call-$FL_NAME.md")?
+            } catch { _ => { assert false } }
+            next.release()
+            again.release()
+        }
+    }
+}
+
+test "two requests at once make one task and one submission" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/staged-3")
+        FlScript.say("submit", "direct")
+        let cores: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+        let both: std.sync.Channel<app.Flows> = std.sync.Channel.unbounded()
+        for _ in 0..2 {
+            fl_core(cores, core.share())
+            fl_give(both, flows.share())
+        }
+        scope {
+            let a = fork { fl_twin(cores, both) }
+            let b = fork { fl_twin(cores, both) }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        cores.close_drain({ move left => left.release() })
+        both.close_drain({ move left => left.release() })
+        assert fl_count("twin") == 2
+        assert fl_count("submit") == 1
+        assert core.repo.get().synthesis_provenance.len() == 1
+        assert core.live.with({ mut v => (v.works, v.follower) }) == (0, 0)
+        flows.release()
+        core.release()
+    }
+}
+
+fn fl_give(channel: std.sync.Channel<app.Flows>, move flows: app.Flows) {
+    match move channel.send(move flows) {
+        .Ok(()) => ()
+        .Err(refused) => match move refused { .Full { item } => item.release(), .Closed { item } => item.release() }
+    }
+}
+
+/// Unlike `give`, whose sink closes the channel once it goes: here two tasks receive.
+fn fl_core(channel: std.sync.Channel<app.Core>, move core: app.Core) {
+    match move channel.send(move core) {
+        .Ok(()) => ()
+        .Err(refused) => match move refused { .Full { item } => item.release(), .Closed { item } => item.release() }
+    }
+}
+
+fn fl_twin(cores: std.sync.Channel<app.Core>, both: std.sync.Channel<app.Flows>) needs { FlowMachine, FlScript } {
+    let core = try { cores.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let flows = try { both.recv()? } catch { std.sync.ChannelClosed {} => {
+        core.release()
+        return
+    } }
+    FlScript.record("twin")
+    fl_job(core, flows, fl_byhand())
+    flows.release()
+    core.release()
+}
+
+test "a cancelled transcription tells the server and leaves no task" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/staged-4")
+        FlScript.say("submit", "queued")
+        FlScript.say("stop", "cancelled")
+        try {
+            let ids = flows.coordinator.start(.Some([FL_NAME.clone()]), .Missing, false)?
+            let _ = flows.coordinator.run_bounded(ids[0])?
+        } catch { _ => { assert false } }
+        fl_job(core, flows, .CancelTranscription { name: FL_NAME.clone() })
+        assert core.repo.get().transcription_tasks.all({ t => t.phase.is_terminal() })
+        assert fl_count("stop") == 1
+        assert model.FolderFake.content("folder", "Call-$FL_NAME.vtt").is_none()
+        flows.release()
+        core.release()
+    }
+}
+
+test "the consent of Google suspends the send and resumes it; a refusal and an error are told" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let local = fl_state()
+        local.drive_enabled = true
+        local.drive_account = .Some("someone@example.invalid")
+        local.drive_send_formats = [.Mp3]
+        let core = ck_core(local)
+        try { read_phone(core)? } catch { _ => { assert false } }
+        let asked = send(core, .None, false)
+        assert asked is .Some(job) && job is .SendNow { .. }
+        let flows = app.Flows.new(core, "/staged-5")
+        FlScript.say("authorize", "consent")
+        if asked is .Some(job) { fl_job(core, flows, job) }
+        assert !core.live.with({ mut v => v.live.sending })
+        assert net.HttpFake.seen().is_empty()
+        let resumed = on_google_result(core, true)
+        assert resumed is .Some(again) && again is .SendNow { .. }
+        core.live.with({ mut v => v.after_google = .Some(.EnableDrive) })
+        assert on_google_result(core, false).is_none()
+        assert ck_live(core).message == .Some("Autorisation Google non accordée")
+        FlScript.say("authorize", "fail")
+        assert (try authorize_or_ask(core, .EnableDrive)) == .Ok(false)
+        assert ck_live(core).message == .Some(drive.RENEW_MESSAGE.clone())
+        flows.release()
+        core.release()
+    }
+}
+
+test "the settings of the synthesis are saved and tried, the journal shared, the search ended" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/staged-6")
+        fl_job(core, flows, .Settings { ask: .SavePrompt { request: 1, prompt: "Résume." } })
+        assert core.repo.get().synthesis_settings.prompt == "Résume."
+        FlScript.say("test", "refused")
+        fl_job(core, flows, .Settings { ask: .TestSynthesis {
+            request: 2, base_url: "https://llm.invalid/v1", model_name: "m", prompt: "Résume.", secret: screens.Secret { text: "" },
+        } })
+        let done = core.live.with({ mut v => v.settings.synthesis_done })
+        assert done is .Some(d) && d.request == 2 && d.outcome != .Done
+        fl_job(core, flows, .Settings { ask: .ExportJournal })
+        assert fl_count("share") == 1
+        FlScript.say("found", "Boîtier du salon")
+        FlScript.say("found", "stop")
+        core.live.with({ mut v =>
+            v.search = .Some(screens.BoxSearch {})
+            v.search_round = 4
+            v.searching = true
+        })
+        fl_job(core, flows, .Search { round: 4 })
+        assert core.live.with({ mut v => v.search is .Some(s) && s.boxes.len() == 1 && s.phase == .Done })
+        assert fl_count("scan stopped") == 1
+        flows.release()
+        core.release()
+    }
+}
+
+priv layer work.Llm.Silent: work.Llm needs { std.tasks.Tasks } {
+    fn complete(context: model.SynthesisContext, vtt: [u8]) -> Vec<u8> fails { model.Failed } { [] }
+    fn subject(context: model.SynthesisContext, vtt: [u8]) -> Option<str> fails { model.Failed } { .None }
+    fn r#test(settings: model.SynthesisSettings, secret: str) fails { model.Failed } {
+        std.tasks.sleep(std.time.Duration { ns: 60_000_000_000 }) catch {
+            std.tasks.Cancelled { .. } => fail model.Failed { why: .Cancelled, message: "" }
+        }
+    }
+}
+
+test "a synthesis test without answer is a transient failure after thirty seconds" {
+    assert TEST_MS == 30_000
+    provide { std.tasks.Tasks.Deterministic } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, work.Llm.Silent, model.Folder.Memory } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/staged-7")
+        test_synthesis(core, flows, 3, "https://llm.invalid/v1", "m", "p", "k")
+        let done = core.live.with({ mut v => v.settings.synthesis_done })
+        assert done is .Some(d) && d.request == 3 && d.outcome == .Failed { kind: .Some(.Transient) }
+        flows.release()
+        core.release()
+    }
+    }
+}
+
+test "a Google account changed during a send keeps the receipt of the confirmed one" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Memory } {
+        try { std.sys.Fs.create_dir("cache")? } catch { _ => { assert false } }
+        let local = fl_state()
+        local.drive_enabled = true
+        local.drive_account = .Some("someone@example.invalid")
+        local.drive_send_formats = [.Vtt]
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str("abc"))
+        let core = ck_core(local)
+        let repo = std.sync.Shared.new_mutex<state.Repo>(core.repo.share())
+        provide { app.Google.Switching(move repo) } {
+            try { read_phone(core)? } catch { _ => { assert false } }
+            let asked = send(core, .None, false)
+            fl_reply("{\"files\":[{\"id\":\"F1\",\"name\":\"Dictée\"}]}")
+            fl_reply("{\"files\":[]}")
+            fl_reply("", "https://upload.example/s1")
+            fl_reply("{\"id\":\"V1\",\"name\":\"Call-$FL_NAME.vtt\",\"size\":\"3\"}")
+            CloudFake.drive_files([model.DriveFile { id: "V1", name: "Call-$FL_NAME.vtt", size: 3 }])
+            let flows = app.Flows.new(core, "/staged-7")
+            if asked is .Some(job) { fl_job(core, flows, job.clone()) }
+            let after = core.repo.get()
+            assert after.drive_account == .Some("other@example.invalid")
+            assert after.chosen_folder_id.is_none()
+            assert after.drive_receipts.len() == 1
+            assert after.drive_receipts[0].destination.account == "someone@example.invalid"
+            assert core.live.with({ mut v => (v.works, v.live.sending) }) == (0, false)
+            flows.release()
+        }
+        core.release()
+    }
+}
+test "a second tap before the answer starts neither a second deletion nor a second send" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let local = fl_state()
+        local.drive_enabled = true
+        local.drive_account = .Some("someone@example.invalid")
+        local.drive_send_formats = [.Mp3]
+        let core = ck_core(local)
+        try { read_phone(core)? } catch { _ => { assert false } }
+        assert send(core, .Some([FL_NAME.clone()]), true).is_none()
+        let sends: u64 = 0
+        for _ in 0..2 {
+            sends += ask_screen(core, .ConfirmDriveSend { formats: [.Mp3], names: [FL_NAME.clone()] }).len()
+        }
+        assert sends == 1
+        // The send is over: its names are protected no more.
+        core.live.with({ mut v =>
+            v.live.sending = false
+            v.live.send_names = []
+        })
+        request_deletion(core, .Everywhere, [FL_NAME.clone()])
+        assert ck_live(core).deletion_request.is_some()
+        let deletions: u64 = 0
+        for _ in 0..2 { deletions += ask_screen(core, .ConfirmDeletion).len() }
+        assert deletions == 1
+        core.release()
+    }
+}

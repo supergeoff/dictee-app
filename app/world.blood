@@ -1,0 +1,152 @@
+/// Everything that exists once the state is read, and one turn of the application in it, over the live
+/// layers that depend on it.
+namespace app
+
+pub linear struct World {
+    pub core: app.Core
+    pub flows: app.Flows
+    /// The one connection to the box.
+    link: std.sync.Shared<std.sync.Mutex<droid.ble.BoxConnection>>
+    /// The kept client of the Google authorisations.
+    client: droid.Obj
+}
+
+pub fn World.new(move core: app.Core, storage: str, client: droid.Obj) -> app.World {
+    let flows = app.Flows.new(core, storage)
+    let link = std.sync.Shared.new_mutex<droid.ble.BoxConnection>(droid.ble.BoxConnection.new(core.publisher.share()))
+    app.World { core: move core, flows: move flows, link: move link, client }
+}
+
+pub fn World.share(w: app.World) -> app.World {
+    app.World { core: w.core.share(), flows: w.flows.share(), link: w.link.share(), client: w.client }
+}
+
+pub fn World.release(move w: app.World) {
+    let app.World { core, flows, link, .. } = w
+    core.release()
+    flows.release()
+    std.sync.Shared.release_mutex_with(move link) { move c => c.release() }
+}
+
+/// What a turn does: on the engine thread until its jobs, which then run on their own tasks.
+pub enum Turn {
+    Screen { msg: screens.Msg }
+    Foreground
+    Background
+    FolderPicked { uri: Option<str> }
+    Bluetooth { granted: bool }
+    GoogleAnswer { granted: bool }
+    PickerAnswer { id: Option<str> }
+    Heard
+    Model { system_dark: bool, version: str, player: Option<screens.PlayerView> }
+    Run { job: app.Job }
+}
+
+pub struct Turned {
+    pub jobs: Vec<app.Job> = []
+    pub model: Option<screens.Model> = .None
+}
+
+/// Provides what holds the world, then does the turn.
+pub fn World.turn(w: app.World, handle: u64, move turn: app.Turn) -> app.Turned needs { Machine, droid.Java, LiveMachine } {
+    let repo = std.sync.Shared.new_mutex<state.Repo>(w.core.repo.share())
+    let core = std.sync.Shared.new_mutex<app.Core>(w.core.share())
+    let flows = std.sync.Shared.new_mutex<app.Flows>(w.flows.share())
+    let told = std.sync.Shared.new_mutex<app.Core>(w.core.share())
+    let link = w.link.share()
+    let done: app.Turned = app.Turned {}
+    provide {
+        droid.ble.ReadingStore.Repo(move repo),
+        app.BoxHost.Live(move link),
+        app.Cloud.Live(w.client),
+        app.Google.Live(handle, w.client),
+        work.Told.Following(move told),
+    } {
+        provide { app.Processing.Live(move core, move flows) } { done = turned(w, move turn) }
+    }
+    done
+}
+
+priv fn turned(w: app.World, move turn: app.Turn) -> app.Turned needs { FlowMachine, droid.ble.Radio } {
+    let core = w.core
+    match move turn {
+        .Screen { msg } => app.Turned { jobs: ask_screen(core, move msg) }
+        .Foreground => app.Turned { jobs: [.Core { job: c.clone() } for c in on_foreground(core)] }
+        .Background => app.Turned { jobs: [.Core { job: on_background(core) }] }
+        .FolderPicked { uri } => app.Turned { jobs: one_core(on_phone_folder_picked(core, uri.clone())) }
+        .Bluetooth { granted } => {
+            let search = core.live.with({ mut v => v.after_bluetooth == .Some(app.Resume.OpenSearch) })
+            let jobs = one_core(on_bluetooth_permission(core, granted))
+            if search && granted && app.Phone.has_bluetooth() { jobs.push(new_search(core)) }
+            app.Turned { jobs }
+        }
+        .GoogleAnswer { granted } => app.Turned { jobs: one_flow(on_google_result(core, granted)) }
+        .PickerAnswer { id } => app.Turned { jobs: one_flow(on_picker_result(core, id.clone())) }
+        .Heard => {
+            let c = std.sync.Shared.with_mutex(w.link, { mut x => x.share() })
+            defer c.release()
+            c.notice()
+            app.Turned {}
+        }
+        .Model { system_dark, version, player } =>
+            app.Turned { model: .Some(engine_model(core, system_dark, version, player)) }
+        .Run { job } => {
+            let next: Vec<app.Job> = []
+            match job {
+                .Core { job } => run_core_job(core, job.clone())
+                .Flow { job } => next = run_flow_job(core, w.flows, job.clone())
+                // Done by the engine's task, which can post the object.
+                .OpenAudio { .. } => {}
+                .SetTheme { .. } | .RetryState => run_job(core, job.clone())
+            }
+            app.Turned { jobs: move next }
+        }
+    }
+}
+
+fn one_core(move job: Option<app.CoreJob>) -> Vec<app.Job> {
+    match move job {
+        .Some(j) => [.Core { job: move j }]
+        .None => []
+    }
+}
+
+fn one_flow(move job: Option<app.FlowJob>) -> Vec<app.Job> {
+    match move job {
+        .Some(j) => [.Flow { job: move j }]
+        .None => []
+    }
+}
+
+priv fn engine_model(core: app.Core, system_dark: bool, version: str, player: Option<screens.PlayerView>) -> screens.Model
+needs { app.BoxHost, model.Log, model.Now } {
+    let local = core.repo.get()
+    let seen = core.live.with({ mut v =>
+        app.Sources {
+            local: model.LocalState {}, live: v.live.clone(), phone: v.phone.clone(), drive: v.drive.clone(), link: .None,
+            settings: v.settings.clone(), search: v.search.clone(), send_confirmations: v.send_confirmations,
+        }
+    })
+    let built = build_model(app.Sources {
+        local
+        link: app.BoxHost.status()
+        publication: core.publisher.publication()
+        system_dark
+        version: version.clone()
+        today: model.Now.local(model.Now.ms()).date
+        ..seen
+    })
+    for unknown in built.unknown_flags {
+        if core.live.first_flag(unknown.name) { model.Log.add(.Ble, unknown_flag_line(unknown)) }
+    }
+    let shown = built.model.clone()
+    let (open, document, transcript) = core.live.with({ mut v => (v.record_name.clone(), v.document.clone(), v.transcript.clone()) })
+    if open is .Some(name) {
+        shown.record = screens.record_view(screens.RecordSource {
+            name: name.clone(), recordings: shown.recordings.clone(), local: shown.local.clone(), busy: shown.busy.clone(),
+            drive: shown.drive.clone(), link: shown.link, recovering: shown.recovering,
+            document_hashes: shown.document_hashes.clone(), player, document, transcript,
+        })
+    }
+    shown
+}

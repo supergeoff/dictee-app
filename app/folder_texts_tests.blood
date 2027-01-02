@@ -1,0 +1,19 @@
+namespace app
+
+test "a refused or unreachable folder of Drive says why" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_drive())
+        errdefer core.release()
+        let flows = app.Flows.new(core, "/staged-texts")
+        errdefer flows.release()
+        let refused = "{\"error\":{\"message\":\"absent\"}}"
+        net.HttpFake.answer(net.Response { code: 404, headers: [], body: std.bytes.of_str(refused) })
+        fl_job(core, flows, .Folders { action: .Picked { id: "Z" } })
+        assert ck_live(core).message == .Some("Dossier refusé : Drive a répondu 404 : absent")
+        net.HttpFake.answer(net.Response { code: 500, headers: [], body: std.bytes.of_str(refused) })
+        fl_job(core, flows, .Folders { action: .Create { name: "B" } })
+        assert ck_live(core).message == .Some("Dossier Drive inaccessible : Drive a répondu 500 : absent")
+        flows.release()
+        core.release()
+    }
+}

@@ -1,0 +1,236 @@
+/// Colors, sizes, type scale and faces of Stack UI.
+namespace screens
+
+/// Colors are written as Android writes them, 0xAARRGGBB.
+@derive(Copy, Eq)
+pub struct Theme {
+    pub background: u32, pub surface: u32, pub text: u32, pub text_secondary: u32
+    pub border: u32, pub input: u32, pub muted: u32, pub accent: u32
+    pub primary: u32, pub on_primary: u32, pub primary_pressed: u32
+    pub secondary: u32, pub secondary_pressed: u32, pub switch_off: u32
+    pub field: u32, pub field_pressed: u32, pub field_focused: u32
+    pub success: u32, pub success_surface: u32
+    pub warning: u32, pub warning_surface: u32
+    pub destructive: u32, pub destructive_surface: u32, pub destructive_pressed: u32
+    pub focus: u32, pub overlay: u32
+    /// The snackbar, which keeps the colors of Material (`inverseSurface`, `inverseOnSurface`).
+    pub notice: u32, pub on_notice: u32
+}
+
+pub fn theme(dark: bool) -> screens.Theme {
+    if dark { DARK } else { LIGHT }
+}
+
+const LIGHT: screens.Theme = screens.Theme {
+    background: 0xFFFFFFFFu32, surface: 0xFFFFFFFFu32, text: 0xFF0B0B0Bu32, text_secondary: 0xFF5C5C5Cu32,
+    border: 0xFFE2E2E2u32, input: 0xFFE2E2E2u32, muted: 0xFFF3F3F3u32, accent: 0xFFECECECu32,
+    primary: 0xFF0B0B0Bu32, on_primary: 0xFFFFFFFFu32, primary_pressed: 0xFF2F2F2Fu32,
+    secondary: 0xFFECECECu32, secondary_pressed: 0xFFE2E2E2u32, switch_off: 0xFF8A8A8Au32,
+    field: 0xFFECECECu32, field_pressed: 0xFFE2E2E2u32, field_focused: 0xFFFFFFFFu32,
+    success: 0xFF05713Au32, success_surface: 0xFFDCF3E5u32,
+    warning: 0xFF7C4A00u32, warning_surface: 0xFFFFF1CCu32,
+    destructive: 0xFFB3130Bu32, destructive_surface: 0xFFFDE4E1u32, destructive_pressed: 0xFFFBD2CDu32,
+    focus: 0xFF1F5FE0u32, overlay: 0x800B0B0Bu32,
+    notice: 0xFF322F35u32, on_notice: 0xFFF5EFF7u32,
+}
+
+const DARK: screens.Theme = screens.Theme {
+    background: 0xFF0B0B0Bu32, surface: 0xFF151515u32, text: 0xFFECECECu32, text_secondary: 0xFFA3A3A3u32,
+    border: 0x1FFFFFFFu32, input: 0x26FFFFFFu32, muted: 0xFF1C1C1Cu32, accent: 0xFF2F2F2Fu32,
+    primary: 0xFFF3F3F3u32, on_primary: 0xFF0B0B0Bu32, primary_pressed: 0xFFFFFFFFu32,
+    secondary: 0xFF242424u32, secondary_pressed: 0xFF2F2F2Fu32, switch_off: 0xFF8A8A8Au32,
+    field: 0xFF242424u32, field_pressed: 0xFF2F2F2Fu32, field_focused: 0xFF151515u32,
+    success: 0xFF4CC38Au32, success_surface: 0x294CC38Au32,
+    warning: 0xFFF5B83Du32, warning_surface: 0x29F5B83Du32,
+    destructive: 0xFFFF7B72u32, destructive_surface: 0x29FF7B72u32, destructive_pressed: 0x40FF7B72u32,
+    focus: 0xFF6C9BFFu32, overlay: 0xB8000000u32,
+    notice: 0xFFE6E0E9u32, on_notice: 0xFF322F35u32,
+}
+
+/// The ring of the keyboard focus.
+pub const RING: f32 = 2.0
+pub const RADIUS_SM: f32 = 6.0
+pub const RADIUS_INNER: f32 = 8.0
+pub const RADIUS: f32 = 10.0
+pub const RADIUS_ELEMENT: f32 = 12.0
+pub const RADIUS_CARD: f32 = 16.0
+pub const RADIUS_PILL: f32 = 999.0
+pub const BUTTON_HEIGHT: f32 = 44.0
+pub const BUTTON_COMPACT: f32 = 36.0
+pub const BADGE_HEIGHT: f32 = 26.0
+pub const TOUCH: f32 = 48.0
+pub const ICON_TILE: f32 = 36.0
+pub const PROGRESS_HEIGHT: f32 = 2.0
+pub const SWITCH_WIDTH: f32 = 44.0
+pub const SWITCH_HEIGHT: f32 = 24.0
+/// The alpha of the soft shadows: Android keeps about a fifth of a 0.14 tint.
+pub const SHADOW_LIGHT: f32 = 0.03
+pub const SHADOW_DARK: f32 = 0.1
+/// The shadow of 3 dp of Material under the menu and the disc of pull to refresh, as Android draws it.
+pub const RAISED_BLUR: f32 = 4.0
+pub const RAISED_DY: f32 = 0.25
+pub const RAISED_ALPHA: f32 = 0.38
+pub const DISABLED_ALPHA: f32 = 0.4
+pub const INACTIVE_ALPHA: f32 = 0.55
+
+/// A text style of `tokens.json`: size in sp, line as a multiple of the size, weight, tracking in em.
+@derive(Copy, Eq)
+pub struct Type {
+    pub sp: f32
+    pub line: f32
+    pub weight: u16
+    pub tracking: f32 = 0.0
+    pub mono: bool = false
+    /// In the font of the phone, as a text of Material.
+    pub system: bool = false
+}
+
+pub const TITLE_MODAL: screens.Type = screens.Type { sp: 22.0, line: 1.25, weight: 700u16, tracking: -0.01 }
+pub const TITLE_SECTION: screens.Type = screens.Type { sp: 18.0, line: 1.3, weight: 700u16, tracking: -0.01 }
+pub const TITLE_ITEM: screens.Type = screens.Type { sp: 16.0, line: 1.3, weight: 700u16 }
+pub const BODY: screens.Type = screens.Type { sp: 15.0, line: 1.5, weight: 400u16 }
+pub const CONTROL: screens.Type = screens.Type { sp: 15.0, line: 1.1, weight: 600u16 }
+pub const LABEL: screens.Type = screens.Type { sp: 14.0, line: 1.4, weight: 600u16 }
+pub const CAPTION: screens.Type = screens.Type { sp: 13.0, line: 1.45, weight: 500u16 }
+pub const CAPTION_STRONG: screens.Type = screens.Type { sp: 12.0, line: 1.2, weight: 600u16 }
+pub const BODY_SM: screens.Type = screens.Type { sp: 14.0, line: 1.45, weight: 400u16 }
+pub const CONTROL_SM: screens.Type = screens.Type { sp: 13.0, line: 1.1, weight: 600u16 }
+pub const ROW_TITLE: screens.Type = screens.Type { sp: 15.0, line: 1.3, weight: 500u16 }
+pub const MICRO: screens.Type = screens.Type { sp: 11.0, line: 1.2, weight: 700u16, tracking: 0.06 }
+pub const OVERLINE: screens.Type = screens.Type { sp: 12.0, line: 1.2, weight: 700u16, tracking: 0.06 }
+pub const WORDMARK: screens.Type = screens.Type { sp: 16.0, line: 1.25, weight: 700u16, tracking: 0.08 }
+pub const MONO: screens.Type = screens.Type { sp: 13.0, line: 1.55, weight: 400u16, mono: true }
+
+/// The variable Figtree of `res/font`, which the APK also holds as an asset for `ui`.
+pub const FONT_ASSET: str = "fonts/figtree_variable.ttf"
+pub const MONO_ASSET: str = "fonts/jetbrains_mono_regular.ttf"
+pub const MONO_FACE: u8 = 4u8
+/// A face that no font is bound to: `ui.android` then takes the default one of the phone (`Typeface.SANS_SERIF`, 400),
+/// as for a text without a family. Figtree has the places 0 to 2 and 16, the mono 4; past 6, `ui` has none of its own.
+pub const SYSTEM_FACE: u8 = 7u8
+/// A face of `ui` and the value of the `wght` axis it takes.
+@derive(Copy)
+pub struct Face { pub face: u8, pub weight: u16 }
+
+pub const FACES: [screens.Face; 4] = [
+    screens.Face { face: 0u8, weight: 400u16 },
+    screens.Face { face: 1u8, weight: 500u16 },
+    screens.Face { face: 2u8, weight: 600u16 },
+    screens.Face { face: ui.FACE_USER, weight: 700u16 },
+]
+
+/// What the first event binds: a face of `ui`, its asset and the value of its `wght` axis.
+pub struct Bound { pub face: u8, pub path: str, pub weight: u16 }
+
+pub fn bound_fonts() -> Vec<screens.Bound> {
+    let out: Vec<screens.Bound> = [screens.Bound { face: f.face, path: FONT_ASSET.clone(), weight: f.weight } for f in FACES]
+    out.push(screens.Bound { face: MONO_FACE, path: MONO_ASSET.clone(), weight: 400u16 })
+    out
+}
+
+/// The color of `ui` for an Android one.
+pub fn color(argb: u32) -> ui.Color {
+    let alpha = (argb >> 24u32).to_f32() / 255.0
+    ui.Color.srgb(((argb >> 16u32) & 255u32).to_u8(), ((argb >> 8u32) & 255u32).to_u8(),
+        (argb & 255u32).to_u8(), alpha)
+}
+
+/// The same color at a fraction of its alpha.
+pub fn faded(argb: u32, alpha: f32) -> u32 {
+    let a = ((argb >> 24u32).to_f32() * alpha).to_u32()
+    (a << 24u32) | (argb & 0xFFFFFFu32)
+}
+
+/// What every component needs to draw: the palette and the sp curve of the phone (empty: 1 sp is 1 dp).
+pub struct Kit {
+    pub t: screens.Theme
+    pub dark: bool
+    /// The system bars and the keyboard, that the windows over the page stay clear of.
+    pub insets: ui.Insets = ui.Insets {}
+    pub curve: Vec<u8>
+    /// Of a group that is dimmed: its alpha and the ground around it.
+    pub veil: f32 = 1.0
+    pub ground: u32 = 0u32
+    /// The control under the finger and its scale.
+    pub pressed: u64 = 0u64
+    pub scale: f32 = 1.0
+    /// The field that has the focus, by its label.
+    pub focused: str = ""
+    /// The control that shows the focus of the keyboard.
+    pub ring: ui.Id = ui.Id.none()
+}
+
+/// `ink` at `alpha` over the opaque `ground`; over nothing (0), the ink alone.
+priv fn tinted(ground: u32, ink: u32, alpha: f32) -> u32 {
+    if ground == 0u32 { return faded(ink, alpha) }
+    let out = 0xFFu32
+    for shift in [16u32, 8u32, 0u32] {
+        let a = ((ground >> shift) & 255u32).to_f32()
+        let b = ((ink >> shift) & 255u32).to_f32()
+        out = (out << 8u32) | (a + (b - a) * alpha + 0.5).to_u32()
+    }
+    out
+}
+
+/// The rgb of `c` at `alpha` over the opaque `ground`, with the alpha of `c`.
+priv fn mix(ground: u32, c: u32, alpha: f32) -> u32 { (tinted(ground, c, alpha) & 0xFFFFFFu32) | (c & 0xFF000000u32) }
+
+/// The colours of something shown as a whole at `alpha` over the opaque `ground`, as one layer: its
+/// parts do not show through one another. `ui` can only blend four such groups in a frame. Each colour is mixed with
+/// the ground once and keeps its own alpha, which gives the same tints whatever is drawn over what.
+pub fn Kit.dimmed(k: screens.Kit, ground: u32, alpha: f32) -> screens.Kit {
+    let t = k.t
+    let mixed = screens.Theme {
+        background: mix(ground, t.background, alpha), surface: mix(ground, t.surface, alpha),
+        text: mix(ground, t.text, alpha), text_secondary: mix(ground, t.text_secondary, alpha),
+        border: mix(ground, t.border, alpha), input: mix(ground, t.input, alpha), muted: mix(ground, t.muted, alpha),
+        accent: mix(ground, t.accent, alpha), primary: mix(ground, t.primary, alpha),
+        on_primary: mix(ground, t.on_primary, alpha), primary_pressed: mix(ground, t.primary_pressed, alpha),
+        secondary: mix(ground, t.secondary, alpha), secondary_pressed: mix(ground, t.secondary_pressed, alpha),
+        switch_off: mix(ground, t.switch_off, alpha), field: mix(ground, t.field, alpha),
+        field_pressed: mix(ground, t.field_pressed, alpha), field_focused: mix(ground, t.field_focused, alpha),
+        success: mix(ground, t.success, alpha), success_surface: mix(ground, t.success_surface, alpha),
+        warning: mix(ground, t.warning, alpha), warning_surface: mix(ground, t.warning_surface, alpha),
+        destructive: mix(ground, t.destructive, alpha), destructive_surface: mix(ground, t.destructive_surface, alpha),
+        destructive_pressed: mix(ground, t.destructive_pressed, alpha), focus: mix(ground, t.focus, alpha),
+        overlay: mix(ground, t.overlay, alpha), notice: mix(ground, t.notice, alpha),
+        on_notice: mix(ground, t.on_notice, alpha),
+    }
+    screens.Kit { t: mixed, dark: k.dark, insets: k.insets, curve: k.curve.clone(), pressed: k.pressed, scale: k.scale,
+        focused: k.focused.clone(), ring: k.ring, veil: alpha, ground }
+}
+
+/// The style `s` of the control `id`: with the focus of the keyboard, a full ring of 2 dp inside its edges.
+/// It replaces the pressed look, which `ui` also gives to the focus.
+pub fn Kit.ringed(k: screens.Kit, id: ui.Id, s: ui.Style) -> ui.Style {
+    if id.is_none() || k.ring != id { return s }
+    ui.Style { border: .Some(color(k.t.focus)), border_w: RING, pressed_bg: .None, ..s }
+}
+
+/// The same for a zone that reacts to touch, on the ground `bg` (0 for none): material3 also tints it.
+pub fn Kit.pressable(k: screens.Kit, id: ui.Id, bg: u32, s: ui.Style) -> ui.Style {
+    if id.is_none() || k.ring != id { return s }
+    k.ringed(id, ui.Style { bg: .Some(color(tinted(bg, k.t.text, 0.1))), ..s })
+}
+
+pub fn Kit.new(dark: bool) -> screens.Kit {
+    screens.Kit { t: screens.theme(dark), dark, curve: [] }
+}
+
+/// The height of one line, which trims the line height above the first
+/// line and under the last one, whatever it is, and leaves the height of the face.
+pub fn Kit.line_box(k: screens.Kit, s: screens.Type) -> f32 {
+    k.font(s).size_pt * face_height(s)
+}
+
+priv fn face_height(s: screens.Type) -> f32 { if s.system { 1.171875 } else if s.mono { 1.32 } else { 1.2 } }
+
+pub fn Kit.font(k: screens.Kit, s: screens.Type) -> ui.Font {
+    let size = ui.android.scaled_size(k.curve.view_of(), s.sp)
+    let face = if s.system { SYSTEM_FACE } else if s.mono { MONO_FACE }
+        else { FACES[((s.weight - 400u16) / 100u16).to_u64()].face }
+    ui.Font {
+        size_pt: size, scale: size / 13.0, face, explicit_face: true, line_height: size * s.line,
+        letter_spacing: size * s.tracking,
+    }
+}

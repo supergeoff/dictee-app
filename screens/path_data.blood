@@ -1,0 +1,164 @@
+/// The `pathData` of our vectors, read as absolute segments: only the commands that the icons and the mark use
+/// (`M L H V C S A Z` and their lowercase forms, arcs without rotation). Anything else is refused.
+namespace screens
+
+@derive(Copy, Eq)
+pub enum Segment {
+    Move { x: f64, y: f64 },
+    Line { x: f64, y: f64 },
+    Cubic { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 },
+    Close,
+}
+
+priv fn skip(data: [u8], mut at: u64) {
+    while at < data.len() && (data[at] == ' ' || data[at] == ',') { at += 1u64 }
+}
+
+priv fn digits(data: [u8], mut at: u64) {
+    while at < data.len() && data[at] >= '0' && data[at] <= '9' { at += 1u64 }
+}
+
+/// A decimal number without exponent: a sign or a second point starts the next one.
+priv fn number(data: [u8], mut at: u64) -> f64 fails { std.Malformed } {
+    skip(data, mut at)
+    let start = at
+    if at < data.len() && data[at] == '-' { at += 1u64 }
+    digits(data, mut at)
+    if at < data.len() && data[at] == '.' {
+        at += 1u64
+        digits(data, mut at)
+    }
+    std.num.parse_f64_bytes(data[start..at])?
+}
+
+priv fn arc_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let ratio = (ux * vx + uy * vy) / std.f64.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+    let a = std.f64.acos(std.f64.max(-1.0, std.f64.min(1.0, ratio)))
+    if ux * vy - uy * vx < 0.0 { -a } else { a }
+}
+
+/// An elliptical arc without axis rotation, as at most four cubics (SVG 1.1, F.6.5 and F.6.6).
+priv fn arc(mut out: Vec<screens.Segment>, x1: f64, y1: f64, radius_x: f64, radius_y: f64, large: bool, sweep: bool,
+    x2: f64, y2: f64) {
+    let (rx, ry) = (radius_x, radius_y)
+    let px = (x1 - x2) * 0.5
+    let py = (y1 - y2) * 0.5
+    let (ux0, uy0) = (px / rx, py / ry)
+    // Radii too short for the two ends grow until they reach.
+    let lambda = ux0 * ux0 + uy0 * uy0
+    let sq: f64 = 0.0
+    if lambda > 1.0 {
+        let grow = std.f64.sqrt(lambda)
+        rx *= grow
+        ry *= grow
+    } else if lambda < 1.0 {
+        sq = std.f64.sqrt((1.0 - lambda) / lambda)
+    }
+    if large == sweep { sq = -sq }
+    let cxp = if sq == 0.0 { 0.0f64 } else { (sq * uy0) * rx }
+    let cyp = if sq == 0.0 { 0.0f64 } else { -((sq * ux0) * ry) }
+    let cx = cxp + (x1 + x2) * 0.5
+    let cy = cyp + (y1 + y2) * 0.5
+    let (ux, uy) = ((px - cxp) / rx, (py - cyp) / ry)
+    let from = arc_angle(1.0, 0.0, ux, uy)
+    let turn = arc_angle(ux, uy, (-px - cxp) / rx, (-py - cyp) / ry)
+    if !sweep && turn > 0.0 { turn -= std.f64.TAU } else if sweep && turn < 0.0 { turn += std.f64.TAU }
+    let parts = std.f64.ceil(std.f64.abs(turn) / (std.f64.PI * 0.5))
+    let n = if parts > 4.0 { 4u64 } else if parts >= 1.0 { parts.to_u64() } else { 1u64 }
+    let step = turn / n.to_f64()
+    let alpha = (4.0 / 3.0) * std.f64.tan(step * 0.25)
+    for k in 0..n {
+        let a = from + k.to_f64() * step
+        let b = a + step
+        let (ca, sa) = (std.f64.cos(a), std.f64.sin(a))
+        let (cb, sb) = (std.f64.cos(b), std.f64.sin(b))
+        let last = k + 1u64 == n
+        out.push(.Cubic { c1x: cx + rx * (ca - alpha * sa), c1y: cy + ry * (sa + alpha * ca),
+            c2x: cx + rx * (cb + alpha * sb), c2y: cy + ry * (sb - alpha * cb),
+            x: if last { x2 } else { cx + rx * cb }, y: if last { y2 } else { cy + ry * sb } })
+    }
+}
+
+priv fn read_into(mut out: Vec<screens.Segment>, data: [u8]) fails { std.Malformed } {
+    let at = 0u64
+    let command: u8 = 0
+    let (x, y) = (0.0f64, 0.0f64)
+    let (sx, sy) = (0.0f64, 0.0f64)
+    // The second control point of the last cubic, which `S` mirrors.
+    let mirror: Option<(f64, f64)> = .None
+    loop {
+        skip(data, mut at)
+        if at >= data.len() { return }
+        let b = data[at]
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            command = b
+            at += 1u64
+        }
+        // Lowercase letters count from the current point.
+        let relative = command >= 'a'
+        let ox = if relative { x } else { 0.0f64 }
+        let oy = if relative { y } else { 0.0f64 }
+        let second: Option<(f64, f64)> = .None
+        match if relative { command - 32u8 } else { command } {
+            'M' => {
+                x = ox + number(data, mut at)?
+                y = oy + number(data, mut at)?
+                sx = x; sy = y
+                out.push(.Move { x, y })
+                // The pairs that follow are lines.
+                command -= 1u8
+            }
+            'L' => {
+                x = ox + number(data, mut at)?
+                y = oy + number(data, mut at)?
+                out.push(.Line { x, y })
+            }
+            'H' => {
+                x = ox + number(data, mut at)?
+                out.push(.Line { x, y })
+            }
+            'V' => {
+                y = oy + number(data, mut at)?
+                out.push(.Line { x, y })
+            }
+            'C' | 'S' => {
+                let (c1x, c1y) = if command == 'C' || command == 'c' {
+                    (ox + number(data, mut at)?, oy + number(data, mut at)?)
+                } else if mirror is .Some((mx, my)) {
+                    (2.0 * x - mx, 2.0 * y - my)
+                } else {
+                    (x, y)
+                }
+                let (c2x, c2y) = (ox + number(data, mut at)?, oy + number(data, mut at)?)
+                x = ox + number(data, mut at)?
+                y = oy + number(data, mut at)?
+                out.push(.Cubic { c1x, c1y, c2x, c2y, x, y })
+                second = .Some((c2x, c2y))
+            }
+            'A' => {
+                let (rx, ry) = (number(data, mut at)?, number(data, mut at)?)
+                if number(data, mut at)? != 0.0 { fail std.Malformed { at } }
+                let large = number(data, mut at)? != 0.0
+                let sweep = number(data, mut at)? != 0.0
+                let (nx, ny) = (ox + number(data, mut at)?, oy + number(data, mut at)?)
+                arc(mut out, x, y, rx, ry, large, sweep, nx, ny)
+                x = nx; y = ny
+            }
+            'Z' => {
+                out.push(.Close)
+                x = sx; y = sy
+                command = 0u8
+            }
+            _ => fail std.Malformed { at },
+        }
+        mirror = second
+    }
+}
+
+/// The segments of `data`; none at all for data it cannot read.
+pub fn path_segments(data: str) -> Vec<screens.Segment> {
+    let bytes = std.bytes.of_str(data)
+    let out: Vec<screens.Segment> = []
+    try { read_into(mut out, bytes.view_of())? } catch { std.Malformed {} => return [] }
+    out
+}

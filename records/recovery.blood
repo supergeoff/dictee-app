@@ -1,0 +1,99 @@
+/// Recovers recordings from the box into the phone folder, over a link already shaken hands with.
+namespace records
+
+/// Empties `cache_dir`, then recovers the entries from the oldest to the newest. A failure that stops
+/// the queue ends the recovery. `before_recovery`, the transfer and `validate_result` run under
+/// `with_recovery_lock`; `on_result` runs after it. `cache_dir` belongs to the recovery alone.
+pub fn run_recovery(
+    entries: [model.Entry],
+    folder: str,
+    cache_dir: str,
+    on_progress: (str, model.Progress) -> (),
+    on_result: model.RecoveryResult -> Result<(), model.Failed>,
+    before_recovery: model.Entry -> Result<(), model.Failed>,
+    validate_result: model.RecoveryResult -> Result<(), model.Failed>,
+    with_recovery_lock: (() -> Result<model.RecoveryResult, model.Failed>) -> Result<model.RecoveryResult, model.Failed>,
+) -> Vec<model.RecoveryResult> needs { box.Link, model.Log, model.Folder, std.sys.Fs } fails { model.Failed } {
+    empty_directory(cache_dir)
+    let queue: Vec<model.Entry> = entries.to_vec()
+    queue.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    let results: Vec<model.RecoveryResult> = []
+    let total = queue.len().to_i32()
+    for i in 0..queue.len() {
+        let index = i.to_i32() + 1
+        let done = with_recovery_lock({ =>
+            try recover_entry(
+                queue[i], folder, cache_dir,
+                { percent => on_progress(queue[i].name, model.Progress { kind: .Recovery, index, total, percent }) },
+                { e => before_recovery(e) }, { r => validate_result(r) },
+            )
+        })
+        let result = done?
+        results.push(result.clone())
+        on_result(result)?
+        if result is .Failed { stops_queue, .. } && stops_queue { break }
+    }
+    results
+}
+
+priv fn empty_directory(dir: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    let .Ok(children) = try std.sys.Fs.list(dir) else { return }
+    for child in children {
+        let _ = (try std.sys.Fs.remove_tree("$dir/${child.name}")).is_ok()
+    }
+}
+
+priv fn recover_entry(
+    entry: model.Entry,
+    folder: str,
+    cache_dir: str,
+    on_percent: i32 -> (),
+    before_recovery: model.Entry -> Result<(), model.Failed>,
+    validate_result: model.RecoveryResult -> Result<(), model.Failed>,
+) -> model.RecoveryResult needs { box.Link, model.Log, model.Folder, std.sys.Fs } fails { model.Failed } {
+    before_recovery(entry)?
+    on_percent(0)
+    let download = box.download(entry.name, entry.size, cache_dir, { got, expected => on_percent(percent_of(got, expected)) })?
+    let result: model.RecoveryResult = match move download {
+        .Failed { reason, fatal, .. } => .Failed { name: entry.name.clone(), reason: reason.clone(), stops_queue: fatal }
+        .Ok { path, size, .. } => write_into_folder(entry, folder, path, size)?
+    }
+    validate_result(result)?
+    result
+}
+
+priv fn discard_download(path: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+}
+
+/// Writes the MP3 under its prefixed name, then removes the file of the cache, written or not.
+priv fn write_into_folder(entry: model.Entry, folder: str, path: str, size: i64) -> model.RecoveryResult
+needs { model.Folder, model.Log, std.sys.Fs } fails { model.Failed } {
+    let file_name = record_file_name(type_of(entry), entry.name, .Mp3)
+    defer discard_download(path)
+    try {
+        model.Folder.write(folder, file_name, .Private { path: path.clone() })?
+        model.Log.add(.Fs, "$file_name écrit dans le dossier du téléphone")
+        model.RecoveryResult.Ok { name: entry.name.clone(), file_name: file_name.clone(), size }
+    } catch {
+        e => {
+            if e.why != .Phone { fail e.clone() }
+            // For `.Phone`, `detail` is the whole journal line, technical cause included.
+            model.Log.error(.Fs, if e.detail.is_empty() { e.message.clone() } else { e.detail.clone() })
+            model.RecoveryResult.Failed { name: entry.name.clone(), reason: e.message.clone(), stops_queue: true }
+        }
+    }
+}
+
+priv fn type_of(entry: model.Entry) -> model.RecordType needs { model.Log } {
+    if record_type_from_flag(entry.flag) is .Some(t) { return t }
+    let flag = if entry.flag < 0 { "absent" } else { "${std.text.fmt_hex_u64(entry.flag.to_u64(), 2)} inconnu" }
+    model.Log.add(.Fs, "${entry.name} : indicateur $flag, type Note retenu")
+    .Note
+}
+
+/// 0 to 100, truncated. Zero when the expected size is null.
+priv fn percent_of(received: i64, expected: i64) -> i32 {
+    if expected <= 0 { 0 } else { std.num.min(received * 100 / expected, 100).to_i32() }
+}

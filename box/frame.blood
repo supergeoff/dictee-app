@@ -1,0 +1,62 @@
+/// Frames `A0 0A 01` of the MECHEN V05 box.
+namespace box
+
+pub const CMD_SERIAL: u8 = 0x01
+pub const CMD_BIND_READ: u8 = 0x02
+pub const CMD_BIND: u8 = 0x03
+pub const CMD_TIME: u8 = 0x04
+pub const CMD_INFO: u8 = 0x05
+pub const CMD_NEW_RECORD: u8 = 0x06
+pub const CMD_LIST: u8 = 0x0a
+/// Asks for a recording: status and size, audio on the file characteristic, then a frame `02`.
+pub const CMD_FILE: u8 = 0x0b
+pub const CMD_DELETE: u8 = 0x0d
+pub const CMD_SEGMENT_DURATION: u8 = 0x16
+pub const CMD_NOISE_REDUCTION: u8 = 0x17
+/// Sent with `00` before each listing.
+pub const CMD_BEFORE_LIST: u8 = 0x18
+pub const CMD_BACKLIGHT: u8 = 0x1a
+
+/// A frame of the box, after the header, length and CRC checks.
+@derive(std.Json, Eq)
+pub struct DeviceFrame {
+    pub cmd: u8
+    pub payload: Vec<u8>
+}
+
+/// CRC-16/ARC.
+pub fn crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0
+    for b in data {
+        crc ^= b.to_u16()
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xA001 } else { crc >> 1 }
+        }
+    }
+    crc
+}
+
+/// A frame of the application: the CRC is big-endian.
+pub fn build_frame(cmd: u8, payload: [u8]) -> Vec<u8> fails { model.Failed } {
+    if payload.len() > 0xff {
+        fail model.Failed { why: .Other, message: "payload trop long : ${payload.len()}" }
+    }
+    let out: Vec<u8> = [0xA0, 0x0A, 0x01, cmd, payload.len().to_u8()]
+    for b in payload { out.push(b) }
+    let crc = crc16(out)
+    out.push((crc >> 8).to_u8())
+    out.push(crc.to_u8())
+    out
+}
+
+/// A frame of the box: the CRC is little-endian. None for an invalid frame.
+pub fn parse_frame(bytes: [u8]) -> Option<DeviceFrame> {
+    if bytes.len() < 7 { return .None }
+    if bytes[0] != 0xA0 || bytes[1] != 0x0A || bytes[2] != 0x01 { return .None }
+    let len = bytes[4].to_u64()
+    if bytes.len() != 5 + len + 2 { return .None }
+    let end = bytes.len() - 2
+    let written = bytes[end].to_u16() | (bytes[end + 1].to_u16() << 8)
+    if crc16(bytes[..end]) != written { return .None }
+    .Some(DeviceFrame { cmd: bytes[3], payload: bytes[5..end].to_vec() })
+}

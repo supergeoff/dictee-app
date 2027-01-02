@@ -1,0 +1,31 @@
+namespace tools
+
+priv const USAGE: str = "Usage : blood run tools.main -- assemble | sign [--dev] | robolectric [module] | release [v<version>] | emulator <apk> | serve <dossier>"
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "serve" {
+        provide { tls.Unaudited } { return serve(args[1].clone()) }
+    }
+    command(args)
+}
+
+/// The status: 0 once done, 1 for a step that failed, 2 for words that say nothing.
+fn command(args: Vec<str>) -> u8 needs { Machine, std.sys.Clock } {
+    if args.len() == 0 {
+        complain(USAGE)
+        return 2
+    }
+    if args[0] == "emulator" { return emulator(args[1..].to_vec()) }
+    if args[0] == "release" { return release(args[1..].to_vec()) }
+    try {
+        if args[0] == "assemble" { assemble()? }
+        else if args[0] == "sign" { sign(args.len() > 1 && args[1] == "--dev")? }
+        else if args[0] == "robolectric" { robolectric(if args.len() > 1 { args[1] } else { "" })? }
+        else {
+            complain(USAGE)
+            return 2
+        }
+        0
+    } catch { Failed { .. } => 1 }
+}

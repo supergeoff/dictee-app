@@ -1,0 +1,482 @@
+/// Java from Blood. A member is named by its class and its descriptor in one text, as
+/// `android/content/Context.getPackageName()Ljava/lang/String;`, and a constructor as `android/os/Bundle()`.
+namespace droid
+
+/// A reference to a Java object. One given by a call lives until the end of the [scoped] block around it; one
+/// given by [keep] lives until [release].
+@derive(Copy, Eq)
+pub struct Obj { priv raw: u64 }
+pub const NULL: Obj = Obj { raw: 0 }
+pub fn Obj.is_null(o: Obj) -> bool { o.raw == 0 }
+/// For the exported functions, which receive a reference as a number.
+pub fn Obj.from_raw(raw: u64) -> Obj { Obj { raw } }
+pub fn Obj.raw(o: Obj) -> u64 { o.raw }
+
+pub enum Arg {
+    Int { v: i32 }
+    Long { v: i64 }
+    Bool { v: bool }
+    Float { v: f32 }
+    Obj { o: Obj }
+    Text { s: str }
+    /// A `null` when absent.
+    MaybeText { s: Option<str> }
+    Bytes { b: Vec<u8> }
+}
+
+/// What a Java method gives back.
+@derive(Copy)
+pub enum Val { None, Int { v: i32 }, Long { v: i64 }, Bool { v: bool }, Float { v: f32 }, Obj { o: Obj } }
+
+/// A Java exception: the name of its class, as `java.lang.SecurityException`, and what `getMessage` gives. `root` is
+/// the reason of the exception that it wraps, when its class only wraps another one. `mark` tells this very exception from
+/// another one of its class, for [uncaught].
+@derive(Eq, Show)
+pub struct Thrown { pub class: str, pub message: Option<str> = .None, pub root: Option<str> = .None, pub mark: i32 = 0 }
+
+/// What the calls need, read once when the process starts: the functions of the VM, the class loader and the
+/// `Application`. `last` is a `ThreadLocal`: the last exception of each thread, for [died].
+@derive(Copy)
+pub struct Context { priv table: jni.Table, priv loader: Obj, pub app: Obj, priv last: Obj }
+
+pub shareable service Java {
+    fn call(target: Obj, member: str, args: Vec<Arg>) -> Val fails { Thrown };
+    /// The method of the class named, even when the object overrides it: `super.member(args)`.
+    fn parent(target: Obj, member: str, args: Vec<Arg>) fails { Thrown };
+    fn static_call(member: str, args: Vec<Arg>) -> Val fails { Thrown };
+    fn make(constructor: str, args: Vec<Arg>) -> Obj fails { Thrown };
+    fn static_field(member: str) -> Val fails { Thrown };
+    fn field(target: Obj, member: str) -> Val fails { Thrown };
+    fn set_static_long(member: str, value: i64) fails { Thrown };
+    fn set_int(target: Obj, member: str, value: i32) fails { Thrown };
+    /// The class itself, as `Foo.class`.
+    fn class(name: str) -> Obj fails { Thrown };
+    fn text(s: Obj) -> str;
+    fn bytes(array: Obj) -> Vec<u8>;
+    fn shorts(array: Obj) -> Vec<i16>;
+    fn ints(array: Obj) -> Vec<i32>;
+    fn items(array: Obj) -> Vec<Obj>;
+    fn new_shorts(data: [i16]) -> Obj;
+    /// An array of this class.
+    fn new_array(class: str, items: Vec<Obj>) -> Obj fails { Thrown };
+    fn keep(o: Obj) -> Obj;
+    fn release(o: Obj);
+    fn same(a: Obj, b: Obj) -> bool;
+    fn enter();
+    fn leave();
+    /// The `Application`.
+    fn app() -> Obj;
+    /// The last exception that a call of this thread met.
+    fn last() -> Obj;
+    /// Leaves an exception of this class for Java to throw once the native method returns.
+    fn raise(class: str, message: str) fails { Thrown };
+}
+
+/// The references made by one block.
+priv const FRAME: i32 = 32
+
+/// The Java of this process. Every operation finds the `JNIEnv` of its own thread.
+pub layer Java.Live(ctx: Context): Java needs { jni.JniCall } {
+    fn call(target: Obj, member: str, args: Vec<Arg>) -> Val fails { Thrown } {
+        let env = env(ctx)
+        let m = method(ctx, env, member, false)?
+        let v = values(env, args)
+        let o = jni.JObject.from_raw(target.raw)
+        let kind = member.byte((member.rfind(")") ?? 0) + 1)
+        let out: Val = try {
+            if kind == 'V' { jni.call_void_method_a(env, o, m.id, v)?; Val.None }
+            else if kind == 'I' { Val.Int { v: jni.call_int_method_a(env, o, m.id, v)? } }
+            else if kind == 'J' { Val.Long { v: jni.call_long_method_a(env, o, m.id, v)? } }
+            else if kind == 'Z' { Val.Bool { v: jni.call_boolean_method_a(env, o, m.id, v)? } }
+            else if kind == 'F' { Val.Float { v: jni.call_float_method_a(env, o, m.id, v)? } }
+            else { Val.Obj { o: Obj { raw: jni.call_object_method_a(env, o, m.id, v)?.raw() } } }
+        } catch { e => broke(env, e) }
+        thrown(ctx, env)?
+        out
+    }
+    fn parent(target: Obj, member: str, args: Vec<Arg>) fails { Thrown } {
+        let env = env(ctx)
+        let m = method(ctx, env, member, false)?
+        let v = values(env, args)
+        try { jni.call_parent_void_method_a(env, jni.JObject.from_raw(target.raw), m.class, m.id, v)? } catch { e => broke<()>(env, e) }
+        thrown(ctx, env)?
+    }
+    fn static_call(member: str, args: Vec<Arg>) -> Val fails { Thrown } {
+        let env = env(ctx)
+        let m = method(ctx, env, member, true)?
+        let v = values(env, args)
+        let kind = member.byte((member.rfind(")") ?? 0) + 1)
+        let out: Val = try {
+            if kind == 'V' { jni.call_static_void_method_a(env, m.class, m.id, v)?; Val.None }
+            else if kind == 'I' { Val.Int { v: jni.call_static_int_method_a(env, m.class, m.id, v)? } }
+            else if kind == 'J' { Val.Long { v: jni.call_static_long_method_a(env, m.class, m.id, v)? } }
+            else if kind == 'Z' { Val.Bool { v: jni.call_static_boolean_method_a(env, m.class, m.id, v)? } }
+            else { Val.Obj { o: Obj { raw: jni.call_static_object_method_a(env, m.class, m.id, v)?.raw() } } }
+        } catch { e => broke(env, e) }
+        thrown(ctx, env)?
+        out
+    }
+    fn make(constructor: str, args: Vec<Arg>) -> Obj fails { Thrown } {
+        let env = env(ctx)
+        let at = (constructor.find("(") ?? 0)
+        let class = class_of(ctx, env, constructor[0..at])?
+        let id = member_id(ctx, env, class, "<init>", "${constructor[at..]}V", .Method)?
+        let v = values(env, args)
+        let raw: u64 = try { jni.new_object_a(env, class, id, v)?.raw() } catch { e => {
+            // A constructor that throws gives no object: its exception is what matters.
+            thrown(ctx, env)?
+            broke(env, e)
+        } }
+        thrown(ctx, env)?
+        Obj { raw }
+    }
+    fn static_field(member: str) -> Val fails { Thrown } {
+        let env = env(ctx)
+        let (class_name, name, kind) = split(member)
+        let class = class_of(ctx, env, class_name)?
+        let id = jni.JFieldId.from_raw(member_id(ctx, env, class, name, kind, .StaticField)?.raw())
+        try {
+            if kind == "I" { Val.Int { v: jni.get_static_int_field(env, class, id)? } }
+            else if kind == "J" { Val.Long { v: jni.get_static_long_field(env, class, id)? } }
+            else { Val.Obj { o: Obj { raw: jni.get_static_object_field(env, class, id)?.raw() } } }
+        } catch { e => broke(env, e) }
+    }
+    fn field(target: Obj, member: str) -> Val fails { Thrown } {
+        let env = env(ctx)
+        let (class_name, name, kind) = split(member)
+        let class = class_of(ctx, env, class_name)?
+        let id = jni.JFieldId.from_raw(member_id(ctx, env, class, name, kind, .Field)?.raw())
+        let o = jni.JObject.from_raw(target.raw)
+        try {
+            if kind == "I" { Val.Int { v: jni.get_int_field(env, o, id)? } }
+            else if kind == "J" { Val.Long { v: jni.get_long_field(env, o, id)? } }
+            else if kind == "F" { Val.Float { v: jni.get_float_field(env, o, id)? } }
+            else { Val.Obj { o: Obj { raw: jni.get_object_field(env, o, id)?.raw() } } }
+        } catch { e => broke(env, e) }
+    }
+    fn set_static_long(member: str, value: i64) fails { Thrown } {
+        let env = env(ctx)
+        let (class_name, name, kind) = split(member)
+        let class = class_of(ctx, env, class_name)?
+        let id = jni.JFieldId.from_raw(member_id(ctx, env, class, name, kind, .StaticField)?.raw())
+        try { jni.set_static_long_field(env, class, id, value)? } catch { e => broke(env, e) }
+    }
+    fn set_int(target: Obj, member: str, value: i32) fails { Thrown } {
+        let env = env(ctx)
+        let (class_name, name, kind) = split(member)
+        let class = class_of(ctx, env, class_name)?
+        let id = jni.JFieldId.from_raw(member_id(ctx, env, class, name, kind, .Field)?.raw())
+        try { jni.set_int_field(env, jni.JObject.from_raw(target.raw), id, value)? } catch { e => broke(env, e) }
+    }
+    fn class(name: str) -> Obj fails { Thrown } { Obj { raw: class_of(ctx, env(ctx), name)?.raw() } }
+    fn text(s: Obj) -> str {
+        let env = env(ctx)
+        let units: Vec<u16> = try { jni.string_units(env, jni.JString.from_raw(s.raw))? } catch { e => broke(env, e) }
+        std.utf16.utf16_to_utf8_lossy(units)
+    }
+    fn bytes(array: Obj) -> Vec<u8> {
+        let env = env(ctx)
+        let a = jni.JByteArray.from_raw(array.raw)
+        try {
+            let out: Vec<u8> = Vec.filled(jni.get_array_length(env, a)?.to_u64(), 0)
+            jni.get_byte_array_region(env, a, 0, mut out)?
+            out
+        } catch { e => broke(env, e) }
+    }
+    fn shorts(array: Obj) -> Vec<i16> {
+        let env = env(ctx)
+        try { jni.short_array(env, jni.JObject.from_raw(array.raw))? } catch { e => broke(env, e) }
+    }
+    fn ints(array: Obj) -> Vec<i32> {
+        let env = env(ctx)
+        try { jni.int_array(env, jni.JObject.from_raw(array.raw))? } catch { e => broke(env, e) }
+    }
+    fn items(array: Obj) -> Vec<Obj> {
+        let env = env(ctx)
+        let a = jni.JObject.from_raw(array.raw)
+        let out: Vec<Obj> = []
+        try {
+            for i in 0..jni.array_len(env, a)? { out.push(Obj { raw: jni.get_object_array_element(env, a, i)?.raw() }) }
+        } catch { e => broke<()>(env, e) }
+        out
+    }
+    fn new_shorts(data: [i16]) -> Obj {
+        let env = env(ctx)
+        Obj { raw: try { jni.new_short_array(env, data)?.raw() } catch { e => broke(env, e) } }
+    }
+    fn new_array(class: str, items: Vec<Obj>) -> Obj fails { Thrown } {
+        let env = env(ctx)
+        let c = class_of(ctx, env, class)?
+        let raw: u64 = try {
+            let a = jni.new_object_array(env, items.len().to_i32(), c, jni.JObject.null())?
+            for i in 0..items.len() { jni.set_object_array_element(env, a, i.to_i32(), jni.JObject.from_raw(items[i].raw))? }
+            a.raw()
+        } catch { e => broke(env, e) }
+        Obj { raw }
+    }
+    fn keep(o: Obj) -> Obj {
+        let env = env(ctx)
+        Obj { raw: try { jni.new_global_ref(env, jni.JObject.from_raw(o.raw))?.into_raw() } catch { e => broke(env, e) } }
+    }
+    fn release(o: Obj) {
+        let env = env(ctx)
+        try { jni.delete_global_ref(env, jni.GlobalRef.from_raw(o.raw))? } catch { e => broke<()>(env, e) }
+    }
+    fn same(a: Obj, b: Obj) -> bool {
+        let env = env(ctx)
+        try { jni.is_same_object(env, jni.JObject.from_raw(a.raw), jni.JObject.from_raw(b.raw))? } catch { e => broke(env, e) }
+    }
+    fn enter() {
+        let env = env(ctx)
+        try { jni.push_local_frame(env, FRAME)? } catch { e => broke<()>(env, e) }
+    }
+    fn leave() {
+        let env = env(ctx)
+        try { let _ = jni.pop_local_frame(env, jni.JObject.null())? } catch { e => broke<()>(env, e) }
+    }
+    fn app() -> Obj { ctx.app }
+    fn last() -> Obj {
+        let env = env(ctx)
+        try {
+            let get = jni.get_method_id(env, jni.find_class(env, "java/lang/ThreadLocal")?, "get", "()Ljava/lang/Object;")?
+            Obj { raw: jni.call_object_method_a(env, jni.JObject.from_raw(ctx.last.raw), get, [])?.raw() }
+        } catch { e => broke(env, e) }
+    }
+    fn raise(class: str, message: str) fails { Thrown } {
+        let env = env(ctx)
+        let kind = class_of(ctx, env, class)?
+        let id = member_id(ctx, env, kind, "<init>", "(Ljava/lang/String;)V", .Method)?
+        let text = [new_text(env, message)]
+        try { jni.throw_object(env, jni.new_object_a(env, kind, id, text)?)? } catch { e => broke(env, e) }
+    }
+}
+
+/// For the first function that Java calls: the VM, and the class loader of the application.
+pub fn Context.read(env: u64, app: u64) -> Context needs { std.Unsafe, jni.JniCall } {
+    try { read_context(env, app)? } catch { e => lost(e) }
+}
+priv fn read_context(env: u64, app: u64) -> Context needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let table = jni.Table.read(env)?.detaching()?
+    let (loader, kept, last) = {
+        let e = jni.JniEnv.from_raw(env, table)
+        let object = jni.JObject.from_raw(app)
+        let class = jni.get_object_class(e, object)?
+        let meta = jni.find_class(e, "java/lang/Class")?
+        let get = jni.get_method_id(e, meta, "getClassLoader", "()Ljava/lang/ClassLoader;")?
+        let loader = jni.call_object_method_a(e, class.as_object(), get, [])?
+        let local = jni.find_class(e, "java/lang/ThreadLocal")?
+        let last = jni.new_object_a(e, local, jni.get_method_id(e, local, "<init>", "()V")?, [])?
+        (jni.new_global_ref(e, loader)?.into_raw(), jni.new_global_ref(e, object)?.into_raw(), jni.new_global_ref(e, last)?.into_raw())
+    }
+    Context { table, loader: Obj { raw: loader }, app: Obj { raw: kept }, last: Obj { raw: last } }
+}
+/// A public static `long` of the class `App`, from a function that Java calls. Zero before it is set.
+pub fn static_long(env: u64, name: str) -> u64 needs { std.Unsafe, jni.JniCall } {
+    try { read_static_long(env, name)? } catch { e => lost(e) }
+}
+priv fn read_static_long(env: u64, name: str) -> u64 needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let table = jni.Table.read(env)?
+    let e = jni.JniEnv.from_raw(env, table)
+    let class = jni.find_class(e, "top/supergeoff/dictee/App")?
+    jni.get_static_long_field(e, class, jni.JFieldId.from_raw(jni.get_static_field_id(e, class, name, "J")?.raw()))?.to_u64()
+}
+
+priv fn env(ctx: Context) -> jni.JniEnv from ctx needs { jni.JniCall } {
+    try { jni.env_of(ctx.table)? } catch { e => lost(e) }
+}
+/// Fails with the exception that Java left, and clears it.
+priv fn thrown(ctx: Context, env: jni.JniEnv) needs { jni.JniCall } fails { Thrown } {
+    let out: Thrown = try {
+        if !jni.exception_check(env)? { return }
+        let e = jni.exception_occurred(env)?
+        jni.exception_clear(env)?
+        let set = jni.get_method_id(env, jni.find_class(env, "java/lang/ThreadLocal")?, "set", "(Ljava/lang/Object;)V")?
+        jni.call_void_method_a(env, jni.JObject.from_raw(ctx.last.raw), set, [jni.JValue.from_obj(e)])?
+        let found = described(env, e)?
+        let inner = unwrapped(env, e)?
+        if !jni.is_same_object(env, e, inner)? { found.root = .Some(described(env, inner)?.reason()) }
+        let system = jni.find_class(env, "java/lang/System")?
+        let hash = jni.get_static_method_id(env, system, "identityHashCode", "(Ljava/lang/Object;)I")?
+        found.mark = jni.call_static_int_method_a(env, system, hash, [jni.JValue.from_obj(e)])?
+        found
+    } catch { e => broke(env, e) }
+    fail out
+}
+priv fn described(env: jni.JniEnv, e: jni.JObject) -> Thrown needs { jni.JniCall } fails { jni.JniError } {
+    let kind = jni.get_object_class(env, e)?
+    let meta = jni.find_class(env, "java/lang/Class")?
+    let name = called_text(env, kind.as_object(), jni.get_method_id(env, meta, "getName", "()Ljava/lang/String;")?)?
+    let message = called_text(env, e, jni.get_method_id(env, kind, "getMessage", "()Ljava/lang/String;")?)?
+    Thrown { class: name ?? "java.lang.Throwable", message }
+}
+
+/// The classes whose exceptions hide the real one, and how many of them are opened.
+priv const WRAPPERS: [str; 4] = [
+    "java/lang/ExceptionInInitializerError", "java/lang/reflect/InvocationTargetException",
+    "java/lang/NoClassDefFoundError", "java/lang/ClassNotFoundException",
+]
+priv const DEEPEST: u32 = 6
+
+priv fn unwrapped(env: jni.JniEnv, e: jni.JObject) -> jni.JObject needs { jni.JniCall } fails { jni.JniError } {
+    let get = jni.get_method_id(env, jni.find_class(env, "java/lang/Throwable")?, "getCause", "()Ljava/lang/Throwable;")?
+    let at = e
+    for _ in 0..DEEPEST {
+        let wraps = false
+        for name in WRAPPERS { if jni.is_instance_of(env, at, jni.find_class(env, name)?)? { wraps = true } }
+        if !wraps { return at }
+        let cause = jni.call_object_method_a(env, at, get, [])?
+        if cause.is_null() { return at }
+        at = cause
+    }
+    at
+}
+/// The text a method gives; nothing for a `null` or a method that throws.
+priv fn called_text(env: jni.JniEnv, target: jni.JObject, get: jni.JMethodId) -> Option<str> needs { jni.JniCall } fails { jni.JniError } {
+    let s = jni.call_object_method_a(env, target, get, [])?
+    if jni.exception_check(env)? {
+        jni.exception_clear(env)?
+        return .None
+    }
+    if s.is_null() { return .None }
+    .Some(std.utf16.utf16_to_utf8_lossy(jni.string_units(env, jni.JString.from_raw(s.raw()))?))
+}
+
+@derive(Copy)
+priv struct Found { class: jni.JClass, id: jni.JMethodId }
+@derive(Copy)
+priv enum MemberKind { Method, StaticMethod, Field, StaticField }
+
+/// The loader of the app finds its own classes and those of Android, on every thread.
+priv fn class_of(ctx: Context, env: jni.JniEnv, name: str) -> jni.JClass needs { jni.JniCall } fails { Thrown } {
+    let raw: u64 = try {
+        let meta = jni.find_class(env, "java/lang/ClassLoader")?
+        let load = jni.get_method_id(env, meta, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")?
+        let dotted = jni.new_string_utf(env, name.replace("/", "."))?
+        jni.call_object_method_a(env, jni.JObject.from_raw(ctx.loader.raw), load, [jni.JValue.from_obj(dotted.as_object())])?.raw()
+    } catch { e => broke(env, e) }
+    thrown(ctx, env)?
+    jni.JClass.from_raw(raw)
+}
+priv fn member_id(ctx: Context, env: jni.JniEnv, class: jni.JClass, name: str, descriptor: str, kind: MemberKind) -> jni.JMethodId needs { jni.JniCall } fails { Thrown } {
+    let raw: u64 = try {
+        match kind {
+            .Method => jni.get_method_id(env, class, name, descriptor)?.raw()
+            .StaticMethod => jni.get_static_method_id(env, class, name, descriptor)?.raw()
+            .Field => jni.get_field_id(env, class, name, descriptor)?.raw()
+            .StaticField => jni.get_static_field_id(env, class, name, descriptor)?.raw()
+        }
+    } catch { e => {
+        thrown(ctx, env)?
+        broke(env, e)
+    } }
+    thrown(ctx, env)?
+    jni.JMethodId.from_raw(raw)
+}
+priv fn method(ctx: Context, env: jni.JniEnv, member: str, fixed: bool) -> Found needs { jni.JniCall } fails { Thrown } {
+    let open = (member.find("(") ?? 0)
+    let dot = (member[0..open].rfind(".") ?? 0)
+    let class = class_of(ctx, env, member[0..dot])?
+    let id = member_id(ctx, env, class, member[dot + 1..open], member[open..], if fixed { .StaticMethod } else { .Method })?
+    Found { class, id }
+}
+/// `a/B.name:I`, a field.
+priv fn split(member: str) -> (str, str, str) {
+    let colon = (member.find(":") ?? 0)
+    let dot = (member[0..colon].rfind(".") ?? 0)
+    (member[0..dot].clone(), member[dot + 1..colon].clone(), member[colon + 1..].clone())
+}
+
+priv fn values(env: jni.JniEnv, args: Vec<Arg>) -> Vec<jni.JValue> needs { jni.JniCall } {
+    let out: Vec<jni.JValue> = []
+    for a in args {
+        out.push(match a {
+            .Int { v } => jni.JValue.from_i32(v)
+            .Long { v } => jni.JValue.from_i64(v)
+            .Bool { v } => jni.JValue.from_bool(v)
+            .Float { v } => jni.JValue.from_f32(v)
+            .Obj { o } => jni.JValue.from_obj(jni.JObject.from_raw(o.raw))
+            .Text { s } => new_text(env, s)
+            .MaybeText { s } => if s is .Some(t) { new_text(env, t) } else { jni.JValue.null() }
+            .Bytes { b } => try {
+                let array = jni.new_byte_array(env, b.len().to_i32())?
+                jni.set_byte_array_region(env, array, 0, b)?
+                jni.JValue.from_obj(array.as_object())
+            } catch { e => broke(env, e) }
+        })
+    }
+    out
+}
+priv fn new_text(env: jni.JniEnv, s: str) -> jni.JValue needs { jni.JniCall } {
+    try { jni.JValue.from_obj(jni.new_string(env, std.utf16.utf8_to_utf16(s))?.as_object()) } catch { e => broke(env, e) }
+}
+
+/// The status of a process that Java ends for an exception that nobody catches.
+priv const EXIT: i32 = 10
+
+/// Writes to the log of Android. A log that throws ends the process.
+pub fn log_error(what: str) needs { Java } {
+    try { let _ = Java.static_call("android/util/Log.e(Ljava/lang/String;Ljava/lang/String;)I", [.Text { s: "DICTEE" }, .Text { s: what.clone() }])? } catch { Thrown {} => dead<()>() }
+}
+
+/// For an exception in what runs in the engine: its class goes to the log, and the engine goes on.
+pub fn logged(e: Thrown) needs { Java } { log_error(e.class) }
+
+/// Gives the Java exception to what Android does of one that nobody catches: the stack in its log, the message on the
+/// screen, and the end of the process. Without a handler, or the exception, the log gets what is known.
+pub fn uncaught(e: Thrown) needs { Java } fails { Thrown } {
+    let last = Java.last()
+    let same = !last.is_null() && Java.static_call("java/lang/System.identityHashCode(Ljava/lang/Object;)I", [.Obj { o: last }])?.as_int() == e.mark
+    if !same {
+        log_error("${e.class}: ${e.message ?? ""}")
+        return
+    }
+    let handler = Java.static_call("java/lang/Thread.getDefaultUncaughtExceptionHandler()Ljava/lang/Thread$$UncaughtExceptionHandler;", [])?.as_obj()
+    if handler.is_null() {
+        unit(last, "java/lang/Throwable.printStackTrace()V", [])?
+        return
+    }
+    let thread = Java.static_call("java/lang/Thread.currentThread()Ljava/lang/Thread;", [])?
+    unit(handler, "java/lang/Thread$$UncaughtExceptionHandler.uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V", [.Obj { o: thread.as_obj() }, .Obj { o: last }])?
+}
+
+/// For an exception of what never throws: it ends the process, as one that nobody catches does.
+pub fn died<T>(e: Thrown) -> T needs { Java } {
+    log_error(e.class)
+    try { uncaught(e)? } catch { other => log_error(other.class) }
+    try {
+        let _ = Java.static_call("java/lang/System.exit(I)V", [.Int { v: EXIT }])?
+    } catch { Thrown {} => dead<()>() }
+    dead()
+}
+
+/// A call that JNI could not even make is a mistake of this package: it ends the process. A trap alone would
+/// only make the exported function return zero. What Java says of it goes to the log.
+priv fn broke<T>(env: jni.JniEnv, _e: jni.JniError) -> T needs { jni.JniCall } {
+    try {
+        if jni.exception_check(env)? {
+            let t = jni.exception_occurred(env)?
+            jni.exception_clear(env)?
+            let c = jni.get_object_class(env, t)?
+            jni.call_void_method_a(env, t, jni.get_method_id(env, c, "printStackTrace", "()V")?, [])?
+        }
+        let system = jni.find_class(env, "java/lang/System")?
+        let exit = jni.get_static_method_id(env, system, "exit", "(I)V")?
+        jni.call_static_void_method_a(env, system, exit, [jni.JValue.from_i32(EXIT)])?
+    } catch { e => lost<()>(e) }
+    dead()
+}
+
+/// A JNI failure with no `JNIEnv` to end the process with, or during `System.exit` itself.
+priv fn lost<T>(_e: jni.JniError) -> T { dead() }
+
+/// Only a trap is left without a `JNIEnv`, or once `System.exit` itself failed.
+priv fn dead<T>() -> T {
+    assert false
+    dead<T>()
+}
+
+/// What is written of an exception: its message, or else the simple name of its class.
+pub fn Thrown.reason(e: Thrown) -> str { if e.message is .Some(m) { m.clone() } else { simple_name(e.class) } }
+
+/// The same of the exception that this one wraps, for what is opened before it is written.
+pub fn Thrown.root_reason(e: Thrown) -> str { if e.root is .Some(r) { r.clone() } else { e.reason() } }

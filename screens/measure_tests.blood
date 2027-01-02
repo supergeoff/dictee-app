@@ -1,0 +1,148 @@
+/// The gaps and sizes of every page, at 411 dp.
+namespace screens
+
+priv fn at(s: screens.Screen, name: str) -> ui.engine.A11yNode { nodes_of(s, name)[0u64] }
+priv fn bottom(n: ui.engine.A11yNode) -> f32 { n.y + n.h }
+
+priv fn alike(a: simd<f16, 4>, b: simd<f16, 4>) -> bool {
+    let x = std.simd.f16x4.to_array(a)
+    let y = std.simd.f16x4.to_array(b)
+    for i in 0..4u64 { if x[i].to_f32() != y[i].to_f32() { return false } }
+    true
+}
+
+/// How many quads have this size and this colour.
+fn fills(s: screens.Screen, w: f32, h: f32, ink: u32) -> u64 {
+    let c = screens.color(ink)
+    let probe = ui.engine.quad(ui.Rect.zero(), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, c, c, 0.0, 0.0, 0.0, 1.0)
+    let out: u64 = 0
+    for q in s.surface.inner.shell.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if near(r[2u64], w) && near(r[3u64], h) && alike(q.fill, probe.fill) { out += 1 }
+    }
+    out
+}
+
+test "the glossary keeps 16 dp between its button and its count when it is empty, 8 around its terms otherwise" {
+    provide { ui.WindowHost } {
+        let m = configured()
+        m.local.transcription_settings.glossary = ""
+        let s = on_page(m.clone(), ["Transcription"])
+        let count = at(s, "0 / 500 lignes · 0 / 20 000 caractères")
+        // The button is 44 dp in a target of 48, which takes its room.
+        assert near(count.y - (at(s, "Ajouter").y + at(s, "Ajouter").h / 2.0), 24.0 + 16.0)
+
+        m.local.transcription_settings.glossary = "Alpha\nBêta"
+        let s = on_page(m, ["Transcription"])
+        let first = at(s, "Retirer Alpha")
+        let second = at(s, "Retirer Bêta")
+        assert near(first.y - (at(s, "Ajouter").y + at(s, "Ajouter").h / 2.0), 24.0 + 8.0)
+        assert near(at(s, "2 / 500 lignes · 10 / 20 000 caractères").y, bottom(first) + 8.0)
+        // A target of 48 dp, 8 to the next term and 12 to its word.
+        let k = screens.Kit.new(false)
+        let word = s.surface.inner.window.slab.v.measure_text("Bêta", k.font(BODY_SM))
+        assert std.f32.abs(second.x - (first.x + first.w) - 20.0 - word) < 0.5
+    }
+}
+
+test "what a page holds alone stands in its middle: the wait, the failure, the empty list" {
+    provide { ui.WindowHost } {
+        let wait = tall(screens.Model { dark: false, initialized: false })
+        let spinner = at(wait, "En cours")
+        let said = at(wait, "Chargement des données locales…")
+        let height = wait.surface.inner.window.slab.laid.target[0u64].h
+        assert near(spinner.h, 40.0) && near(said.y - bottom(spinner), 16.0)
+        assert near(spinner.y - STATUS_BAR, height - NAVIGATION_BAR - bottom(said)) && near(spinner.x + 20.0, 200.0)
+
+        let failed = tall(screens.Model { dark: false, initialization_error: .Some("lecture refusée") })
+        let title = at(failed, "Impossible de charger les données locales")
+        assert std.f32.abs(title.y - STATUS_BAR - (height - NAVIGATION_BAR - bottom(at(failed, "Réessayer")))) < 4.1
+
+        let m = full()
+        m.recordings = []
+        let empty = tall(with_rows(move m))
+        let nothing = nodes_of(empty, "Aucun enregistrement sur le boîtier.")
+        assert nothing.len() == 1u64 && nothing[0u64].y > height / 2.0 - 100.0 && nothing[0u64].y < height / 2.0 + 100.0
+    }
+}
+
+test "Relancer is touched on 48 dp, its line drawn under its text" {
+    provide { ui.WindowHost } {
+        let s = tall(searching(screens.BoxSearch { phase: .Done }))
+        let k = screens.Kit.new(false)
+        let link = at(s, "Relancer")
+        assert near(link.h, TOUCH)
+        // Drawn over the box of the text.
+        assert fills(s, link.w, k.font(LABEL).size_pt / 18.0, k.t.text) == 1u64
+    }
+}
+
+test "the snackbar is the one of Material: its colours, light and dark, 14 dp letters on lines of 20" {
+    provide { ui.WindowHost } {
+        for (dark, ground, ink) in [(false, 0xFF322F35u32, 0xFFF5EFF7u32), (true, 0xFFE6E0E9u32, 0xFF322F35u32)] {
+            let m = notice_model()
+            m.dark = dark
+            let s = tall(move m)
+            assert fills(s, 376.0, 48.0, ground) == 1u64
+            let k = screens.kit(s.shown)
+            assert k.t.on_notice == ink && near(k.font(SNACKBAR).size_pt, 14.0) && near(k.font(SNACKBAR).line_height, 20.0)
+            // The font of the phone: a face to which the page binds no font.
+            assert k.font(SNACKBAR).face == SYSTEM_FACE && k.font(BODY).face != SYSTEM_FACE
+            for f in FACES { assert f.face != SYSTEM_FACE }
+        }
+    }
+}
+
+test "the handle of a sheet is opaque, 48 dp high to the touch, and closes it as its veil does" {
+    provide { ui.WindowHost } {
+        let s = tall(searching(screens.BoxSearch { phase: .Done }))
+        let k = screens.Kit.new(false)
+        let grip = at(s, "Poignée de déplacement")
+        assert near(grip.w, 36.0) && near(grip.h, 48.0) && fills(s, 36.0, 4.0, k.t.text_secondary) == 1u64
+        assert near(at(s, "Fermer la feuille").w, 400.0)
+        let _ = taken(mut s)
+        press(mut s, "Poignée de déplacement", 20u64 * SEC)
+        assert taken(mut s).len() == 1u64
+    }
+}
+
+test "the editor of the prompt is as high as its words need, wrapped between them" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Synthèse", "Prompt et format"])
+        let font = screens.Kit.new(false).font(BODY)
+        let one = s.surface.inner.window.slab.v.measure_text("mot", font)
+        // Two words of three fit: two lines, where the sum of the widths would say less.
+        let room = one * 2.9
+        assert line_count(mut s.surface.inner.window.slab.v, "mot mot mot", font, room) == 2u64
+        assert line_count(mut s.surface.inner.window.slab.v, "mot\n\nmot", font, room) == 3u64
+        assert line_count(mut s.surface.inner.window.slab.v, "motmotmotmot", font, room) == 2u64
+    }
+}
+
+test "the hint of a speaker that does not fit wraps in its field, 60,6 dp high" {
+    provide { ui.WindowHost } {
+        let m = sheet_model()
+        let v = spoken()
+        v.transcript = .Read { cues: [cue(0, "Bonjour.", "Speaker 10")], speakers: [model.SpeakerLabel { current: "Speaker 10", original: .None }],
+            first_cue_ms: [(model.SpeakerLabel { current: "Speaker 10", original: .None }, 0i64)] }
+        let s = open_sheet(move m, v)
+        press(mut s, "Transcription", T)
+        press(mut s, "Speaker 10 ✎", T + SEC)
+        settle(mut s, T + SEC)
+        let frame = at(s, "Nom de Speaker 10")
+        let k = screens.Kit.new(false)
+        assert near(frame.h, 60.5) && near(frame.h, 20.0 + k.line_box(BODY) + k.font(BODY).line_height)
+        assert says(s, "(laisser Speaker 10)")
+    }
+}
+
+test "the menu of a recording stays 48 dp from the top of the window" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), ready_view())
+        press(mut s, "Plus d'actions", T)
+        settle(mut s, T)
+        let first = at(s, "Refaire le VTT et le MD").y
+        // Its frame is 8 dp above its first line.
+        assert first >= 56.0 - 0.1
+    }
+}

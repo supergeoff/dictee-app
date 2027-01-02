@@ -1,0 +1,284 @@
+namespace records
+
+shareable service ViewFake {
+    fn shown() -> Vec<bool>;
+}
+
+layer RefreshView.Seen: RefreshView, ViewFake {
+    let changes: std.sync.Shared<std.sync.Mutex<Vec<bool>>> = std.sync.Shared.new_mutex<Vec<bool>>([])
+
+    fn refreshing(on: bool) { std.sync.Shared.with_mutex(changes, { mut c => c.push(on) }) }
+
+    fn shown() -> Vec<bool> { std.sync.Shared.with_mutex(changes, { mut c => c.clone() }) }
+}
+
+test "one refresh at a time, told at its start and its end even on failure" {
+    provide { RefreshView.Seen, std.tasks.PoolTasks } {
+        let c = RefreshCoordinator.new()
+        defer c.release()
+        assert c.try_start() && !c.try_start()
+        let reads: u64 = 0
+        let _ = c.run(false, { => reads += 1 })?
+        assert reads == 0
+        c.finish()?
+        let again = try c.finish()
+        assert again is .Err(e) && e.message == "Aucune actualisation en cours"
+        let done = c.run(false, { => Result<(), model.Failed>.Err(model.Failed { why: .Other, message: "refus" }) })?
+        assert done is .Some(r) && r is .Err(e) && e.message == "refus"
+        let _ = c.run(true, { => reads += 1 })?
+        assert reads == 1
+        assert ViewFake.shown() == [true, false, true, false, true, false]
+    }
+}
+
+// The waiter starts while the slot is taken; a sibling ends the round or cancels the wait.
+priv fn rf_wait(c: RefreshCoordinator, cancel: bool) -> u64 needs { RefreshView, std.tasks.Tasks } {
+    let reads = std.sync.Atomic.new(0u64)
+    let _ = c.try_start()
+    let handles = std.sync.Channel<RefreshCoordinator>.new(1)
+    scope {
+        let token = std.tasks.scope_token()
+        match move handles.send(c.share()) {
+            .Ok(_) => {}
+            .Err(lost) => match move lost {
+                .Full { item } => item.release()
+                .Closed { item } => item.release()
+            }
+        }
+        let waiter = fork { rf_waiter(handles, reads) }
+        rf_nap(60_000_000)
+        assert reads.load(std.sync.Ordering.SeqCst) == 0
+        if cancel { token.cancel() } else { let _ = try c.finish() }
+        std.tasks.Task.join_ok(move waiter)
+    }
+    std.sync.Channel.close_drain(move handles, { move h => h.release() })
+    reads.load(std.sync.Ordering.SeqCst)
+}
+
+priv fn rf_waiter(handles: std.sync.Channel<RefreshCoordinator>, reads: std.sync.Atomic<u64>)
+needs { RefreshView, std.tasks.Tasks } {
+    let .Ok(c) = handles.try_recv() else { return }
+    let _done = try {
+        let _ = c.run(true, { => let _ = reads.fetch_add(1, std.sync.Ordering.SeqCst) })?
+    }
+    c.release()
+}
+
+test "a waiting call runs after the current refresh; a cancelled wait blocks nothing" {
+    provide { RefreshView.Seen, std.tasks.PoolTasks } {
+        let c = RefreshCoordinator.new()
+        defer c.release()
+        assert rf_wait(c, false) == 1
+        assert rf_wait(c, true) == 0
+        c.finish()?
+        assert c.try_start()
+    }
+}
+
+test "the foreground is checked when asked and again when the slot comes" {
+    provide { RefreshView.Seen, std.tasks.PoolTasks } {
+        let c = RefreshCoordinator.new()
+        defer c.release()
+        let reads: u64 = 0
+        let checks: u64 = 0
+        refresh_when_foreground(c, { => false }, { =>
+            reads += 1
+            Result<(), model.Failed>.Ok(())
+        })?
+        assert ViewFake.shown().is_empty()
+        refresh_when_foreground(c, { =>
+            checks += 1
+            checks == 1
+        }, { =>
+            reads += 1
+            Result<(), model.Failed>.Ok(())
+        })?
+        assert reads == 0 && checks == 2
+        let waited = std.sync.Atomic.new(0u64)
+        refresh_after_initialization_retry(c, { =>
+            let _ = waited.fetch_add(1, std.sync.Ordering.SeqCst)
+            Result<(), model.Failed>.Ok(())
+        }, { => waited.load(std.sync.Ordering.SeqCst) == 1 }, { =>
+            reads += 1
+            Result<(), model.Failed>.Ok(())
+        })?
+        assert reads == 1
+    }
+}
+
+test "the gate serves in turn, abandons a reading in the background and closes only there" {
+    provide { std.tasks.PoolTasks } {
+        let gate = ForegroundBoxGate.new()
+        defer gate.release()
+        let closed: u64 = 0
+        assert gate.with_foreground<u64>({ => 1 })?.is_none()
+        gate.on_foreground()
+        assert gate.with_foreground<u64>({ => 1 })? == .Some(1)
+        gate.close_if_background({ => closed += 1 })?
+        assert closed == 0
+        gate.on_background()
+        gate.close_if_background({ => closed += 1 })?
+        assert closed == 1
+    }
+}
+
+// The reading waits behind a held turn, and the application leaves the foreground meanwhile.
+priv fn rf_queued(gate: ForegroundBoxGate) -> u64 needs { std.tasks.Tasks } {
+    let reads = std.sync.Atomic.new(0u64)
+    let ticket = gate.join()
+    let handles = std.sync.Channel<ForegroundBoxGate>.new(1)
+    scope {
+        match move handles.send(gate.share()) {
+            .Ok(_) => {}
+            .Err(lost) => match move lost {
+                .Full { item } => item.release()
+                .Closed { item } => item.release()
+            }
+        }
+        let reader = fork { rf_reader(handles, reads) }
+        rf_nap(60_000_000)
+        assert reads.load(std.sync.Ordering.SeqCst) == 0
+        gate.on_background()
+        gate.leave(ticket)
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.close_drain(move handles, { move h => h.release() })
+    reads.load(std.sync.Ordering.SeqCst)
+}
+
+priv fn rf_reader(handles: std.sync.Channel<ForegroundBoxGate>, reads: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let .Ok(gate) = handles.try_recv() else { return }
+    let _done = try {
+        let _ = gate.with_foreground<()>({ => let _ = reads.fetch_add(1, std.sync.Ordering.SeqCst) })?
+    }
+    gate.release()
+}
+
+test "a queued reading checks the foreground once its turn comes" {
+    provide { std.tasks.PoolTasks } {
+        let gate = ForegroundBoxGate.new()
+        defer gate.release()
+        gate.on_foreground()
+        assert rf_queued(gate) == 0
+    }
+}
+
+@derive(Copy)
+priv struct Listed {
+    ok: bool
+    saved: u64
+}
+
+priv fn rf_list(gate: ForegroundBoxGate, address: Option<str>, skip: bool, fails_with: Option<model.Why>) -> Listed
+needs { std.tasks.Tasks } fails { model.Failed } {
+    let saved: u64 = 0
+    let ok = read_box_list_for_foreground(
+        gate,
+        { => address.clone() },
+        { => skip },
+        { _ =>
+            if fails_with is .Some(why) {
+                Result<Vec<model.Entry>, model.Failed>.Err(model.Failed { why, message: "hors de portée" })
+            } else {
+                .Ok([])
+            }
+        },
+        { _, _ => saved += 1 },
+    )?
+    Listed { ok, saved }
+}
+
+test "a list reading succeeds without reading, or keeps the old list on failure" {
+    provide { std.tasks.PoolTasks } {
+        let gate = ForegroundBoxGate.new()
+        defer gate.release()
+        let idle = rf_list(gate, .Some("A"), false, .None)?
+        assert idle.ok && idle.saved == 0
+        gate.on_foreground()
+        let missing = rf_list(gate, .None, false, .None)?
+        assert missing.ok && missing.saved == 0
+        let skipped = rf_list(gate, .Some("A"), true, .None)?
+        assert skipped.ok && skipped.saved == 0
+        let failed = rf_list(gate, .Some("A"), false, .Some(.Network))?
+        assert !failed.ok && failed.saved == 0
+        let read = rf_list(gate, .Some("A"), false, .None)?
+        assert read.ok && read.saved == 1
+        let cancelled = try rf_list(gate, .Some("A"), false, .Some(.Cancelled))
+        assert cancelled is .Err(e) && e.why == .Cancelled
+    }
+}
+
+test "the list is stored only for the same box" {
+    let local = model.LocalState { device_address: .Some("A") }
+    let entries: Vec<model.Entry> = [model.Entry { name: "20260101120000", size: 1 }]
+    store_box_list(mut local, "B", entries)
+    assert local.box_list.is_empty()
+    store_box_list(mut local, "A", entries)
+    assert local.box_list == entries
+}
+
+// A real wait: `fiber_sleep` returns at once in a native build.
+priv fn rf_nap(ns: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.Duration { ns })
+}
+
+test "a second finish fails, even when the round was ended during its own block" {
+    provide { RefreshView.Seen, std.tasks.PoolTasks } {
+        let c = RefreshCoordinator.new()
+        defer c.release()
+        let done = try rf_finish_inside(c)
+        assert done is .Err(e) && e.message == "Aucune actualisation en cours"
+        assert c.try_start()
+    }
+}
+
+priv fn rf_finish_inside(c: RefreshCoordinator) needs { RefreshView, std.tasks.Tasks } fails { model.Failed } {
+    let _ = c.run(false, { => let _ = try c.finish() })?
+}
+
+// Twenty readings at once; the first save is slow.
+priv fn rf_saves(gate: ForegroundBoxGate) -> u64 needs { std.tasks.Tasks } {
+    let reads = std.sync.Atomic.new(0u64)
+    let last = std.sync.Atomic.new(0u64)
+    let stale = std.sync.Atomic.new(0u64)
+    std.tasks.par_for([i for i in 0..20], { _ =>
+        let mine = std.sync.Atomic.new(0u64)
+        let _done = try read_box_list_for_foreground(
+            gate, { => .Some("A") }, { => false },
+            { _ =>
+                mine.store(reads.fetch_add(1, std.sync.Ordering.SeqCst) + 1, std.sync.Ordering.SeqCst)
+                Result<Vec<model.Entry>, model.Failed>.Ok([])
+            },
+            { _, _ =>
+                let n = mine.load(std.sync.Ordering.SeqCst)
+                if n == 1 { rf_nap(80_000_000) }
+                if last.load(std.sync.Ordering.SeqCst) > n {
+                    let _ = stale.fetch_add(1, std.sync.Ordering.SeqCst)
+                } else {
+                    last.store(n, std.sync.Ordering.SeqCst)
+                }
+            },
+        )
+    })
+    stale.load(std.sync.Ordering.SeqCst)
+}
+
+test "saves keep the order of the readings and do not hold the gate" {
+    provide { std.tasks.PoolTasks } {
+        let gate = ForegroundBoxGate.new()
+        defer gate.release()
+        gate.on_foreground()
+        assert rf_saves(gate) == 0
+        let closed = std.sync.Atomic.new(0u64)
+        let ok = read_box_list_for_foreground(
+            gate, { => .Some("A") }, { => false },
+            { _ => Result<Vec<model.Entry>, model.Failed>.Ok([]) },
+            { _, _ =>
+                gate.on_background()
+                let done = try gate.close_if_background({ => let _ = closed.fetch_add(1, std.sync.Ordering.SeqCst) })
+                if done.is_err() { let _ = closed.fetch_add(100, std.sync.Ordering.SeqCst) }
+            },
+        )?
+        assert ok && closed.load(std.sync.Ordering.SeqCst) == 1
+    }
+}

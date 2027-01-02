@@ -1,0 +1,309 @@
+/// The requests of processing: by hand, by the swipe, again, cancelled, renamed, and their follower.
+namespace app
+
+priv const CANCELLED_BY_DELETION: str = "Suppression en cours, traitement annulé."
+priv const NO_VTT: str = "Le VTT n'est pas disponible sur le téléphone."
+
+priv fn tell(core: app.Core, text: str) needs { model.Bell } {
+    core.live.update({ mut v => v.live.notice = .Some(text.clone()) })
+}
+
+priv fn recording_named(core: app.Core, name: str) -> Option<model.Recording> needs { app.BoxHost, model.Log, model.Now } {
+    for r in current_model(core).recordings {
+        if r.name == name { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// The swipe to the left. The jobs to run.
+pub fn process_one(core: app.Core, name: str) -> Vec<app.Job> needs { app.BoxHost, model.Log, model.Bell, model.Now } {
+    let .Some(r) = recording_named(core, name) else { return [] }
+    let busy = protected_now(core, core.repo.get()).contains(name)
+    match records.swipe_processing(r, busy, r.phone_files.vtt is .Some(_), r.phone_files.md is .Some(_)) {
+        .Recover => {
+            if core.live.with({ mut v => v.live.recovering }) {
+                tell(core, "Traitement en cours")
+                []
+            } else {
+                [app.Job.Core { job: .Recover { names: .Some([name.clone()]), process_after: true } }]
+            }
+        }
+        .Transcribe => [app.Job.Flow { job: .Transcribe { names: .Some([name.clone()]), request: .Missing, announce: false, resume: false } }]
+        .Done => { tell(core, "Déjà traité")
+            [] }
+        .Busy => { tell(core, "Traitement en cours")
+            [] }
+    }
+}
+
+/// `transcribe`. Counted as a work until the follower ends.
+pub fn transcribe(core: app.Core, flows: app.Flows, names: Option<Vec<str>>, request: model.RequestedWork, announce: bool,
+    resume: bool) needs { FlowMachine } fails { model.Failed } {
+    let .Some(admission) = core.deletion_guard.admit_processing(names.clone()) else {
+        say(core, CANCELLED_BY_DELETION)
+        return
+    }
+    defer core.deletion_guard.close(admission)
+    core.live.update({ mut v => v.works += 1 })
+    defer core.live.update({ mut v => v.works -= 1 })
+    try {
+        let local = core.repo.get()
+        let active: Vec<str> = [t.recording_name.clone() for t in local.transcription_tasks if !t.phase.is_terminal()]
+        let recordings = current_model(core).recordings
+        if request == .Missing || announce {
+            if work.synthesis_selection_message(recordings.view_of(), names, local.errors, active.view_of(), request)?
+                is .Some(text) { say(core, text) }
+        }
+        for event in work.request_journal_events(recordings.view_of(), names, local.errors, active.view_of(), request)? {
+            model.Log.add(event.source,
+                if event.name is .Some(n) { "$n : ${event.message}" } else { event.message.clone() })
+        }
+        if !flows.coordinator.start(names.clone(), request, resume)?.is_empty() { follow(core, flows)? }
+        else {
+            // Nothing started and a recording only waited for its MD: the synthesis is not set up.
+            let lines = work.unconfigured_synthesis_lines(recordings.view_of(), names, local.errors, active.view_of(), request)?
+            if !lines.is_empty() {
+                for line in lines { model.Log.add(.Llm, line) }
+                say(core, work.UNCONFIGURED_SYNTHESIS_TOAST)
+            }
+        }
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(if request == .RedoMd { model.Source.Llm } else { model.Source.Stt }, "demande : ${e.message}")
+            model.Log.error(.App, "transcription : ${e.message}")
+            say(core, e.message)
+        }
+    }
+}
+
+/// The intention is persisted before any call to the server.
+pub fn cancel_transcription(core: app.Core, flows: app.Flows, name: str)
+needs { FlowMachine } fails { model.Failed } {
+    let id: Option<str> = .None
+    for t in core.repo.get().transcription_tasks {
+        if t.recording_name == name && !t.phase.is_terminal() {
+            id = .Some(t.local_id.clone())
+            break
+        }
+    }
+    let .Some(local_id) = id else { return }
+    try {
+        flows.coordinator.request_cancel(local_id)?
+        flows.coordinator.retire_if_terminal(local_id)?
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(.App, "annulation de transcription : ${e.message}")
+            say(core, e.message)
+        }
+    }
+}
+
+/// Takes up the suspended synthesis with its frozen context.
+pub fn retry_synthesis(core: app.Core, flows: app.Flows, local_id: str) needs { FlowMachine } fails { model.Failed } {
+    core.live.update({ mut v => v.works += 1 })
+    defer core.live.update({ mut v => v.works -= 1 })
+    try {
+        flows.coordinator.retry_synthesis(local_id)?
+        follow(core, flows)?
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(.Llm, "reprise de synthèse : ${e.message}")
+            say(core, e.message)
+        }
+    }
+}
+
+/// Writes the names into the VTT once, then asks the MD again.
+pub fn rename_speakers(core: app.Core, flows: app.Flows, name: str, renames: Vec<work.SpeakerRename>)
+needs { FlowMachine } fails { model.Failed } {
+    core.live.update({ mut v => v.works += 1 })
+    defer core.live.update({ mut v => v.works -= 1 })
+    try {
+        let found = recording_named(core, name)
+        let folder = core.repo.get().phone_tree_uri
+        let .Some(r) = found else { return say(core, NO_VTT) }
+        let .Some(uri) = folder else { return say(core, NO_VTT) }
+        let .Some(vtt) = r.phone_files.vtt else { return say(core, NO_VTT) }
+        let result = flows.coordinator.rename_speakers(name, uri, vtt.file_name, renames.view_of())?
+        if result != .Done {
+            say(core, work.speaker_rename_message(result))
+        } else if r.phone_files.mp3.is_none() {
+            say(core, "VTT mis à jour. Le MD ne peut pas être refait sans le MP3 sur le téléphone.")
+        } else {
+            say(core, work.speaker_rename_message(result))
+            transcribe(core, flows, .Some([name.clone()]), .RedoMd, true, false)?
+        }
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(.App, "nommage de locuteur : ${e.message}")
+            say(core, e.message)
+        }
+    }
+}
+
+/// `stopInteractiveTranscription`: the periodic jobs stay.
+pub fn stop_following(core: app.Core) {
+    core.live.with({ mut v => if v.follower > v.follow_stopped { v.follow_stopped = v.follower } })
+}
+
+/// `requestAutomatic`: counts the work and starts its service before the caller goes on, as the end of a recovery may
+/// follow at once. In the background without a recovery, the periodic jobs do the work alone.
+fn request_following(core: app.Core) needs { app.Phone, model.Bell, work.Told } {
+    if !may_follow(core.gate.is_foreground(), core.live.with({ mut v => v.live.recovering })) { return }
+    core.live.update({ mut v => v.works += 1 })
+    start_work(core)
+    work.Told.launch()
+}
+
+/// The queue asks for the follower under the rule of `request_following`.
+pub layer work.Told.Following(move core: std.sync.Shared<std.sync.Mutex<app.Core>>): work.Told
+    needs { work.Told, app.Phone, model.Bell } {
+    defer drop_core(move core)
+
+    fn launch() {
+        let c = std.sync.Shared.with_mutex(core, { mut x => x.share() })
+        defer c.release()
+        request_following(c)
+    }
+    ..
+}
+
+/// The follower that `request_following` counted.
+pub fn requested_follow(core: app.Core, flows: app.Flows) needs { FlowMachine } fails { model.Failed } {
+    defer core.live.update({ mut v => v.works -= 1 })
+    follow(core, flows)?
+}
+
+@derive(Copy)
+priv enum FollowTurn { Run { me: u64 }, Join { other: u64 } }
+
+/// Follows the queue until it is empty, or waits for the follower that already does. A request made meanwhile is
+/// read again after the round, with the same exclusions. A stopped follower that still ends its round does
+/// not hold back a new one. The caller counts the work: this starts no service.
+pub fn follow(core: app.Core, flows: app.Flows) needs { FlowMachine } fails { model.Failed } {
+    let turn: FollowTurn = core.live.with({ mut v =>
+        v.follow_generation += 1
+        if v.follower > v.follow_stopped { return FollowTurn.Join { other: v.follower } }
+        v.followers += 1
+        v.follower = v.followers
+        FollowTurn.Run { me: v.follower }
+    })
+    match turn {
+        .Run { me } => follow_as(core, flows, me)?
+        .Join { other } => {
+            while core.live.with({ mut v => v.follower == other }) {
+                if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { fail model.Failed { why: .Cancelled, message: "" } }
+            }
+        }
+    }
+}
+
+priv fn follow_as(core: app.Core, flows: app.Flows, me: u64) needs { FlowMachine } fails { model.Failed } {
+    defer core.live.with({ mut v => if v.follower == me { v.follower = 0 } })
+    let excluded: Set<str> = Set.new()
+    loop {
+        let observed = core.live.with({ mut v => v.follow_generation })
+        // What breaks the follower is journalised: its failure is not that of the requests that wait for it.
+        let going = follow_round(core, flows, me, mut excluded) catch {
+            e => {
+                if e.why == .Cancelled { fail e.clone() }
+                model.Log.error(.App, e.message)
+                false
+            }
+        }
+        if !going { return }
+        let done = core.live.with({ mut v =>
+            if v.follow_generation != observed { return false }
+            if v.follower == me { v.follower = 0 }
+            true
+        })
+        if done { return }
+    }
+}
+
+/// False when the follower was stopped.
+priv fn follow_round(core: app.Core, flows: app.Flows, me: u64, mut excluded: Set<str>) -> bool
+needs { FlowMachine } fails { model.Failed } {
+    let skipped = excluded.clone()
+    let result: Result<work.InteractiveRun, model.Failed> = .Ok(.QueueEmpty)
+    let done = std.tasks.CancelSource.new()
+    let watched = core.live.lock()
+    scope {
+        let token = std.tasks.scope_token()
+        let ended = done.token()
+        let watcher = fork {
+            loop {
+                if ended.wait_timeout(50_000_000) { break }
+                if std.sync.Shared.with_mutex(watched, { mut v => v.follow_stopped >= me }) {
+                    token.cancel()
+                    break
+                }
+            }
+        }
+        result = try flows.coordinator.run_interactive(mut excluded, work.TRANSCRIPTION_TIMEOUT_MS,
+            { task, ms => try flows.coordinator.wait_for_change(task, ms, skipped.clone()) })
+        done.cancel()
+        std.tasks.Task.join_ok(move watcher)
+    }
+    done.close()
+    std.sync.Shared.release_mutex(move watched)
+    if core.live.with({ mut v => v.follow_stopped >= me }) { return false }
+    if result is .Err(e) { fail e.clone() }
+    true
+}
+
+/// Takes the follower up again after a start: an unfinished task and the foreground.
+pub fn resume_following(core: app.Core) needs { work.Told } {
+    let waiting = core.repo.get().transcription_tasks.any({ t => !t.phase.is_terminal() && !t.suspended })
+    if waiting && core.gate.is_foreground() { work.Told.launch() }
+}
+
+/// One by one, a failure not stopping the next.
+pub fn reconcile_requests(core: app.Core, flows: app.Flows)
+needs { work.QueueEnv } fails { model.Failed } {
+    core.automatic.reconcile(core.repo, { id => try {
+        let _ = flows.coordinator.start_automatic(id)?
+    } })?
+}
+
+priv fn drop_core(move core: std.sync.Shared<std.sync.Mutex<app.Core>>) {
+    std.sync.Shared.release_mutex_with(move core) { move c => c.release() }
+}
+
+priv fn drop_flows(move flows: std.sync.Shared<std.sync.Mutex<app.Flows>>) {
+    std.sync.Shared.release_mutex_with(move flows) { move f => f.release() }
+}
+
+/// The queue as the life cycle and the recovery use it.
+pub layer app.Processing.Live(move core: std.sync.Shared<std.sync.Mutex<app.Core>>,
+    move flows: std.sync.Shared<std.sync.Mutex<app.Flows>>): app.Processing needs { work.QueueEnv } {
+    defer drop_core(move core)
+    defer drop_flows(move flows)
+
+    fn reconcile_tasks() fails { model.Failed } {
+        let c = std.sync.Shared.with_mutex(core, { mut x => x.share() })
+        defer c.release()
+        loaded(c)?
+        let f = std.sync.Shared.with_mutex(flows, { mut x => x.share() })
+        defer f.release()
+        f.coordinator.reconcile()?
+    }
+    fn reconcile_automatic() fails { model.Failed } {
+        let c = std.sync.Shared.with_mutex(core, { mut x => x.share() })
+        defer c.release()
+        let f = std.sync.Shared.with_mutex(flows, { mut x => x.share() })
+        defer f.release()
+        loaded(c)?
+        reconcile_requests(c, f)?
+    }
+    fn resume_following() fails { model.Failed } {
+        let c = std.sync.Shared.with_mutex(core, { mut x => x.share() })
+        defer c.release()
+        loaded(c)?
+        resume_following(c)
+    }
+}

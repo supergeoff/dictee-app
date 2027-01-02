@@ -1,0 +1,322 @@
+namespace tools
+
+priv const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+
+/// Keeps each command, and answers it as `git`, `apksigner` and the others would. `broken` fails.
+priv layer Fake(ran: std.sync.Shared<std.sync.Mutex<Vec<str>>>, broken: str, dirty: str, certs: str): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = "${cmd.program} ${std.text.join(cmd.args, " ")}"
+        std.sync.Shared.with_mutex(ran, { mut all => all.push(line.clone()) })
+        let code: u8 = 0
+        let out = ""
+        if line.contains("status --porcelain") { out = dirty.clone() }
+        else if line.contains("status --short") { out = dirty.clone() }
+        else if line.contains("ls -1") { out = "34.0.0\n35.0.0\n36.0.0-rc1\n" }
+        else if line.contains("print-certs") { out = if certs.is_empty() { "Signer #1 certificate SHA-1 digest: $SHA\n" } else { certs.clone() } }
+        // The build writes the APK.
+        if line.ends_with("tools.main -- sign") && broken != "no apk" { std.sys.Fs.write(APK, std.bytes.of_str("apk"))? }
+        if !broken.is_empty() && line.contains(broken) { code = 1 }
+        std.sys.Output { status: .Code(code), stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv layer Vars(vars: Map<str, str>): std.sys.Env {
+    fn var(name: str) -> Option<str> { vars.lookup(name) }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+priv fn given() -> Map<str, str> {
+    let vars: Map<str, str> = Map.new()
+    for (name, value) in [("HOME", "/home"), ("ANDROID_HOME", "/sdk"), ("DICTEE_KEYSTORE", "key.p12"), ("DICTEE_KEYSTORE_PASSWORD", "secret"), ("DICTEE_KEY_ALIAS", "alias")] {
+        vars.insert(name.clone(), value.clone())
+    }
+    vars
+}
+
+/// The status, the commands, what the user read and the notes left in `build/release/`.
+priv struct Outcome { status: u8, ran: Vec<str>, said: str, notes: str }
+
+priv fn played(words: Vec<str>, move vars: Map<str, str>, broken: str = "", dirty: str = "", version: str = "1.2.3", certs: str = "") -> Outcome needs { Machine } {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    let status: u8 = 255
+    let notes = ""
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("app")?
+            std.sys.Fs.make_dir_all("build")?
+            std.sys.Fs.write("app/AndroidManifest.xml", std.bytes.of_str("<manifest android:versionName=\"$version\">"))?
+            std.sys.Fs.write("key.p12", [])?
+        } catch { std.sys.IoError {} => assert false }
+        provide { std.sys.Env = Vars(vars) } { provide { std.sys.Process = Fake(log, broken, dirty, certs.clone()) } { provide { Said(out) } {
+            status = release(words)
+        } } }
+        let left: Option<str> = try std.sys.Fs.read_text("build/release/notes-$version.md")
+        notes = left ?? ""
+    }
+    let ran = std.sync.Shared.with_mutex(log, { all => all.clone() })
+    let said = std.sync.Shared.with_mutex(out, { all => std.text.join(all, "") })
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move out)
+    Outcome { status, ran, said, notes }
+}
+
+priv layer Said(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex(out, { mut all => all.push(std.text.from_utf8_lossy(bytes)) }) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex(out, { mut all => all.push(std.text.from_utf8_lossy(bytes)) }) }
+    fn eprintln(s: str) { std.sync.Shared.with_mutex(out, { mut all => all.push("$s\n") }) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn refused(o: Outcome, message: str) -> bool { o.status == 1 && o.said.contains("Erreur : $message") }
+
+priv fn count(o: Outcome, what: str) -> u64 {
+    let n: u64 = 0
+    for line in o.ran { if line.contains(what) { n += 1 } }
+    n
+}
+
+test "the words of release" {
+    provide { std.sys.Host } {
+        let help = played(["--help"], given())
+        assert help.status == 0 && help.said.contains("Usage : blood run tools.main -- release [v<version>]")
+        assert !help.said.contains("--dry-run")
+        let gone = played(["--dry-run"], given())
+        assert gone.status == 2 && gone.said.contains("Erreur : option inconnue --dry-run.") && gone.ran.is_empty()
+        let unknown = played(["--fast"], given())
+        assert unknown.status == 2 && unknown.said.contains("Erreur : option inconnue --fast.")
+        assert unknown.ran.is_empty()
+    }
+}
+
+test "the version comes first" {
+    provide { std.sys.Host } {
+        let o = played([], given(), "", "", "1.2")
+        assert refused(o, "versionName « 1.2 » n'a pas la forme X.Y.Z.")
+        assert o.ran.is_empty()
+        assert version_of("<manifest>") is .None
+    }
+}
+
+test "a modified tree stops before the build" {
+    provide { std.sys.Host } {
+        let o = played([], given(), "", " M x\n")
+        assert refused(o, "L'arbre git est modifié.")
+        assert o.said.contains("M x")
+        assert count(o, "blood test") == 0
+    }
+}
+
+test "the key store is checked in order" {
+    provide { std.sys.Host } {
+        let vars = given()
+        let _ = vars.remove("DICTEE_KEYSTORE")
+        assert refused(played([], move vars), "DICTEE_KEYSTORE n'est pas défini : sans trousseau, l'APK n'est pas signé.")
+        let vars = given()
+        vars.insert("DICTEE_KEYSTORE", "other")
+        assert refused(played([], move vars), "Le trousseau other n'existe pas.")
+        let vars = given()
+        let _ = vars.remove("DICTEE_KEY_ALIAS")
+        assert refused(played([], move vars), "DICTEE_KEY_ALIAS n'est pas défini.")
+        let vars = given()
+        vars.insert("DICTEE_EXPECTED_SHA1", "zz")
+        assert refused(played([], move vars), "DICTEE_EXPECTED_SHA1 n'est pas une empreinte SHA-1 valide.")
+        let vars = given()
+        vars.insert("DICTEE_EXPECTED_SHA1", "AB:CD")
+        assert refused(played([], move vars), "DICTEE_EXPECTED_SHA1 doit compter 40 chiffres hexadécimaux.")
+    }
+}
+
+test "a tag of another version is refused before anything runs" {
+    provide { std.sys.Host } {
+        let o = played(["v1.2.4"], given())
+        assert refused(o, "Le tag v1.2.4 ne porte pas la version 1.2.3 de app/AndroidManifest.xml.")
+        assert o.ran.is_empty()
+        assert played(["v1.2.3"], given()).status == 0
+    }
+}
+
+test "git is needed" {
+    provide { std.sys.Host } { assert refused(played([], given(), "command -v"), "git est introuvable.") }
+}
+
+test "release tests, builds, checks and leaves the APK and its notes" {
+    provide { std.sys.Host } {
+        let o = played(["v1.2.3", "--", "-k", "x"], given())
+        assert o.status == 0
+        assert o.said.contains("==> APK prêt : build/release/dictee-1.2.3.apk")
+        assert o.said.contains("Attention : DICTEE_EXPECTED_SHA1")
+        assert o.notes == "Dictée 1.2.3. Téléchargez dictee-1.2.3.apk, puis autorisez l'installation depuis votre navigateur ou votre gestionnaire de fichiers. Empreinte SHA-1 du certificat de signature : ${colons(SHA)}.\n"
+        assert count(o, "/sdk/build-tools/35.0.0/apksigner verify") == 1
+        for line in o.ran {
+            if !line.contains("tools.main -- sign") { assert line.starts_with("env -u DICTEE_KEYSTORE_PASSWORD -u DICTEE_KEY_PASSWORD ") }
+        }
+        assert count(o, "blood test -k x") == 1
+    }
+}
+
+/// The publication belongs to the workflow: neither a tag, nor the remote, nor `gh`.
+test "release neither tags, pushes nor asks the remote" {
+    provide { std.sys.Host } {
+        let o = played([], given())
+        assert o.status == 0
+        for gone in ["git tag", "git push", "ls-remote", "rev-parse", "branch -r", "gh ", " gh"] { assert count(o, gone) == 0 }
+    }
+}
+
+test "the workflow publishes at a v* tag only, what release left" {
+    provide { std.sys.Host } {
+        let flow = read("Test", ".github/workflows/release.yml")?
+        assert flow.contains("tags: ['v*']") && flow.contains("  workflow_dispatch:\n")
+        // The trial signs as the tag does, in the same step, which alone sees the secrets.
+        assert flow.contains("if [ \"$$GITHUB_REF_TYPE\" = tag ]; then blood run tools.main -- release \"$$GITHUB_REF_NAME\"; else blood run tools.main -- release; fi\n")
+        let around = flow.split("- name: Tests, construction et contrôle de la signature\n")
+        assert around.len() == 2 && !around[0].contains("secrets.") && !around[0].contains("vars.")
+        let signing = around[1].split("- name: Publier la release\n")
+        assert signing.len() == 2 && !signing[0].contains("if: ") && !signing[1].contains("secrets.")
+        assert signing[0].contains("trap 'rm -f \"$$DICTEE_KEYSTORE\"' EXIT")
+        assert !flow.contains("tools.main -- assemble")
+        assert flow.contains("gh release create \"$$GITHUB_REF_NAME\" \"build/release/dictee-$$version.apk\" --verify-tag --title \"Dictée $$version\" --notes-file \"build/release/notes-$$version.md\"")
+        assert flow.contains("if: github.ref_type == 'tag'\n        env:\n          GH_TOKEN:")
+        // Blood comes from one release, checked against a fingerprint written here.
+        assert flow.contains("releases/download/v0.0.28/") && flow.contains("6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b")
+        assert flow.contains("sha256sum -c") && !flow.contains("HEAD") && !flow.contains("latest/download") && !flow.contains("gradlew")
+    }
+}
+
+test "a failed build or a wrong certificate publishes nothing" {
+    provide { std.sys.Host } {
+        let built = played([], given(), "blood test")
+        assert refused(built, "La construction a échoué. Rien n'a été publié.")
+        let vars = given()
+        vars.insert("DICTEE_EXPECTED_SHA1", "ffffffffffffffffffffffffffffffffffffffff")
+        let o = played([], move vars)
+        assert refused(o, "L'empreinte du certificat ne correspond pas à DICTEE_EXPECTED_SHA1")
+        assert o.notes.is_empty()
+        assert refused(played([], given(), "print-certs"), "apksigner refuse l'APK :")
+    }
+}
+
+priv fn read_certs(certs: str) -> Outcome needs { Machine } { played([], given(), "", "", "1.2.3", certs) }
+
+/// The start of the line changes with the version of apksigner; a source stamp is not the signer.
+test "the fingerprint reads in every format of apksigner" {
+    provide { std.sys.Host } {
+        for start in ["Signer #1", "V3 Signer:", "V3.1 Signer (minSdkVersion=33, maxSdkVersion=2147483647)", "Signer (minSdkVersion=24, maxSdkVersion=32)"] {
+            let o = read_certs("Source Stamp Signer certificate SHA-1 digest: ffff\n$start certificate DN: CN=x\n$start certificate SHA-256 digest: ee\n$start certificate SHA-1 digest: $SHA\n$start certificate MD5 digest: dd\n")
+            assert o.status == 0 && o.said.contains("==> Empreinte SHA-1 du certificat : ${colons(SHA)}\n")
+        }
+    }
+}
+
+test "without the certificate of a signer, the message shows what apksigner said" {
+    provide { std.sys.Host } {
+        for said in ["Source Stamp Signer certificate SHA-1 digest: $SHA", "Signer #1 public key SHA-1 digest: $SHA", "Verifies"] {
+            let o = read_certs("$said\n")
+            assert refused(o, "L'empreinte SHA-1 du certificat est introuvable dans la sortie d'apksigner :\n$said\n")
+            assert o.notes.is_empty()
+        }
+    }
+}
+
+/// Dependabot moves the fingerprints: the test asks for one, not for a given one.
+test "the actions of the release are pinned by commit, and Gradle caches nothing" {
+    provide { std.sys.Host } {
+        let flow = read("Test", ".github/workflows/release.yml")?
+        let seen: u64 = 0
+        for line in flow.lines() {
+            if !line.contains("uses:") { continue }
+            let at = line.find("@") ?? 0
+            assert at > 0 && line.len() > at + 41 && line[at + 41..at + 43] == " #"
+            for i in at + 1..at + 41 { assert (line.byte(i) >= '0' && line.byte(i) <= '9') || (line.byte(i) >= 'a' && line.byte(i) <= 'f') }
+            seen += 1
+        }
+        assert seen == 2 && !flow.contains("cache:")
+    }
+}
+
+test "a pull request to main runs the security check alone, which reads only" {
+    provide { std.sys.Host } {
+        let flow = read("Test", ".github/workflows/securite.yml")?
+        assert flow.contains("on:\n  pull_request:\n    branches: [main]\n") && !flow.contains("push:")
+        assert flow.contains("permissions:\n  contents: read\n") && !flow.contains("secrets.")
+        assert flow.contains("uses: supergeoff/ci@v1") && !flow.contains("run:")
+    }
+}
+
+test "Dependabot proposes the updates of the actions every week" {
+    provide { std.sys.Host } {
+        let text = read("Test", ".github/dependabot.yml")?
+        assert text.contains("package-ecosystem: github-actions\n    directory: /\n    schedule: { interval: weekly }\n    cooldown: { default-days: 7 }")
+    }
+}
+
+test "versions of build-tools and fingerprints read as the script did" {
+    assert newer("35.0.0", "34.0.9") && !newer("9.0.0", "10.0.0")
+    assert colons("0a1b") == "0A:1B"
+    assert is_version("0.14.0") && !is_version("1.2.x")
+}
+
+test "a build that leaves no APK says which and publishes nothing" {
+    provide { std.sys.Host } {
+        let o = played([], given(), "no apk")
+        assert refused(o, "L'APK signé $APK est introuvable. Vérifiez les variables DICTEE_*.")
+        assert o.notes.is_empty()
+    }
+}
+
+priv fn signed_with(move vars: Map<str, str>, dev: bool = false) -> (Outcome, bool) needs { Machine } {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    let done = false
+    provide { std.sys.MemFs } {
+        try { std.sys.Fs.make_dir_all("build")? } catch { std.sys.IoError {} => assert false }
+        provide { std.sys.Env = Vars(vars) } { provide { std.sys.Process = Fake(log, "", "", "") } { provide { Said(out) } {
+            done = try { sign(dev)? } is .Ok(_)
+        } } }
+    }
+    let ran = std.sync.Shared.with_mutex(log, { all => all.clone() })
+    let said = std.sync.Shared.with_mutex(out, { all => std.text.join(all, "") })
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move out)
+    (Outcome { status: 0, ran, said, notes: "" }, done)
+}
+
+test "signed with the named store only; a store alone warns and leaves the APK unsigned" {
+    provide { std.sys.Host } {
+        let (plain, done) = signed_with(given())
+        assert done && count(plain, "--key-pass env:DICTEE_KEYSTORE_PASSWORD") == 1
+        let vars = given()
+        vars.insert("DICTEE_KEY_PASSWORD", "other")
+        let (own, _) = signed_with(move vars)
+        assert count(own, "--key-pass env:DICTEE_KEY_PASSWORD") == 1
+        let vars = given()
+        let _ = vars.remove("DICTEE_KEY_ALIAS")
+        let (alone, done) = signed_with(move vars)
+        assert done && count(alone, "apksigner") == 0
+        assert alone.said.contains("DICTEE_KEYSTORE est défini sans DICTEE_KEYSTORE_PASSWORD ou DICTEE_KEY_ALIAS")
+        let vars = given()
+        let _ = vars.remove("DICTEE_KEYSTORE")
+        let (none, done) = signed_with(vars.clone())
+        assert done && count(none, "apksigner") == 0 && none.said.contains("APK non signé : build/dictee-unsigned.apk")
+        let (dev, done) = signed_with(move vars, true)
+        assert done && count(dev, "--ks-pass pass:android") == 1
+    }
+}
+
+test "the tools are pinned by mise" {
+    provide { std.sys.Host } {
+        let pinned = read("Test", "mise.toml")?
+        assert pinned.contains("java = \"temurin-17.0.21+9\"") && pinned.contains("ANDROID_HOME = \"{{env.HOME}}/Android/Sdk\"")
+    }
+}

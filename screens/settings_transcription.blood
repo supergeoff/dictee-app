@@ -1,0 +1,90 @@
+/// The transcription page: automatic processing, the server, the glossary and the speakers.
+namespace screens
+
+fn transcription_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let local = s.model.local
+    let draft = s.settings.transcription
+    let settings = local.transcription_settings
+    let enabled = draft.initialized && !draft.saving
+    section(mut v, k, "transcription", "Transcription") { mut v =>
+        v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+            v.col("auto", ui.Box { gap: 8.0 }) { mut v =>
+                card(mut v, k, "card") { mut v =>
+                    switch_row(mut v, k, "row", "Créer le VTT et le MD après récupération", local.auto_process_after_recovery,
+                        .Ask { msg: .Settings { ask: .SetAutoProcess { enabled: !local.auto_process_after_recovery } } })
+                }
+                caption(mut v, k, "help", "Après chaque récupération, crée les fichiers manquants. L’envoi sur Drive reste manuel.")
+            }
+            if local.transcription_address_needs_review {
+                caption(mut v, k, "review", "L’ancienne adresse de transcription était invalide. Saisis une adresse de serveur et enregistre les réglages.")
+            }
+            labelled_field(mut v, k, s.fields, URL_FIELD, draft.initialized)
+            labelled_field(mut v, k, s.fields, KEY_FIELD, draft.initialized)
+            caption(mut v, k, "key-help", if settings.credential_ref is .None { "Aucune clé enregistrée" }
+                else { "Une clé est enregistrée. Saisis une nouvelle clé pour la remplacer." })
+            labelled_field(mut v, k, s.fields, LANGUAGE_FIELD, draft.initialized)
+            caption(mut v, k, "language-help", "auto : détection automatique (français et anglais).")
+            labelled_field(mut v, k, s.fields, MODEL_FIELD, draft.initialized)
+            glossary_editor(s, mut v, k)
+            speaker_book(local.speaker_names, mut v, k)
+            button(mut v, k, "save", screens.Button { label: if draft.saving { "Enregistrement…" } else { "Enregistrer" },
+                fill: true, enabled }, .Settings { msg: .SaveTranscription })
+            if draft.message is .Some(m) { para(mut v, k, "message", m, BODY_SM, k.t.text) }
+            let messages = transcription_task_messages(local.transcription_tasks.view_of())
+            for i in 0..messages.len() { caption(mut v, k, "task$i", messages[i]) }
+            caption(mut v, k, "later", "Le test de connexion sera disponible ultérieurement.")
+        }
+    }
+}
+
+/// The most recently used first.
+priv fn recent_first(book: [model.SpeakerName]) -> Vec<model.SpeakerName> {
+    let out = [n.clone() for n in book]
+    out.sort_by({ a, b => b.last_used_at.cmp(a.last_used_at) })
+    out
+}
+
+priv fn speaker_book(book: [model.SpeakerName], mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let sorted = recent_first(book)
+    v.col("speakers", ui.Box { gap: 8.0 }) { mut v =>
+        para(mut v, k, "title", "Locuteurs", LABEL, k.t.text)
+        if sorted.is_empty() {
+            caption(mut v, k, "empty", "Aucun nom enregistré. Nomme un locuteur depuis l'onglet Transcription d'un enregistrement.")
+        } else {
+            card(mut v, k, "card") { mut v =>
+                for i in 0..sorted.len() {
+                    if i > 0 { divider(mut v, k, "line$i") }
+                    let name = sorted[i].name.clone()
+                    list_row(mut v, k, "speaker$i", screens.ListRow { title: name.clone(), weight: .Some(400) }, .None) { _ => {} }
+                    // Under the name, which large letters leave no room beside them.
+                    v.row("actions$i", ui.Box { gap: 4.0, justify: .End }) { mut v =>
+                        text_action(mut v, k, "rename", "Renommer", .Settings { msg: .AskRename { name: name.clone() } })
+                        text_action(mut v, k, "remove", "Supprimer", .Settings { msg: .AskRemove { name: name.clone() } })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn speaker_dialogs(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    if s.settings.renaming is .Some(_) {
+        let valid = work.validate_speaker_name(s.fields.value(SPEAKER_FIELD)) is .Some(_)
+        let help = "40 caractères au plus, sans « < », « > », « & » ni saut de ligne."
+        let d = screens.Dialog { title: "Renommer le locuteur", confirm: "Valider", confirm_enabled: valid }
+        dialog(mut v, k, "rename", d,
+            .Settings { msg: .ConfirmRename }, .Settings { msg: .CloseDialog }) { mut v =>
+            v.col("body", ui.Box { gap: 12.0 }) { mut v =>
+                form_field(mut v, k, s.fields, SPEAKER_FIELD, true)
+                caption(mut v, k, "help", help)
+            }
+        }
+    }
+    if s.settings.removing is .Some(name) {
+        let help = "Le nom disparaît du carnet. Les VTT et MD déjà nommés ne changent pas."
+        let d = screens.Dialog { title: "Supprimer « $name » ?", confirm: "Supprimer", destructive: true }
+        dialog(mut v, k, "remove", d, .Settings { msg: .ConfirmRemove }, .Settings { msg: .CloseDialog }) { mut v =>
+            caption(mut v, k, "help", help)
+        }
+    }
+}

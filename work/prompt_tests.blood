@@ -1,0 +1,85 @@
+namespace work
+
+priv fn recording(size: i64) -> model.Recording {
+    model.Recording {
+        name: "20261030160502",
+        r#type: .Call,
+        size,
+        on_box: false,
+        phone_files: model.PhoneFiles {},
+        state: .Recovered,
+    }
+}
+
+priv fn variables(size: i64, text: str) -> PromptVariables fails { model.Failed } {
+    let bytes = std.bytes.of_str(text)
+    prompt_variables(recording(size), bytes)?
+}
+
+test "variables come from the recording and the VTT" {
+    let vtt = "WEBVTT\n\n00:00.000 --> 00:01.000\n<v Élodie>Bonjour\n\n00:01.000 --> 00:02.000\n<v Élodie>Encore\n\n00:02.000 --> 00:03.000\n<v A>Salut\n"
+    assert variables(480_000, vtt)? == PromptVariables { r#type: "Call", date: "30/10/2026 16:05", duree: "2 min", intervenants: "Élodie, A" }
+}
+
+test "a missing size or speaker is said so, a bad VTT is refused" {
+    for size in [0i64, -1] {
+        let v = variables(size, "WEBVTT\n\n00:00.000 --> 00:01.000\nBonjour\n")?
+        assert v.duree == "Non disponible" && v.intervenants == "Non disponible"
+    }
+    assert variables(1, "WEBVTT")?.duree == "0 s"
+    let bad = try variables(1, "WEBVTT\n\n00:00.000 --> demain\ntexte\n")
+    assert bad is .Err(model.Failed { why: .Vtt, .. })
+}
+
+test "rendering replaces the four variables in one pass" {
+    let values = PromptVariables { r#type: "{{date}}", date: "date", duree: "durée", intervenants: "{{type}}" }
+    let template = "{{type}}/{{date}}/{{duree}}/{{intervenants}} | {{{type}}} {{autre}} {{type} é{"
+    assert render_prompt(template, values) == "{{date}}/date/durée/{{type}} | {{{date}}} {{autre}} {{type} é{"
+}
+
+test "file fingerprints are SHA-256 of the whole content" {
+    provide { model.Folder.Memory } {
+        let data = Vec.filled(200_000, 7u8)
+        model.FolderFake.put("f", "long.mp3", data)
+        assert file_sha256("f", "long.mp3")? == model.sha256_hex(data)
+        let abc = std.bytes.of_str("abc")
+        model.FolderFake.put("f", "note.mp3", abc)
+        assert file_sha256("f", "note.mp3")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let missing = try file_sha256("f", "absent.mp3")
+        assert missing is .Err(_)
+    }
+}
+
+test "a changed or missing MP3 does not match" {
+    provide { model.Folder.Memory } {
+        let task = model.TranscriptionTask {
+            local_id: "local-1",
+            recording_name: "20261111120000",
+            mp3_name: "note.mp3",
+            vtt_name: "note.vtt",
+            folder_uri: "f",
+            mp3_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            server_address: "https://example.invalid/v1",
+            encrypted_key_ref: "ref",
+            language: "fr",
+            model: "dictee-diarize",
+            phase: .Pending,
+        }
+        assert !audio_matches(task)
+        let abc = std.bytes.of_str("abc")
+        model.FolderFake.put("f", "note.mp3", abc)
+        assert audio_matches(task)
+        let abd = std.bytes.of_str("abd")
+        model.FolderFake.put("f", "note.mp3", abd)
+        assert !audio_matches(task)
+    }
+}
+
+test "a name that is no date is refused" {
+    for name in ["20261330000000", "20260229000000", "abc"] {
+        let bad = recording(1)
+        bad.name = name.clone()
+        let got = try prompt_variables(bad, std.bytes.of_str("WEBVTT\n"))
+        assert got is .Err(e) && e.message == "Nom d'enregistrement sans date valide : $name"
+    }
+}

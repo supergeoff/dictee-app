@@ -1,0 +1,131 @@
+/// Memory layers of the small services, and what tests read from them.
+namespace model
+
+priv struct Vault {
+    keys: Map<str, str> = Map.new()
+    count: u64 = 0
+}
+
+priv fn key_slot(kind: KeyKind, key_ref: str) -> str {
+    let store = match kind {
+        .Transcription => "transcription"
+        .Synthesis => "synthesis"
+    }
+    "$store/$key_ref"
+}
+
+priv fn no_key() -> Failed { Failed { why: .Key, message: "Clé absente" } }
+
+pub layer Keys.Memory: Keys {
+    let vault: std.sync.Shared<std.sync.Mutex<Vault>> = std.sync.Shared.new_mutex<Vault>(Vault {})
+
+    fn save(kind: KeyKind, secret: str) -> str fails { Failed } {
+        std.sync.Shared.with_mutex(vault, { mut v =>
+            v.count += 1
+            let key_ref = "key-${v.count}"
+            v.keys.insert(key_slot(kind, key_ref), secret.clone())
+            key_ref
+        })
+    }
+
+    fn read(kind: KeyKind, key_ref: str) -> str fails { Failed } {
+        std.sync.Shared.with_mutex(vault, { mut v =>
+            let .Some(secret) = v.keys.get_cloned(key_slot(kind, key_ref)) else { fail no_key() }
+            secret
+        })
+    }
+
+    fn remove(kind: KeyKind, key_ref: str) fails { Failed } {
+        std.sync.Shared.with_mutex(vault, { mut v =>
+            let _ = v.keys.shift_remove(key_slot(kind, key_ref))
+        })
+    }
+}
+
+/// The lines written to the memory journal, as `SOURCE message`.
+pub shareable service LogFake {
+    fn lines() -> Vec<str>;
+}
+
+pub layer Log.Memory: Log, LogFake {
+    let written: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn add(source: Source, message: str) {
+        std.sync.Shared.with_mutex(written, { mut w => w.push("${source.name()} $message") })
+    }
+
+    fn error(source: Source, message: str) {
+        std.sync.Shared.with_mutex(written, { mut w => w.push("${source.name()} erreur : $message") })
+    }
+
+    fn lines() -> Vec<str> {
+        std.sync.Shared.with_mutex(written, { mut w => w.clone() })
+    }
+}
+
+/// The hands of the memory clock. It starts at the epoch, in UTC.
+pub shareable service NowFake {
+    fn advance(ms: i64);
+    fn set_offset(ms: i64);
+}
+
+@derive(Copy)
+priv struct Hands {
+    ms: i64 = 0
+    offset: i64 = 0
+}
+
+pub layer Now.Memory: Now, NowFake {
+    let hands: std.sync.Shared<std.sync.Mutex<Hands>> = std.sync.Shared.new_mutex<Hands>(Hands {})
+
+    fn ms() -> i64 {
+        std.sync.Shared.with_mutex(hands, { mut h => h.ms })
+    }
+
+    fn nanos() -> u64 {
+        std.sync.Shared.with_mutex(hands, { mut h => h.ms.to_u64() * 1_000_000 })
+    }
+
+    fn local(ms: i64) -> DateTime {
+        std.sync.Shared.with_mutex(hands, { mut h => DateTime.from_ms(ms + h.offset) })
+    }
+
+    fn advance(ms: i64) {
+        std.sync.Shared.with_mutex(hands, { mut h => h.ms += ms })
+    }
+
+    fn set_offset(ms: i64) {
+        std.sync.Shared.with_mutex(hands, { mut h => h.offset = ms })
+    }
+}
+
+/// UUIDs that count from 1.
+pub layer Ids.Memory: Ids {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn uuid() -> str {
+        std.sync.Shared.with_mutex(count, { mut n =>
+            n += 1
+            let digits = "$n"
+            let zeros = ""
+            for _ in digits.len()..12 { zeros.push("0") }
+            "00000000-0000-4000-8000-$zeros$digits"
+        })
+    }
+}
+
+pub shareable service BellFake {
+    fn rings() -> u64;
+}
+
+pub layer Bell.Memory: Bell, BellFake {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn ring() {
+        std.sync.Shared.with_mutex(count, { mut n => n += 1 })
+    }
+
+    fn rings() -> u64 {
+        std.sync.Shared.with_mutex(count, { mut n => n })
+    }
+}

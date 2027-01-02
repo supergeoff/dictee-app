@@ -1,0 +1,19 @@
+namespace droid
+
+test "the reason is the message, or the name of the exception" {
+    assert google_reason("a.ApiException", .Some("8: interne"), .Some("a.ApiException: 8: interne"), false) == "8: interne"
+    assert google_reason("a.ApiException", .Some("8: interne"), .Some("a.ApiException: 8: interne"), true)
+        == "a.ApiException: 8: interne"
+    assert google_reason("a.b.ApiException", .None, .None, false) == "ApiException"
+}
+
+test "the chosen folder is the first part that is not blank" {
+    assert first_picked("abc") == .Some("abc")
+    assert first_picked(" , \u{a0} ,  id-2 ,id-3") == .Some("id-2")
+    assert first_picked("") is .None
+    assert first_picked(" , ,") is .None
+}
+
+test "a wait for Play services lasts 30 s" {
+    assert WAIT_SECONDS == 30
+}

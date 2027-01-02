@@ -1,0 +1,97 @@
+/// Reading of a response head and of the framing of its body. Pure.
+namespace net
+
+priv const HEAD_LIMIT: u64 = 262_144
+/// A body over this size is refused, compressed or not.
+priv const BODY_LIMIT: u64 = 67_108_864
+
+priv const UNREADABLE: str = "Réponse illisible du serveur."
+priv const CUT: str = "Réponse incomplète du serveur."
+priv const TOO_LARGE: str = "Réponse du serveur trop grosse."
+
+priv struct Head {
+    code: i32
+    headers: Vec<Header>
+}
+
+priv fn broken(detail: str) -> Trouble { Trouble.NoResponse { detail: detail.clone() } }
+
+/// The end of the line starting at `from` and the start of the next one. A bare LF ends a line too.
+priv fn line_end(raw: [u8], from: u64) -> Option<(u64, u64)> {
+    for i in from..raw.len() {
+        if raw[i] != 10 { continue }
+        let end = if i > from && raw[i - 1] == 13 { i - 1 } else { i }
+        return .Some((end, i + 1))
+    }
+    .None
+}
+
+/// Takes one whole head from `raw` at `at`, or nothing when more bytes are needed.
+priv fn take_head(raw: [u8], mut at: u64) -> Option<Head> fails { Trouble } {
+    let lines: Vec<str> = []
+    let from = at
+    loop {
+        let found = line_end(raw, from)
+        let seen = if found is .Some((end, _)) { end } else { raw.len() }
+        if seen - at > HEAD_LIMIT { fail broken(TOO_LARGE) }
+        let .Some((end, next)) = found else { return .None }
+        let line = raw[from..end].to_vec().into_str_lossy()
+        from = next
+        if line == "" { break }
+        lines.push(line)
+    }
+    at = from
+    if lines.is_empty() { fail broken(UNREADABLE) }
+    let status: view str = lines[0]
+    if !(status.starts_with("HTTP/1.0 ") || status.starts_with("HTTP/1.1 ")) || status.len() < 12 || status.len() > 12 && status.byte(12) != ' ' { fail broken(UNREADABLE) }
+    let code: Option<u64> = try std.num.parse_u64(status[9..12])
+    let .Some(code) = code else { fail broken(UNREADABLE) }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let line: view str = lines[i]
+        let colon: Option<u64> = try line.find(":")
+        let .Some(colon) = colon else { continue }
+        headers.push(Header { name: line[..colon].trim(), value: line[colon + 1..].trim() })
+    }
+    .Some(Head { code: code.to_u32().to_i32(), headers })
+}
+
+/// The next head that is not a 100. Those before it leave `raw` at once: a server may send any number of them.
+priv fn take_answer(mut raw: std.bytes.Bytes, mut at: u64) -> Option<Head> fails { Trouble } {
+    loop {
+        let .Some(head) = take_head(raw.view_of(), mut at)? else { return .None }
+        if head.code != 100 { return .Some(move head) }
+        raw.consume(at)
+        at = 0
+    }
+}
+
+/// The first value of a header, whatever its case.
+pub fn header(headers: [Header], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum Framing {
+    Empty
+    Length { n: u64 }
+    Chunked
+    Close
+    /// A transfer encoding that is not read here.
+    Unreadable
+}
+
+priv fn framing_of(head: Head) -> Framing {
+    let coding = header(head.headers, "Transfer-Encoding")
+    if coding is .Some(c) { return if std.text.eq_ignore_ascii_case(c, "chunked") { .Chunked } else { .Unreadable } }
+    let .Some(text) = header(head.headers, "Content-Length") else {
+        return if head.code == 204 || head.code == 304 { .Empty } else { .Close }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    // An unreadable or negative length: the body goes up to the close.
+    let .Some(n) = parsed else { return .Close }
+    .Length { n }
+}

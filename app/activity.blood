@@ -1,0 +1,345 @@
+/// What Android tells the activity, the service and the job, on the main thread.
+namespace app
+
+/// The codes given to `BloodView.postEvent`: the handle of [Shared], then each change of what is shown.
+pub const VIEW_HELLO: i32 = 1
+pub const VIEW_DRAW: i32 = 2
+/// The TextView of the synthesis measured its text: 16ths of a dp.
+pub const VIEW_DOCUMENT: i32 = 3
+priv const VIEW_ID: i32 = 1
+priv const NOTICE_ID: i32 = 1
+priv const CHANNEL: str = "work"
+priv const VIEW: str = "org/bloodlang/ui/BloodView"
+
+pub fn task(id: i64) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.make("top/supergeoff/dictee/Task(J)", [.Long { v: id }])?
+}
+
+pub fn task_id(me: droid.Obj) -> i64 needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.field(me, "top/supergeoff/dictee/Task.id:J")?.as_long()
+}
+
+// --- The activity ---
+
+pub fn activity_create(handle: u64, me: droid.Obj, bundle: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(me, "android/app/Activity.onCreate(Landroid/os/Bundle;)V", [.Obj { o: bundle }])?
+    droid.edge_to_edge(me)?
+    let dark = droid.night(me)?
+    let srgb = droid.Java.static_field("$VIEW$$Blending.SRGB:L$VIEW$$Blending;")?.as_obj()
+    let view = droid.Java.make("$VIEW(Landroid/content/Context;L$VIEW$$Blending;)", [.Obj { o: me }, .Obj { o: srgb }])?
+    // Android saves and restores the state of a view that has an id, always the same.
+    droid.unit(view, "android/view/View.setId(I)V", [.Int { v: VIEW_ID }])?
+    droid.unit(view, "$VIEW.setDarkStatusBarIcons(Z)V", [.Bool { v: !dark }])?
+    droid.unit(me, "android/app/Activity.setContentView(Landroid/view/View;)V", [.Obj { o: view }])?
+    let (activity, kept) = (droid.Java.keep(me), droid.Java.keep(view))
+    let number = with(handle) { mut s =>
+        s.count += 1
+        s.windows.push(Window { number: s.count, activity, view: kept })
+        s.count
+    }
+    // The view takes events once it is in the window: this then runs.
+    let _ = droid.bool(view, "android/view/View.post(Ljava/lang/Runnable;)Z", [.Obj { o: task(HELLO)? }])?
+    post(handle, .Activity { activity: number, step: .Created { dark } })
+}
+
+/// Tells each view where [Shared] is, then draws.
+pub fn hello(handle: u64) needs { droid.Java } fails { droid.Thrown } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(handle)
+    tell_views(handle, VIEW_HELLO, bytes.view_of())?
+}
+
+/// Gives to the engine what a view asked. A view asks from its own thread: before `VIEW_HELLO` it knows no
+/// engine, and keeps what it has to say.
+pub fn act(handle: u64, mut asked: Vec<screens.Msg>) {
+    if handle == 0 { return }
+    // Moved: a message may carry text.
+    for msg in move std.mem.replace(mut asked, []) { post(handle, .Act { msg }) }
+}
+
+priv fn tell_views(handle: u64, code: i32, data: [u8]) needs { droid.Java } fails { droid.Thrown } {
+    for window in windows(handle) { tell_view(window, code, data)? }
+}
+
+priv fn tell_view(window: Window, code: i32, data: [u8]) needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.bool(window.view, "$VIEW.postEvent(I[B)Z", [.Int { v: code }, .Bytes { b: data.to_vec() }])?
+}
+
+priv fn windows(handle: u64) -> Vec<Window> { with(handle) { mut s => s.windows.clone() } }
+
+pub fn number_of(handle: u64, me: droid.Obj) -> u64 needs { droid.Java } {
+    for window in windows(handle) {
+        if droid.Java.same(window.activity, me) { return window.number }
+    }
+    // Every activity was numbered in its `onCreate`.
+    assert false
+    0
+}
+
+pub fn activity_start(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(me, "android/app/Activity.onStart()V", [])?
+    post(handle, .Activity { activity: number_of(handle, me), step: .Start })
+}
+
+pub fn activity_stop(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    post(handle, .Activity { activity: number_of(handle, me), step: .Stop })
+    droid.Java.parent(me, "android/app/Activity.onStop()V", [])?
+}
+
+pub fn activity_destroy(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let number = number_of(handle, me)
+    let gone = with(handle) { mut s =>
+        let gone: Vec<Window> = []
+        for window in s.windows { if window.number == number { gone.push(window) } }
+        s.windows.retain({ window => window.number != number })
+        gone
+    }
+    // Its TextView goes with it.
+    let lying = with(handle) { mut s => std.mem.replace(mut s.lying, Option<Lying>.None) }
+    if lying is .Some(l) {
+        if l.window == number { droid.Java.release(l.view) } else { with(handle) { mut s => s.lying = .Some(l.clone()) } }
+    }
+    for window in gone {
+        droid.Java.release(window.activity)
+        droid.Java.release(window.view)
+    }
+    post(handle, .Activity { activity: number, step: .Gone })
+    droid.Java.parent(me, "android/app/Activity.onDestroy()V", [])?
+}
+
+/// The system changed its theme, or the place of the window: the activity is kept, as the manifest asks.
+pub fn activity_configuration(handle: u64, me: droid.Obj, configuration: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(me, "android/app/Activity.onConfigurationChanged(Landroid/content/res/Configuration;)V", [.Obj { o: configuration }])?
+    hello(handle)?
+    let dark = droid.night(me)?
+    post(handle, .Activity { activity: number_of(handle, me), step: .Look { dark } })
+}
+
+/// A Back that no view took. The view of the pages only hears the keys while it has the focus, which the text of the
+/// synthesis takes at a touch, and which nothing has once that text is gone: the page gets this Back all the same.
+/// The view refuses it when no page nor layer can close; the activity then leaves, as Android does.
+pub fn activity_back(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    for window in windows(handle) {
+        if !droid.Java.same(window.activity, me) { continue }
+        if back_key(window.view, 0)? {
+            let _ = back_key(window.view, 1)?
+            return
+        }
+    }
+    droid.Java.parent(me, "android/app/Activity.onBackPressed()V", [])?
+}
+
+/// KEYCODE_BACK, pressed (0) or released (1).
+priv fn back_key(view: droid.Obj, action: i32) -> bool needs { droid.Java } fails { droid.Thrown } {
+    let key = droid.Java.make("android/view/KeyEvent(II)", [.Int { v: action }, .Int { v: 4 }])?
+    droid.bool(view, "android/view/View.dispatchKeyEvent(Landroid/view/KeyEvent;)Z", [.Obj { o: key }])?
+}
+
+pub fn activity_result(handle: u64, me: droid.Obj, request: i32, result: i32, data: droid.Obj) needs { droid.Java } {
+    let kept = if data.is_null() { droid.NULL } else { droid.Java.keep(data) }
+    post(handle, .Answer { activity: number_of(handle, me), request, result, data: kept })
+}
+
+/// Granted only when there is an answer and every one is yes.
+pub fn activity_permissions(handle: u64, me: droid.Obj, request: i32, results: droid.Obj) needs { droid.Java } {
+    let answers = droid.Java.ints(results)
+    // PERMISSION_GRANTED is 0.
+    let granted = !answers.is_empty() && answers.all({ a => a == 0 })
+    post(handle, .Permissions { activity: number_of(handle, me), request, granted })
+}
+
+// --- The service ---
+
+pub fn service_create(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(me, "android/app/Service.onCreate()V", [])?
+    // IMPORTANCE_LOW.
+    droid.make_channel(CHANNEL, "Travaux en cours", 2)?
+    let service = droid.Java.keep(me)
+    droid.go_foreground(me, NOTICE_ID, droid.work_notice(CHANNEL, "DICTÉE", app.PREPARING)?)?
+    let lock = droid.wake_lock("dictee:work")?
+    with(handle) { mut s =>
+        s.service = .Some((service, lock))
+        s.notice_text = ""
+        s.stopping = false
+    }
+}
+
+/// Android gives a few seconds to go to the foreground. Returns START_NOT_STICKY.
+pub fn service_start(handle: u64, me: droid.Obj, start_id: i32) -> i32 needs { droid.Java } fails { droid.Thrown } {
+    let kept = with(handle) { mut s =>
+        s.last_start = start_id
+        s.stopping = false
+        s.notice_text.clone()
+    }
+    let text = if kept.is_empty() { app.PREPARING.clone() } else { kept.clone() }
+    droid.go_foreground(me, NOTICE_ID, droid.work_notice(CHANNEL, "DICTÉE", text)?)?
+    with(handle) { mut s => s.notice_text = text.clone() }
+    post(handle, .Service { event: .Started { start_id } })
+    2
+}
+
+/// Android wants the service stopped within seconds: it is done here, on the main thread.
+pub fn service_timeout(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    with(handle) { mut s => s.stopping = true }
+    droid.end_service(me)?
+    post(handle, .Service { event: .TimedOut })
+}
+
+pub fn service_destroy(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    if with(handle, { mut s => std.mem.replace(mut s.service, .None) }) is .Some((service, lock)) {
+        droid.release_wake_lock(lock)?
+        droid.Java.release(service)
+    }
+    post(handle, .Service { event: .Destroyed })
+    droid.Java.parent(me, "android/app/Service.onDestroy()V", [])?
+}
+
+// --- The periodic job ---
+
+/// The job goes on after `onStartJob` until the engine finishes it.
+/// What `onStartJob` answers: false when there is nothing to run.
+pub fn job_start(handle: u64, me: droid.Obj, params: droid.Obj) -> bool needs { droid.Java } {
+    let .Some((number, local_id)) = droid.job_named(params) else { return false }
+    post(handle, .Job { job: droid.Java.keep(me), params: droid.Java.keep(params), number, local_id })
+    true
+}
+
+/// What `onStopJob` answers: an interrupted run is to be run again.
+pub fn job_stop(handle: u64, params: droid.Obj) -> bool needs { droid.Java } {
+    let .Some((number, _)) = droid.job_named(params) else { return false }
+    post(handle, .JobStopped { number })
+    true
+}
+
+// --- What the engine asks of the main thread ---
+
+/// The screen moved, showed or hid the synthesis.
+pub fn place_document(handle: u64, frame: Option<screens.DocumentFrame>) needs { droid.Java } {
+    with(handle) { mut s => s.document = frame.clone() }
+    chore(handle, .Document)
+}
+
+/// On the main thread: the TextView over the view of the last activity follows [Shared.document].
+pub fn lay_document(handle: u64) needs { droid.Java } fails { droid.Thrown } {
+    let wanted = with(handle) { mut s => s.document.clone() }
+    let lying = with(handle) { mut s => std.mem.replace(mut s.lying, .None) }
+    let all = windows(handle)
+    let n = all.len()
+    let .Some(frame) = wanted else {
+        if lying is .Some(l) { droid.document_remove(l.view)? }
+        return
+    }
+    if n == 0 { return }
+    let window = all[n - 1u64]
+    let shown: Lying = match move lying {
+        .Some(l) if l.window == window.number => l,
+        gone => {
+            if gone is .Some(l) { droid.document_remove(l.view)? }
+            Lying { window: window.number, view: droid.document_create(window.activity, window.view)? }
+        }
+    }
+    if shown.shown != frame.shown {
+        droid.document_text(shown.view, frame.shown)?
+        shown.shown = frame.shown.clone()
+    }
+    let density = droid.screen_density()?
+    let place = droid.DocumentPlace {
+        x: frame.x * density, y: frame.y * density, width: (frame.width * density).to_i32(),
+        clip_top: (frame.clip_top * density).to_i32(), clip_bottom: (frame.clip_bottom * density).to_i32(),
+    }
+    let height = droid.document_place(shown.view, place, frame.ink.to_i32())?
+    droid.document_hide(shown.view, frame.covered)?
+    // The page may have forgotten a height that did not change: it closed and opened again.
+    let told = (height.to_f64() * 16.0 / density.to_f64()).to_u64()
+    if told != (frame.height * 16.0).to_u64() {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(told)
+        tell_views(handle, VIEW_DOCUMENT, bytes.view_of())?
+    }
+    with(handle) { mut s => s.lying = .Some(shown.clone()) }
+}
+
+fn chore(handle: u64, work: Chore) needs { droid.Java } {
+    let asked = with(handle) { mut s =>
+        // The last drawing asked shows everything.
+        let drawing = false
+        if work is .Draw { for c in s.chores { if c is .Draw { drawing = true } } }
+        if work is .Document { for c in s.chores { if c is .Document { drawing = true } } }
+        if !drawing { s.chores.push(work.clone()) }
+        !drawing
+    }
+    if asked { droid.scoped() { try { droid.on_main(task(CHORES)?)? } catch { e => droid.died(e) } } }
+}
+
+pub fn do_chores(handle: u64) needs { droid.Java } fails { droid.Thrown } {
+    for work in with(handle, { mut s => std.mem.replace(mut s.chores, []) }) {
+        match work {
+            .Draw => tell_views(handle, VIEW_DRAW, [])?
+            .Bars { dark } => for window in windows(handle) {
+                droid.unit(window.view, "$VIEW.setDarkStatusBarIcons(Z)V", [.Bool { v: !dark }])?
+                droid.system_bar_icons(window.activity, dark, false)?
+            }
+            .Toast { message } => droid.toast(message)?
+            .ShortToast { message } => droid.notice(message, false)
+            // A newer start keeps the service: it already is in the foreground again.
+            .StopService { start_id } => if with(handle, { mut s => s.service }) is .Some((service, _))
+                && with(handle, { mut s => !s.stopping && s.last_start == start_id }) {
+                with(handle) { mut s => s.stopping = true }
+                droid.stop_service(service, start_id)?
+            }
+            .ServiceText { text } => if with(handle, { mut s => s.service.is_some() && !s.stopping && s.notice_text != text }) {
+                droid.show_notice(NOTICE_ID, droid.work_notice(CHANNEL, "DICTÉE", text)?)?
+                with(handle) { mut s => s.notice_text = text.clone() }
+            }
+            .Ask { request } => if front(handle) is .Some(activity) { ask_system(activity, request)? }
+            .Consent { pending } => {
+                if front(handle) is .Some(activity) { droid.launch_consent(activity, pending, 3)? }
+                droid.Java.release(pending)
+            }
+            .Picker { pending } => {
+                if front(handle) is .Some(activity) { droid.launch_consent(activity, pending, 4)? }
+                droid.Java.release(pending)
+            }
+            .CopyText { text } => droid.copy_journal(text)
+            .ShareText { date, body } => if front(handle) is .Some(activity) {
+                try { droid.share_journal(activity, date, body)? } catch {
+                    e => post(handle, .ShareFailed { reason: e.detail.clone() })
+                }
+            }
+            .Document => lay_document(handle)?
+            .LongPressed => {
+                let all = windows(handle)
+                if !all.is_empty() { droid.feel_long_press(all[all.len() - 1u64].view)? }
+            }
+            .FinishJob { job, params, retry } => {
+                droid.job_finish(job, params, retry)?
+                droid.Java.release(job)
+                droid.Java.release(params)
+            }
+        }
+    }
+}
+
+/// The last activity made, which carries the questions to the system.
+priv fn front(handle: u64) -> Option<droid.Obj> {
+    let open = windows(handle)
+    if open.is_empty() { return .None }
+    .Some(open[open.len() - 1].activity)
+}
+
+priv fn permissions(activity: droid.Obj, names: [str], request: i32) needs { droid.Java } fails { droid.Thrown } {
+    let asked: Vec<droid.Obj> = []
+    for name in names { asked.push(droid.string(name)?) }
+    droid.unit(activity, "android/app/Activity.requestPermissions([Ljava/lang/String;I)V",
+        [.Obj { o: droid.Java.new_array("java/lang/String", asked)? }, .Int { v: request }])?
+}
+
+/// The request codes are those the engine reads in the answers.
+priv fn ask_system(activity: droid.Obj, request: app.Request) needs { droid.Java } fails { droid.Thrown } {
+    match request {
+        .BluetoothPermission => permissions(activity,
+            ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"], app.REQUEST_BLUETOOTH)?
+        .NotificationPermission => permissions(activity, ["android.permission.POST_NOTIFICATIONS"], 5)?
+        .PickPhoneFolder => droid.pick_folder(activity, 2)?
+    }
+}

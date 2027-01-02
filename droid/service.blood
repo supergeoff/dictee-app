@@ -1,0 +1,17 @@
+/// Starting and ending the foreground service.
+namespace droid
+
+/// `startForegroundService`, which Android refuses to an app in the background.
+pub fn start_foreground_service(class: str) needs { Java } fails { Thrown } {
+    let intent = Java.make("android/content/Intent(Landroid/content/Context;Ljava/lang/Class;)",
+        [.Obj { o: Java.app() }, .Obj { o: Java.class(class)? }])?
+    let _ = obj(Java.app(), "android/content/Context.startForegroundService(Landroid/content/Intent;)Landroid/content/ComponentName;",
+        [.Obj { o: intent }])?
+}
+
+/// The time given by Android is over: stops whatever start came last.
+pub fn end_service(service: Obj) needs { Java } fails { Thrown } {
+    // STOP_FOREGROUND_REMOVE.
+    unit(service, "android/app/Service.stopForeground(I)V", [.Int { v: 1 }])?
+    unit(service, "android/app/Service.stopSelf()V", [])?
+}

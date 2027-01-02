@@ -1,0 +1,140 @@
+/// « Supprimer partout » takes every level away. « Libérer l'espace » keeps Drive and frees the phone
+/// only when Drive proves the documents.
+namespace records
+
+/// `hashes` are the current fingerprints of the phone VTT and MD. `phone_readable` is false when the
+/// chosen folder cannot be read.
+pub fn plan_unified_deletion(
+    mode: model.DeletionMode,
+    recordings: [model.Recording],
+    selected: Vec<str>,
+    protected_names: Vec<str>,
+    drive: Option<model.DriveListing>,
+    local: model.LocalState,
+    box_address: Option<str>,
+    folder_uri: Option<str>,
+    hashes: Map<str, str>,
+    phone_readable: bool,
+) -> model.UnifiedDeletionPlan fails { model.Failed } {
+    let drive_skipped = false
+    let mp3_lost: Vec<str> = []
+    let targets: Vec<model.DeletionTarget> = []
+    let seen: Vec<str> = []
+    for r in recordings {
+        if !selected.contains(r.name) || seen.contains(r.name) { continue }
+        seen.push(r.name.clone())
+        let has_phone = !r.phone_files.is_empty()
+        let target = match mode {
+            .Everywhere => {
+                let listed = drive_files_of(r.name, drive)
+                if !local.drive_enabled && !listed.is_empty() { drive_skipped = true }
+                let files: Vec<model.DriveFile> = if local.drive_enabled { listed } else { [] }
+                model.DeletionTarget { name: r.name.clone(), box: r.on_box, phone: has_phone, drive_files: files }
+            }
+            .FreeSpace => {
+                if has_recover_error(local.errors, r.name) { continue }
+                let proof = drive_proof(local, drive)
+                let documents = documents_proven(r, proof, local.drive_receipts, hashes)
+                let mp3_on_drive = if proof is .Some(p) {
+                    drive_action(record_file_name(r.r#type, r.name, .Mp3), .Mp3, .None, p.destination, p.entries, local.drive_receipts) == .Skip
+                } else {
+                    false
+                }
+                let box = r.on_box && (r.phone_files.mp3.is_some() || mp3_on_drive)
+                let phone = has_phone && documents
+                if box && phone && !mp3_on_drive { mp3_lost.push(r.name.clone()) }
+                model.DeletionTarget { name: r.name.clone(), box, phone, drive_files: [] }
+            }
+        }
+        if target.box || target.phone || !target.drive_files.is_empty() { targets.push(target) }
+    }
+    let labels: Map<str, str> = Map.new()
+    for r in recordings {
+        if !targets.any({ t => t.name == r.name }) { continue }
+        let label = if local.recording_subjects.get_cloned(r.name) is .Some(subject) {
+            subject.clone()
+        } else {
+            row_title(r.r#type, r.name)?
+        }
+        labels.insert(r.name.clone(), label)
+    }
+    let blocked: Vec<str> = [t.name.clone() for t in targets if protected_names.contains(t.name)]
+    let unreadable = mode == .Everywhere && local.drive_enabled && local.chosen_folder_id.is_some()
+        && drive.is_none() && !targets.is_empty()
+    let phone_unreadable = !phone_readable && !targets.is_empty()
+    model.UnifiedDeletionPlan {
+        mode,
+        targets,
+        blocked_names: blocked,
+        drive_skipped,
+        box_address: box_address.clone(),
+        folder_uri: folder_uri.clone(),
+        drive_unreadable: unreadable,
+        phone_unreadable,
+        labels,
+        mp3_lost_names: mp3_lost,
+    }
+}
+
+priv struct Proof {
+    entries: Vec<model.DriveFile>
+    destination: model.DriveDestination
+}
+
+priv fn drive_proof(local: model.LocalState, drive: Option<model.DriveListing>) -> Option<Proof> {
+    let .Some(listing) = drive else { return .None }
+    let .Some(destination) = drive_destination(local) else { return .None }
+    if !local.drive_enabled { return .None }
+    .Some(Proof { entries: listing.entries.clone(), destination })
+}
+
+/// Present on the phone: the current content is on Drive. Absent: a confirmed copy is.
+priv fn documents_proven(
+    r: model.Recording,
+    proof: Option<Proof>,
+    receipts: [model.DriveReceipt],
+    hashes: Map<str, str>,
+) -> bool {
+    let .Some(p) = proof else { return false }
+    let kinds: Vec<model.FileKind> = [.Vtt, .Md]
+    for kind in kinds {
+        let proven = if r.phone_files.get(kind) is .Some(file) {
+            if hashes.get_cloned(file.file_name) is .Some(sha) {
+                drive_action(file.file_name, kind, .Some(sha.clone()), p.destination, p.entries, receipts) == .Skip
+            } else {
+                false
+            }
+        } else {
+            has_confirmed_copy(r.name, kind, p.destination, p.entries, receipts)
+        }
+        if !proven { return false }
+    }
+    true
+}
+
+/// Cuts the confirmed plan down to what the fresh one still holds. Nothing is ever added.
+pub fn restrict_deletion(confirmed: model.UnifiedDeletionPlan, fresh: model.UnifiedDeletionPlan) -> RevalidatedDeletion {
+    let by_name: Map<str, model.DeletionTarget> = Map.new()
+    for t in fresh.targets { by_name.insert(t.name.clone(), t.clone()) }
+    let dropped: Vec<str> = []
+    let targets: Vec<model.DeletionTarget> = []
+    for t in confirmed.targets {
+        let current = by_name.get_cloned(t.name)
+        let box = t.box && if current is .Some(c) { c.box } else { false }
+        let phone = t.phone && if current is .Some(c) { c.phone } else { false }
+        let fresh_ids: Vec<str> = if current is .Some(c) { [f.id.clone() for f in c.drive_files] } else { [] }
+        let files: Vec<model.DriveFile> = [f.clone() for f in t.drive_files if fresh_ids.contains(f.id)]
+        if t.box && !box { dropped.push("${t.name} : boîtier") }
+        if t.phone && !phone { dropped.push("${t.name} : téléphone") }
+        if files.len() != t.drive_files.len() { dropped.push("${t.name} : Drive") }
+        if box || phone || !files.is_empty() {
+            targets.push(model.DeletionTarget { name: t.name.clone(), box, phone, drive_files: files })
+        }
+    }
+    let plan = confirmed.clone()
+    plan.mp3_lost_names = [
+        n.clone() for n in confirmed.mp3_lost_names if targets.any({ t => t.name == n && t.box && t.phone })
+    ]
+    plan.targets = targets
+    RevalidatedDeletion { plan, dropped }
+}

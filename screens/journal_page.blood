@@ -1,0 +1,271 @@
+/// The journal.
+namespace screens
+
+/// "AUJOURD'HUI · 31 OCTOBRE", "HIER · 30 OCTOBRE", else the day in full.
+pub fn journal_day_title(date: model.Date, today: model.Date) -> str {
+    let day = records.day_label(date, today)
+    let near = date == today || date == today.plus_days(-1)
+    screens.upper_fr(if near { "$day · ${date.day} ${date.month_name()}" } else { day })
+}
+
+pub struct JournalDay {
+    pub date: model.Date
+    /// Places of the lines in the journal.
+    pub lines: Vec<u64>
+}
+
+/// Days from the latest, the lines of a day in their order.
+pub fn journal_days(lines: [model.JournalLine], filter: state.JournalFilter = .All) -> Vec<screens.JournalDay> {
+    let out: Vec<screens.JournalDay> = []
+    for i in 0..lines.len() {
+        if !filter.accepts(lines[i]) { continue }
+        let at = out.len()
+        for d in 0..out.len() {
+            if out[d].date == lines[i].date { at = d }
+        }
+        if at == out.len() { out.push(screens.JournalDay { date: lines[i].date, lines: [] }) }
+        out[at].lines.push(i)
+    }
+    out.sort_by({ a, b => b.date.to_days().cmp(a.date.to_days()) })
+    out
+}
+
+/// What the heights of the laid out lines depend on.
+@derive(Eq)
+pub struct JournalKey {
+    pub filter: state.JournalFilter
+    pub count: u64
+    pub width: f32
+    /// The width between the bars and cutouts of the sides.
+    pub page: f32
+    pub curve: Vec<u8>
+}
+
+/// The days and the heights of their heads and lines, taken from a frame that declared them all.
+pub struct JournalLayout {
+    pub key: screens.JournalKey
+    pub days: Vec<screens.JournalDay>
+    pub heads: Vec<f32>
+    pub rows: Vec<Vec<f32>>
+}
+
+priv fn journal_key(s: screens.Shown, width: f32) -> screens.JournalKey {
+    screens.JournalKey {
+        filter: s.settings.filter,
+        count: if s.model.settings.journal is .Some(lines) { lines.len() } else { 0u64 },
+        width,
+        page: page_width(s, width),
+        curve: s.around.curve.clone(),
+    }
+}
+
+/// Measures a frame that declared every line, then tells whether the scroll left the lines declared around it.
+pub fn journal_laid(mut s: screens.Shown, mut w: ui.Scene<screens.Act>, width: f32, height: f32) -> bool {
+    if s.nav.top().page != .Journal { return false }
+    let key = journal_key(s, width)
+    let resized = s.settings.journal_height != height
+    s.settings.journal_height = height
+    for part in [0.6f32, 0.8f32, 0.4f32] {
+        let .Some(range) = w.scroll_range(width / 2.0, height * part) else { continue }
+        let scroll = ui.Id { bits: range.key }
+        let top = w.scroll_of(scroll)
+        if s.settings.layout is .Some(l) && l.key == key {
+            if !resized && std.f32.abs(top - s.settings.journal_top) <= height / 2.0 { return false }
+            s.settings.journal_top = top
+            return true
+        }
+        let .Some(lines) = s.model.settings.journal else { return false }
+        if measured(w, journal_days(lines.view_of(), key.filter), key, scroll) is .Some(layout) {
+            s.settings.layout = .Some(move layout)
+            s.settings.journal_top = top
+        }
+        return false
+    }
+    false
+}
+
+priv fn measured(w: ui.Scene<screens.Act>, move days: Vec<screens.JournalDay>,
+    move key: screens.JournalKey, scroll: ui.Id) -> Option<screens.JournalLayout> {
+    let heads: Vec<f32> = []
+    let rows: Vec<Vec<f32>> = []
+    // The nodes come in the order they were declared: one pass finds them all, where `rect_of` scans each time.
+    let at = 0u64
+    for d in 0..days.len() {
+        let day = ui.Id.index(scroll, d)
+        heads.push(height_from(w, mut at, ui.Id.child(day, "head"))?)
+        let of_day: Vec<f32> = []
+        for i in 0..days[d].lines.len() { of_day.push(height_from(w, mut at, ui.Id.index(day, i))?) }
+        rows.push(move of_day)
+    }
+    .Some(screens.JournalLayout { key: move key, days: move days, heads: move heads, rows: move rows })
+}
+
+/// The height of the node `id`, looked for from `at` on.
+priv fn height_from(w: ui.Scene<screens.Act>, mut at: u64, id: ui.Id) -> Option<f32> {
+    let shown = w.slab.shown
+    while at < std.num.min<u64>(shown.id.len(), shown.presented.len()) {
+        if shown.id[at] == id { return .Some(shown.presented[at].h) }
+        at += 1u64
+    }
+    .None
+}
+
+/// The lines the filter keeps.
+pub fn journal_shown(data: screens.SettingsData, filter: state.JournalFilter) -> Vec<model.JournalLine> {
+    let out: Vec<model.JournalLine> = []
+    if data.journal is .Some(lines) {
+        for l in lines {
+            if filter.accepts(l) { out.push(l.clone()) }
+        }
+    }
+    out
+}
+
+fn journal_page(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    top_bar(mut v, k, "Journal", .Back) { mut v =>
+        icon_button(mut v, k, "copy", .Copy, "Copier", .Settings { msg: .CopyJournal })
+        icon_button(mut v, k, "export", .Upload, "Exporter", .Ask { msg: .Settings { ask: .ExportJournal } })
+        icon_button(mut v, k, "clear", .Trash, "Vider le journal", .Settings { msg: .AskClear })
+    }
+    journal_filters(s, mut v, k)
+    log_card(s, mut v, k)
+}
+
+/// The six pills, on as many lines as they need.
+priv fn journal_filters(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let font = k.font(LABEL)
+    let widths = [v.measure_text(f.label(), font) + 28.0 for f in state.JOURNAL_FILTERS]
+    wrapped(mut v, "filters", ui.Box { pad: page_pad(0.0, 14.0) }, widths.view_of(),
+        page_width(s, v.width()) - 32.0) { mut v, i =>
+        let f = state.JOURNAL_FILTERS[i]
+        filter_pill(mut v, k, "filter$i", f.label(), .None, f == s.settings.filter, true, .Settings { msg: .Filter { filter: f } })
+    }
+}
+
+priv fn log_card(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let data = s.model.settings
+    let none = if data.journal is .Some(lines) { !lines.any({ l => s.settings.filter.accepts(l) }) } else { false }
+    let notice: Option<str> = if none { .Some("Aucune ligne.") }
+        else if data.journal is .None && data.journal_unreadable { .Some("Lecture du journal impossible.") }
+        else { .None }
+    let key = journal_key(s, v.width())
+    v.col("place", ui.Box { h: .Fill, pad: page_pad(0.0, 16.0) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: RADIUS_CARD, border_w: 1.0,
+            border: .Some(screens.color(k.t.border)), clip_children: true, shadow_blur: 1.0, shadow_dy: 1.0,
+            shadow_alpha: if k.dark { 0.0 } else { SHADOW_LIGHT } })
+        v.col("card", ui.Box { h: .Fill, style }) { mut v =>
+            if notice is .Some(text) {
+                v.col("notice", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    label(mut v, k, "text", text, CAPTION, k.t.text_secondary)
+                }
+                return
+            }
+            let .Some(lines) = data.journal else { return }
+            v.scroll("lines", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+                if s.settings.layout is .Some(layout) && layout.key == key {
+                    near_days(s, mut v, k, lines.view_of(), layout)
+                } else {
+                    all_days(s, mut v, k, lines.view_of(), journal_days(lines.view_of(), s.settings.filter))
+                }
+            }
+        }
+    }
+}
+
+priv fn all_days(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, lines: [model.JournalLine],
+    days: Vec<screens.JournalDay>) {
+    for d in 0..days.len() {
+        v.col_ix(d, ui.Box {}) { mut v =>
+            day_head(s, mut v, k, d, days[d].date)
+            for i in 0..days[d].lines.len() { log_line(mut v, k, i, lines[days[d].lines[i]]) }
+        }
+    }
+}
+
+/// Only what stands within a window of the scroll is declared; the rest leaves its height.
+priv fn near_days(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, lines: [model.JournalLine],
+    layout: screens.JournalLayout) {
+    let from = s.settings.journal_top - s.settings.journal_height
+    let to = s.settings.journal_top + 2.0 * s.settings.journal_height
+    let y: f32 = 10.0
+    let skipped: f32 = 0.0
+    let gaps = 0u64
+    for d in 0..layout.days.len() {
+        let tall = layout.heads[d]
+        for h in layout.rows[d] { tall += h }
+        if y + tall < from || y > to {
+            y += tall
+            skipped += tall
+            continue
+        }
+        if skipped > 0.0 {
+            v.rect("gap$gaps", ui.Box { h: .Fixed { pt: skipped } })
+            gaps += 1u64
+            skipped = 0.0
+        }
+        v.col_ix(d, ui.Box {}) { mut v =>
+            let above: f32 = 0.0
+            let head = layout.heads[d]
+            if y + head >= from && y <= to { day_head(s, mut v, k, d, layout.days[d].date) }
+            else { above = head }
+            y += head
+            let drawn = false
+            let below: f32 = 0.0
+            for i in 0..layout.rows[d].len() {
+                let h = layout.rows[d][i]
+                if y + h < from { above += h }
+                else if y > to { below += h }
+                else {
+                    if !drawn && above > 0.0 { v.rect("above", ui.Box { h: .Fixed { pt: above } }) }
+                    drawn = true
+                    log_line(mut v, k, i, lines[layout.days[d].lines[i]])
+                }
+                y += h
+            }
+            if !drawn && above > 0.0 { v.rect("above", ui.Box { h: .Fixed { pt: above } }) }
+            if below > 0.0 { v.rect("below", ui.Box { h: .Fixed { pt: below } }) }
+        }
+    }
+    if skipped > 0.0 { v.rect("gap$gaps", ui.Box { h: .Fixed { pt: skipped } }) }
+}
+
+priv fn day_head(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, d: u64, date: model.Date) {
+    let top: f32 = if d == 0 { 2.0 } else { 12.0 }
+    v.col("head", ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top, bottom: 8.0 } }) { mut v =>
+        para(mut v, k, "title", journal_day_title(date, s.model.settings.today), OVERLINE, k.t.text_secondary)
+    }
+}
+
+priv const LINE: screens.Type = screens.Type { sp: 11.5, line: 1.4782609, weight: 400u16, mono: true }
+
+/// Time, source and message in mono; an error takes the destructive colors.
+priv fn log_line(mut v: ui.View<screens.Act>, k: screens.Kit, i: u64, line: model.JournalLine) {
+    let error = state.journal_line_is_error(line)
+    let secondary = if error { k.t.destructive } else { k.t.text_secondary }
+    let style = v.style(if error { ui.Style { bg: .Some(screens.color(k.t.destructive_surface)) } } else { ui.Style {} })
+    v.row_ix(i, ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: 3.0, bottom: 3.0 }, style }) { mut v =>
+        // The columns are in sp: they follow the font size of the phone.
+        column(mut v, k, "time", line.time, ui.android.scaled_size(k.curve.view_of(), 58.0), secondary)
+        column(mut v, k, "source", line.source.name(), ui.android.scaled_size(k.curve.view_of(), 44.0), secondary)
+        v.col("message", ui.Box {}) { mut v =>
+            para(mut v, k, "text", line.message, LINE, if error { k.t.destructive } else { k.t.text })
+        }
+    }
+}
+
+priv fn column(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, width: f32, ink: u32) {
+    let style = text_style(mut v, k, LINE, ink)
+    let clip = v.style(ui.Style { clip_children: true })
+    // `softWrap = false`: the line keeps its length, and its column cuts it where it ends, in a letter if need be.
+    let whole = std.num.max<f32>(v.measure_text(content, k.font(LINE)), width)
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: k.line_box(LINE) }, style: clip }) { mut v =>
+        v.text_box("text", content, .Fixed { pt: whole }, .Fill, style)
+        as_text(mut v)
+    }
+}
+
+fn clear_dialog(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    if !s.settings.confirm_clear { return }
+    dialog(mut v, k, "clear", screens.Dialog { title: "Vider le journal ?", confirm: "Vider", destructive: true, content: false },
+        .Settings { msg: .ConfirmClear }, .Settings { msg: .CloseDialog }) { mut _v => }
+}

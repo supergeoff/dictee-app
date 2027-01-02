@@ -1,0 +1,25 @@
+/// The frame around the view of `ui.android`: it refuses drags, and holds the cover of [document_cover] and the
+/// TextView of the synthesis. TalkBack reads the nodes of the view itself.
+namespace droid
+
+/// Puts the view of `activity`, alone in it so far, in such a frame.
+pub fn around_page(activity: Obj) needs { Java } fails { Thrown } {
+    // `android.R.id.content`.
+    let content = obj(activity, "android/app/Activity.findViewById(I)Landroid/view/View;", [.Int { v: 0x01020002 }])?
+    let view = first_child(content)?
+    let frame = Java.make("top/supergeoff/dictee/Around(Landroid/content/Context;)", [.Obj { o: activity }])?
+    unit(frame, "android/view/View.setId(I)V", [.Int { v: Java.static_call("android/view/View.generateViewId()I", [])?.as_int() }])?
+    unit(content, "android/view/ViewGroup.removeView(Landroid/view/View;)V", [.Obj { o: view }])?
+    unit(frame, "android/view/ViewGroup.addView(Landroid/view/View;)V", [.Obj { o: view }])?
+    // Gone, and nothing to read.
+    let cover = Java.make("android/view/View(Landroid/content/Context;)", [.Obj { o: activity }])?
+    unit(cover, "android/view/View.setVisibility(I)V", [.Int { v: 8 }])?
+    unit(cover, "android/view/View.setImportantForAccessibility(I)V", [.Int { v: 2 }])?
+    unit(frame, "android/view/ViewGroup.addView(Landroid/view/View;)V", [.Obj { o: cover }])?
+    unit(content, "android/view/ViewGroup.addView(Landroid/view/View;)V", [.Obj { o: frame }])?
+    watch_editor(view, int(frame, "android/view/View.getId()I", [])?)?
+}
+
+fn first_child(group: Obj) -> Obj needs { Java } fails { Thrown } {
+    obj(group, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 0 }])?
+}

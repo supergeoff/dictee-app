@@ -1,0 +1,301 @@
+/// Proofs of the inventory lines of the requests of processing.
+namespace app
+
+/// Drive as the script tells: "authorize" no or fail, "list" fail, "email" none, fail or an address.
+layer Cloud.Scripted: Cloud, CloudFake needs { FlScript } {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<model.DriveFile>>> = std.sync.Shared.new_mutex<Vec<model.DriveFile>>([])
+
+    fn drive_files(entries: Vec<model.DriveFile>) { std.sync.Shared.with_mutex(held, { mut s => s = entries.clone() }) }
+    fn refuse_trash(id: str) {}
+    fn trashed() -> Vec<str> { [] }
+    fn authorize() -> bool fails { model.Failed } {
+        let word = FlScript.take("cloud")
+        if word == "cancel" { fail pr_cancelled() }
+        if word == "fail" { fail model.Failed { why: .Network, message: "délai dépassé" } }
+        word != "no"
+    }
+    fn list_entries(folder_id: str) -> Vec<model.DriveFile> fails { model.Failed } {
+        let word = FlScript.take("list $folder_id")
+        if word == "cancel" { fail pr_cancelled() }
+        if word == "fail" { fail model.Failed { why: .Network, message: "coupé" } }
+        std.sync.Shared.with_mutex(held, { mut s => s.clone() })
+    }
+    fn account_email() -> Option<str> fails { model.Failed } {
+        let word = FlScript.take("email")
+        if word == "cancel" { fail pr_cancelled() }
+        if word == "fail" { fail model.Failed { why: .Network, message: "coupé" } }
+        if word == "none" { .None } else if word.is_empty() { .Some("someone@example.invalid") } else { .Some(word) }
+    }
+    fn trash(file_id: str) fails { model.Failed } {}
+}
+
+/// A `Task` of Google that was cancelled.
+fn pr_cancelled() -> model.Failed { model.Failed { why: .Cancelled, message: "" } }
+
+fn pr_log() -> str needs { state.Journal } { state.Journal.export_text() ?? "" }
+
+fn pr_status(code: i32, body: str) needs { net.HttpFake } {
+    net.HttpFake.answer(net.Response { code, headers: [], body: std.bytes.of_str(body) })
+}
+
+fn pr_drive(local: model.LocalState) -> model.LocalState {
+    let next = local.clone()
+    next.drive_enabled = true
+    next.drive_account = .Some("someone@example.invalid")
+    next
+}
+
+fn pr_known(id: str, name: str) -> model.KnownFolder { model.KnownFolder { id: id.clone(), name: name.clone(), origin: .Picked } }
+
+fn pr_listing() -> model.DriveListing { model.DriveListing { files: Map.new(), entries: [] } }
+
+fn pr_ok(work: Result<(), model.Failed>) { assert work is .Ok(_) }
+
+fn pr_run(core: app.Core, flows: app.Flows, jobs: Vec<app.Job>) needs { FlowMachine } {
+    for job in jobs { if job is .Flow { job } { fl_job(core, flows, job) } }
+}
+
+fn pr_error(steps: model.StepErrors) -> model.LocalState needs { model.Keys, model.FolderFake } {
+    let local = fl_state()
+    local.errors.insert(FL_NAME.clone(), steps.clone())
+    local
+}
+
+test "the swipe answers for an unknown, busy, done, recoverable or transcribable recording" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let other = "20260109120000"
+        let local = fl_state()
+        local.box_list = [ck_entry(FL_NAME), ck_entry(other)]
+        local.transcription_settings = model.TranscriptionSettings {}
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        assert process_one(core, "inconnu").is_empty()
+        assert ck_live(core).notice.is_none()
+        assert process_one(core, FL_NAME) == [.Flow { job: fl_byhand() }]
+        assert process_one(core, other) == [.Core { job: .Recover { names: .Some([other.clone()]), process_after: true } }]
+        core.live.with({ mut v => v.live.recovering = true })
+        assert process_one(core, other).is_empty()
+        assert ck_live(core).notice == .Some("Traitement en cours")
+        core.live.with({ mut v =>
+            v.live.recovering = false
+            v.live.notice = .None
+            v.live.send_names = [FL_NAME.clone()]
+        })
+        assert process_one(core, FL_NAME).is_empty()
+        assert ck_live(core).notice == .Some("Traitement en cours")
+        core.live.with({ mut v => v.live.send_names = [] })
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        model.FolderFake.put("folder", "Call-$FL_NAME.md", std.bytes.of_str("# md"))
+        pr_ok(try read_phone(core))
+        assert process_one(core, FL_NAME).is_empty()
+        assert ck_live(core).notice == .Some("Déjà traité")
+        core.release()
+    }
+}
+
+test "exclusions are announced and every recording gets its line" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let missing = "20260109120000"
+        let local = fl_state()
+        local.box_list = [ck_entry(FL_NAME), ck_entry(missing)]
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        model.FolderFake.put("folder", "Call-$FL_NAME.md", std.bytes.of_str("# md"))
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p1")
+        fl_job(core, flows, .Transcribe { names: .Some([FL_NAME.clone(), missing.clone()]), request: .Missing, announce: false, resume: false })
+        assert ck_live(core).message == .Some("Sans MP3 exploitable sur le téléphone : $missing. VTT et MD déjà présents : $FL_NAME.")
+        let log = pr_log()
+        assert log.contains("STT $missing : demande écartée, MP3 absent sur le téléphone")
+        core.live.consume_message()
+        fl_job(core, flows, .Transcribe { names: .None, request: .Missing, announce: false, resume: false })
+        assert ck_live(core).message == .Some("Aucun VTT ou MD à créer pour les enregistrements exploitables.")
+        core.live.consume_message()
+        fl_job(core, flows, .Transcribe { names: .Some([missing.clone()]), request: .RedoMd, announce: false, resume: false })
+        assert ck_live(core).message.is_none()
+        flows.release()
+        core.release()
+    }
+}
+
+test "only a missing MD without synthesis settings says to fill them in" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = fl_state()
+        local.synthesis_settings = model.SynthesisSettings {}
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p2")
+        fl_job(core, flows, fl_byhand())
+        assert ck_live(core).message == .Some("Réglages de synthèse à compléter. Ouvre Réglages, rubrique Synthèse.")
+        assert pr_log().contains("LLM Call-$FL_NAME : réglages de synthèse à compléter")
+        flows.release()
+        core.release()
+    }
+}
+
+test "a request that fails is written twice and told, on the source of its work" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = fl_state()
+        local.transcription_settings = model.TranscriptionSettings {}
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p3")
+        fl_job(core, flows, fl_byhand())
+        let message = ck_live(core).message ?? ""
+        assert !message.is_empty()
+        let log = pr_log()
+        assert log.contains("STT erreur : demande : $message")
+        assert log.contains("APP erreur : transcription : $message")
+        assert core.live.with({ mut v => v.works }) == 0
+        flows.release()
+        core.release()
+    }
+}
+
+test "taking up an unknown synthesis is written and told, and no work stays counted" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/p4")
+        fl_job(core, flows, .RetrySynthesis { id: "absent" })
+        let message = ck_live(core).message ?? ""
+        assert core.live.with({ mut v => v.works }) == 0
+        if !message.is_empty() { assert pr_log().contains("LLM erreur : reprise de synthèse : $message") }
+        flows.release()
+        core.release()
+    }
+}
+
+test "renaming needs the VTT, tells a refusal, and without MP3 says the MD stays" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p5")
+        let ghost = work.SpeakerRename { label: model.SpeakerLabel { current: "SPEAKER_07", original: .None }, to: "Alix" }
+        fl_job(core, flows, .Rename { name: FL_NAME.clone(), renames: [ghost.clone()] })
+        assert ck_live(core).message == .Some("Le VTT n'est pas disponible sur le téléphone.")
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        pr_ok(try read_phone(core))
+        fl_job(core, flows, .Rename { name: FL_NAME.clone(), renames: [ghost] })
+        assert ck_live(core).message == .Some("Locuteur introuvable.")
+        pr_ok(try model.Folder.delete("folder", "Call-$FL_NAME.mp3"))
+        pr_ok(try read_phone(core))
+        let labels: Vec<model.SpeakerLabel> = []
+        try { labels = work.speaker_labels(std.bytes.of_str(FL_VTT).view_of())? } catch { _ => { assert false } }
+        fl_job(core, flows, .Rename { name: FL_NAME.clone(), renames: [work.SpeakerRename { label: labels[0].clone(), to: "Alix" }] })
+        assert ck_live(core).message == .Some("VTT mis à jour. Le MD ne peut pas être refait sans le MP3 sur le téléphone.")
+        assert core.repo.get().transcription_tasks.is_empty()
+        flows.release()
+        core.release()
+    }
+}
+
+test "a rename with its MP3 tells that the MD is made again, or why it cannot be" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p5b")
+        let labels: Vec<model.SpeakerLabel> = []
+        try { labels = work.speaker_labels(std.bytes.of_str(FL_VTT).view_of())? } catch { _ => { assert false } }
+        let ask = app.FlowJob.Rename { name: FL_NAME.clone(), renames: [work.SpeakerRename { label: labels[0].clone(), to: "Alix" }] }
+        fl_job(core, flows, ask)
+        assert ck_live(core).message == .Some("VTT mis à jour. Le MD va être refait avec ces noms.")
+        assert fl_count("complete") >= 1
+        // A recording that the redo leaves out is announced after it.
+        let _ = core.repo.update({ mut s => s.errors.insert(FL_NAME.clone(), model.StepErrors { recover: .Some("a") }) })
+        pr_ok(try read_phone(core))
+        let renamed = std.text.from_utf8_lossy(model.FolderFake.content("folder", "Call-$FL_NAME.vtt") ?? [])
+        try { labels = work.speaker_labels(std.bytes.of_str(renamed).view_of())? } catch { _ => { assert false } }
+        let calls = fl_count("complete")
+        fl_job(core, flows, .Rename { name: FL_NAME.clone(), renames: [work.SpeakerRename { label: labels[0].clone(), to: "Camille" }] })
+        assert (ck_live(core).message ?? "").contains("Sans MP3 exploitable sur le téléphone") && fl_count("complete") == calls
+        flows.release()
+        core.release()
+    }
+}
+
+test "stopping the follower leaves the periodic jobs and the task" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/p6")
+        try { let _ = flows.coordinator.start(.Some([FL_NAME.clone()]), .Missing, false)? } catch { _ => { assert false } }
+        let before = FlScript.called()
+        core.live.with({ mut v => v.follower = 1 })
+        stop_following(core)
+        assert core.live.with({ mut v => v.follow_stopped }) == 1
+        assert FlScript.called() == before
+        assert core.repo.get().transcription_tasks.len() == 1
+        flows.release()
+        core.release()
+    }
+}
+
+test "a send does nothing when Drive is off, one runs or the list is empty; an open request is reused" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let off = ck_core(fl_state())
+        assert send(off, .None, false).is_none() && ck_live(off).message.is_none()
+        off.release()
+        let core = ck_core(pr_drive(fl_state()))
+        pr_ok(try read_phone(core))
+        assert send(core, .Some([]), true).is_none() && ck_live(core).drive_send_request.is_none()
+        core.live.with({ mut v => v.live.sending = true })
+        assert send(core, .None, true).is_none() && ck_live(core).drive_send_request.is_none()
+        core.live.with({ mut v => v.live.sending = false })
+        assert send(core, .Some([FL_NAME.clone()]), true).is_none()
+        let first = ck_live(core).drive_send_request
+        assert first is .Some(r) && r.names == .Some([FL_NAME.clone()]) && r.customize_formats
+        assert send(core, .None, true).is_none()
+        assert ck_live(core).drive_send_request == first
+        // Cancelling closes it and sends nothing.
+        cancel_send(core)
+        assert ck_live(core).drive_send_request.is_none()
+        assert confirm_send(core, [.Mp3], [FL_NAME.clone()]).is_none()
+        assert FlScript.called().is_empty() && net.HttpFake.seen().is_empty()
+        core.release()
+    }
+}
+
+test "without formats to choose the send goes at once, and says when nothing can go" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(fl_state())
+        local.drive_send_formats = [.Md]
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        assert send(core, .None, false).is_none()
+        assert ck_live(core).message == .Some("Aucun fichier à envoyer. Maintiens le bouton pour choisir les formats.")
+        assert ck_live(core).drive_send_request.is_none()
+        core.release()
+        let local = pr_drive(fl_state())
+        local.drive_send_formats = [.Mp3]
+        let ready = ck_core(local)
+        pr_ok(try read_phone(ready))
+        assert send(ready, .None, false) is .Some(job) && job is .SendNow { displayed, .. } && displayed == [FL_NAME.clone()]
+        assert ck_live(ready).drive_send_request.is_none() && ck_live(ready).sending
+        ready.release()
+    }
+}
+
+test "the consent suspends the send, which resumes without a dialog unless Drive went off" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(fl_state())
+        local.drive_send_formats = [.Mp3]
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p7")
+        FlScript.say("authorize", "consent")
+        if send(core, .None, false) is .Some(job) { fl_job(core, flows, job) }
+        assert net.HttpFake.seen().is_empty() && !ck_live(core).sending
+        assert on_google_result(core, true) is .Some(job) && job is .SendNow { displayed, .. } && displayed == [FL_NAME.clone()]
+        assert ck_live(core).drive_send_request.is_none()
+        core.live.with({ mut v =>
+            v.live.sending = false
+            v.live.send_names = []
+            v.after_google = .Some(.Send { request: model.DriveSendRequest { names: .None, formats: [.Mp3] }, displayed: [FL_NAME.clone()] })
+        })
+        let _ = core.repo.update({ mut s => s.drive_enabled = false })
+        assert on_google_result(core, true).is_none() && !ck_live(core).sending
+        flows.release()
+        core.release()
+    }
+}

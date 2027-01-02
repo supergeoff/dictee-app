@@ -1,0 +1,65 @@
+namespace app
+
+priv layer Processing.Refusing: Processing {
+    fn reconcile_tasks() fails { model.Failed } { fail model.Failed { why: .Other, message: "panne" } }
+    fn reconcile_automatic() fails { model.Failed } { fail model.Failed { why: .Other, message: "panne" } }
+    fn resume_following() fails { model.Failed } { fail model.Failed { why: .Other, message: "panne" } }
+}
+
+priv layer app.Google.Broken: app.Google {
+    fn token(account: Option<str>) -> str fails { model.Failed } { "jeton" }
+    fn clear(account: Option<str>, token: str) fails { model.Failed } {}
+    fn authorize_or_ask() -> bool fails { model.Failed } { true }
+    fn open_picker() -> bool fails { model.Failed } { fail model.Failed { why: .Other, message: "panne" } }
+    fn revoke(account: str) fails { model.Failed } { fail model.Failed { why: .Other, message: "panne" } }
+}
+
+priv layer Cloud.Anonymous: app.Cloud {
+    fn authorize() -> bool fails { model.Failed } { false }
+    fn list_entries(folder_id: str) -> Vec<model.DriveFile> fails { model.Failed } { [] }
+    fn account_email() -> Option<str> fails { model.Failed } { .None }
+    fn trash(file_id: str) fails { model.Failed } {}
+}
+
+test "a reconciliation that fails says which part, in the journal" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, Processing.Refusing } {
+        let core = ck_core(ck_state())
+        errdefer core.release()
+        provide { BoxHost.Memory } { reconcile_processing(core) }
+        let lines = model.LogFake.lines()
+        assert lines.contains("APP erreur : Reprise des traitements impossible : panne")
+        assert lines.contains("APP erreur : Programmation automatique impossible : panne")
+        assert lines.contains("APP erreur : Reprise du suivi impossible : panne")
+        core.release()
+    }
+}
+
+priv fn journaled(message: str) -> bool needs { state.Journal } {
+    let lines: Vec<model.JournalLine> = []
+    try { lines = state.Journal.lines()? } catch { _ => { assert false } }
+    lines.any({ l => l.message == message })
+}
+
+test "a phone failure of a deletion goes to the files source of the journal" {
+    assert failure_source("Téléphone : a.mp3 : panne") == .Fs
+}
+
+test "the picker and the revocation say why they failed, an unknown account too" {
+    provide { FlBase, state.Journal.Live("/journal"), app.Google.Broken } {
+        let core = ck_core(fl_drive())
+        errdefer core.release()
+        provide { Cloud.Memory } {
+            open_picker(core)?
+            assert journaled("erreur : sélecteur : panne")
+            assert ck_live(core).message == .Some("Sélecteur Drive indisponible")
+            disconnect_google(core)?
+            assert journaled("erreur : révocation : panne")
+        }
+        provide { Cloud.Anonymous } {
+            core.repo.update_durably({ mut s => s.drive_account = .None })?
+            disconnect_google(core)?
+            assert journaled("Compte Google inconnu, accès non révoqué")
+        }
+        core.release()
+    }
+}

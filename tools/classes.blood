@@ -1,0 +1,177 @@
+/// The classes that Android creates or calls. Their native methods are exported by the package `host`, as
+/// `Java_top_supergeoff_dictee_<class>_<method>`.
+namespace tools
+
+pub const HOME: str = "top/supergeoff/dictee"
+priv const FAKE: str = "top/supergeoff/fake"
+priv fn m(move name: str, move descriptor: str) -> Method { Method { name, descriptor } }
+priv fn p(move name: str, move descriptor: str) -> Method { Method { name, descriptor, access: PROTECTED } }
+
+pub fn classes() -> Vec<Class> {
+    let bundle = "(Landroid/os/Bundle;)V"
+    let gatt = "Landroid/bluetooth/BluetoothGatt;"
+    let characteristic = "Landroid/bluetooth/BluetoothGattCharacteristic;"
+    let descriptor = "Landroid/bluetooth/BluetoothGattDescriptor;"
+    let uri = "Landroid/net/Uri;"
+    let text = "Ljava/lang/String;"
+    let values = "Landroid/content/ContentValues;"
+    let params = "(Landroid/app/job/JobParameters;)Z"
+    let player = "Landroid/media/MediaPlayer;"
+    [
+        // The state of the app is behind `engine`. The class is loaded before any other one of the app.
+        Class { name: "$HOME/App", parent: "android/app/Application", methods: [m("onCreate", "()V")], longs: ["engine"], library: .Some("app") },
+        Class {
+            name: "$HOME/MainActivity"
+            parent: "android/app/Activity"
+            methods: [
+                p("onCreate", bundle.clone()), p("onStart", "()V"), p("onStop", "()V"), p("onDestroy", "()V"),
+                m("onConfigurationChanged", "(Landroid/content/res/Configuration;)V"), m("onBackPressed", "()V"),
+                p("onActivityResult", "(IILandroid/content/Intent;)V"),
+                m("onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V"),
+            ]
+        },
+        Class {
+            name: "$HOME/WorkService"
+            parent: "android/app/Service"
+            methods: [
+                m("onCreate", "()V"), m("onStartCommand", "(Landroid/content/Intent;II)I"), m("onDestroy", "()V"),
+                m("onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;"), m("onTimeout", "(I)V"), m("onTimeout", "(II)V"),
+            ]
+        },
+        Class { name: "$HOME/ResumeJob", parent: "android/app/job/JobService", methods: [m("onStartJob", params.clone()), m("onStopJob", params.clone())] },
+        Class {
+            name: "$HOME/FileShare"
+            parent: "android/content/ContentProvider"
+            methods: [
+                m("onCreate", "()Z"),
+                m("getType", "($uri)$text"),
+                m("query", "($uri[$text$text[$text$text)Landroid/database/Cursor;"),
+                m("openFile", "($uri$text)Landroid/os/ParcelFileDescriptor;"),
+                m("insert", "($uri$values)$uri"),
+                m("update", "($uri$values$text[$text)I"),
+                m("delete", "($uri$text[$text)I"),
+            ]
+        },
+        // Those of the TextView of the synthesis, which needs no `id`.
+        Class {
+            name: "$HOME/Touch"
+            interfaces: ["android/view/View$$OnTouchListener"]
+            methods: [
+                m("onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z"),
+            ]
+        },
+        // What follows the text of the native editor. Its `id` is the frame of the view.
+        Class {
+            name: "$HOME/Typing"
+            interfaces: ["android/text/TextWatcher"]
+            methods: [
+                m("beforeTextChanged", "(Ljava/lang/CharSequence;III)V"), m("onTextChanged", "(Ljava/lang/CharSequence;III)V"),
+                m("afterTextChanged", "(Landroid/text/Editable;)V"),
+            ]
+            with_id: true
+        },
+        // The frame of the view, which takes nothing that another application drags.
+        Class {
+            name: "$HOME/Around"
+            parent: "android/widget/FrameLayout"
+            methods: [m("dispatchDragEvent", "(Landroid/view/DragEvent;)Z")]
+            gives: .Some("Landroid/content/Context;")
+        },
+        // Those below are made by the app itself. Their `id` says who listens.
+        Class { name: "$HOME/Task", interfaces: ["java/lang/Runnable"], methods: [m("run", "()V")], with_id: true },
+        Class {
+            name: "$HOME/Gatt"
+            parent: "android/bluetooth/BluetoothGattCallback"
+            methods: [
+                m("onConnectionStateChange", "(${gatt}II)V"), m("onMtuChanged", "(${gatt}II)V"),
+                m("onServicesDiscovered", "(${gatt}I)V"), m("onDescriptorWrite", "($gatt${descriptor}I)V"),
+                m("onCharacteristicWrite", "($gatt${characteristic}I)V"),
+                // Android 13 and later call the first one, the others the second.
+                m("onCharacteristicChanged", "($gatt${characteristic}[B)V"),
+                m("onCharacteristicChanged", "($gatt$characteristic)V"),
+            ]
+            with_id: true
+        },
+        Class {
+            name: "$HOME/Scan"
+            parent: "android/bluetooth/le/ScanCallback"
+            methods: [m("onScanResult", "(ILandroid/bluetooth/le/ScanResult;)V"), m("onScanFailed", "(I)V")]
+            with_id: true
+        },
+        Class {
+            name: "$HOME/Player"
+            interfaces: [
+                "android/media/MediaPlayer$$OnPreparedListener", "android/media/MediaPlayer$$OnCompletionListener",
+                "android/media/MediaPlayer$$OnErrorListener",
+            ]
+            methods: [
+                m("onPrepared", "($player)V"), m("onCompletion", "($player)V"), m("onError", "(${player}II)Z"),
+            ]
+            with_id: true
+        },
+    ]
+}
+
+/// What Robolectric lacks, for the tests of `robo/`. No rule keeps the package `top.supergeoff.fake`, and nothing
+/// refers to it: R8 leaves it out of the APK.
+pub fn doubles() -> Vec<Class> {
+    let text = "Ljava/lang/String;"
+    let uri = "Landroid/net/Uri;"
+    let bundle = "Landroid/os/Bundle;"
+    let task = "Lcom/google/android/gms/tasks/Task;"
+    let identity = "Lcom/google/android/gms/auth/api/identity"
+    [
+        Class {
+            name: "$FAKE/Documents"
+            parent: "android/content/ContentProvider"
+            methods: [
+                m("onCreate", "()Z"), m("query", "($uri[$text$text[$text$text)Landroid/database/Cursor;"),
+                m("openFile", "($uri$text)Landroid/os/ParcelFileDescriptor;"), m("call", "($text$text$bundle)$bundle"),
+            ]
+        },
+        Class {
+            name: "$FAKE/KeyStore"
+            parent: "java/security/KeyStoreSpi"
+            methods: [m("engineLoad", "(Ljava/io/InputStream;[C)V"), m("engineGetKey", "($text[C)Ljava/security/Key;")]
+        },
+        Class {
+            name: "$FAKE/KeyMaker"
+            parent: "javax/crypto/KeyGeneratorSpi"
+            methods: [
+                m("engineInit", "(Ljava/security/spec/AlgorithmParameterSpec;Ljava/security/SecureRandom;)V"),
+                m("engineGenerateKey", "()Ljavax/crypto/SecretKey;"),
+            ]
+        },
+        Class {
+            name: "$FAKE/AuthClient"
+            interfaces: ["com/google/android/gms/auth/api/identity/AuthorizationClient"]
+            methods: [
+                m("authorize", "($identity/AuthorizationRequest;)$task"),
+                m("getAuthorizationResultFromIntent", "(Landroid/content/Intent;)$identity/AuthorizationResult;"),
+                m("revokeAccess", "($identity/RevokeAccessRequest;)$task"),
+                m("clearToken", "($identity/ClearTokenRequest;)$task"),
+            ]
+        },
+        // Put under the application: Android refuses the service to it.
+        Class {
+            name: "$FAKE/Refusing"
+            parent: "android/app/Application"
+            methods: [m("startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;")]
+        },
+        // Put there too: each of these throws.
+        Class {
+            name: "$FAKE/Broken"
+            parent: "android/app/Application"
+            methods: [
+                m("checkSelfPermission", "($text)I"), m("getCacheDir", "()Ljava/io/File;"),
+                m("getSharedPreferences", "(${text}I)Landroid/content/SharedPreferences;"),
+            ]
+        },
+        Class {
+            name: "$FAKE/Handler"
+            interfaces: ["java/lang/Thread$$UncaughtExceptionHandler"]
+            methods: [m("uncaughtException", "(Ljava/lang/Thread;Ljava/lang/Throwable;)V")]
+        },
+        Class { name: "$FAKE/Body", interfaces: ["java/lang/Runnable"], methods: [m("run", "()V")], with_id: true },
+    ]
+}

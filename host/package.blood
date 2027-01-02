@@ -1,0 +1,31 @@
+/// The library of the APK: the application with its screen, over the official Vulkan host of `ui.android`, whose
+/// sources `tools` copies into `host/vendor` from the package that `package.lock` pins.
+Package {
+    name: "host"
+    entry: "host.main"
+    deps: [
+        Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "state", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "app", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "droid", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jni", allow_ffi: true }
+        Dep { name: "screens", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_android_*", "JNI_OnLoad", "Java_*", "@indirect"]
+        common: Link {
+            c_sources: [
+                "vendor/android/host/native_activity.c"
+                "vendor/android/host/vulkan_android.c"
+                "vendor/android/host/vulkan_text_android.c"
+                "vendor/android/host/text_android.c"
+                "vendor/android/host/text_atlas_android.c"
+            ]
+            include_dirs: ["vendor/android"]
+            c_flags: ["-std=c23", "-DBLOOD_ANDROID_VIEW"]
+            libs: ["android", "log", "m", "dl"]
+        }
+    }
+}

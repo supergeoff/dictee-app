@@ -1,0 +1,133 @@
+/// The draft of the transcription settings, in memory only. No derive(Show):
+/// it holds the key being typed.
+namespace screens
+
+@derive(Eq)
+pub struct TranscriptionDraft {
+    pub base_url: str = "/v1"
+    pub language: str = "auto"
+    pub model_name: str = "dictee-diarize"
+    pub secret: str = ""
+    pub initialized: bool = false
+    pub saving: bool = false
+    pub message: Option<str> = .None
+    pub glossary: str = ""
+    pub glossary_input: str = ""
+    /// The save being waited for, and the glossary it sends.
+    priv request: u64 = 0
+    priv sent: str = ""
+}
+
+@derive(Eq, Copy)
+pub enum TranscriptionField { BaseUrl, Secret, Language, ModelName, GlossaryInput }
+
+pub fn TranscriptionDraft.initialize(mut d: screens.TranscriptionDraft, s: model.TranscriptionSettings) {
+    if d.initialized { return }
+    d = screens.TranscriptionDraft { base_url: s.base_url.clone(), language: s.language.clone(),
+        model_name: s.model.clone(), glossary: s.glossary.clone(), initialized: true }
+}
+
+priv fn TranscriptionDraft.editable(d: screens.TranscriptionDraft) -> bool { d.initialized && !d.saving }
+
+/// Any edit clears the message.
+pub fn TranscriptionDraft.edit(mut d: screens.TranscriptionDraft, field: screens.TranscriptionField, value: str) {
+    if !d.editable() { return }
+    let text = value.clone()
+    match field {
+        .BaseUrl => d.base_url = text,
+        .Secret => d.secret = text,
+        .Language => d.language = text,
+        .ModelName => d.model_name = text,
+        .GlossaryInput => d.glossary_input = text,
+    }
+    d.message = .None
+}
+
+pub fn TranscriptionDraft.add_entry(mut d: screens.TranscriptionDraft) {
+    if !d.editable() { return }
+    let candidate = work.glossary_append(d.glossary, d.glossary_input)
+    let error = work.glossary_validation_error(candidate)
+    if error is .None {
+        d.glossary = candidate.clone()
+        d.glossary_input = ""
+    }
+    d.message = error.clone()
+}
+
+pub fn TranscriptionDraft.remove_entry(mut d: screens.TranscriptionDraft, index: u64) {
+    if !d.editable() { return }
+    d.glossary = work.glossary_remove(d.glossary, index.to_i64())
+    d.message = .None
+}
+
+/// The request to send, or None with the message that says why.
+pub fn TranscriptionDraft.submit(mut d: screens.TranscriptionDraft, request: u64) -> Option<screens.SettingsAsk> {
+    if !d.editable() { return .None }
+    let glossary = work.glossary_append(d.glossary, d.glossary_input)
+    if work.glossary_validation_error(glossary) is .Some(error) {
+        d.message = .Some(error.clone())
+        return .None
+    }
+    let settings = model.TranscriptionSettings { base_url: model.trim(d.base_url), language: model.trim(d.language),
+        model: model.trim(d.model_name), glossary: glossary.clone() }
+    if !state.is_valid_transcription_base_url(settings.base_url) {
+        d.message = .Some(state.INVALID_ADDRESS_MESSAGE.clone())
+        return .None
+    }
+    d.saving = true
+    d.message = .None
+    d.request = request
+    d.sent = move glossary
+    .Some(.SaveTranscription { request, settings: move settings, secret: screens.Secret { text: d.secret.clone() } })
+}
+
+pub fn TranscriptionDraft.finish(mut d: screens.TranscriptionDraft, done: screens.TranscriptionDone) {
+    if !d.saving || done.request != d.request { return }
+    d.saving = false
+    let message: str = match done.outcome {
+        .Saved => {
+            d.secret = ""
+            d.glossary = d.sent.clone()
+            d.glossary_input = ""
+            "Réglages de transcription enregistrés"
+        }
+        .Interrupted => "Enregistrement interrompu. Réessaie."
+        .InvalidAddress => state.INVALID_ADDRESS_MESSAGE.clone()
+        .Failed => "Impossible d’enregistrer les réglages de transcription. Réessaie."
+    }
+    d.message = .Some(message.clone())
+}
+
+priv fn abandoned_message(t: model.TranscriptionTask) -> Option<str> {
+    let name = t.recording_name.clone()
+    let reason = t.suspension_reason ?? ""
+    if t.phase == .Cancelled && reason == work.LOCAL_ABANDON_WARNING { return .Some("$name : ${work.LOCAL_ABANDON_WARNING}") }
+    if !t.suspended || t.phase.is_terminal() { return .None }
+    if records.is_local_transcription_abandon(t) {
+        let lead: str = if t.suspension_reason is .None || reason == state.INVALID_TASK_CONTEXT_REASON {
+            ""
+        } else if reason == state.INVALID_TASK_ADDRESS_REASON {
+            "adresse de serveur invalide. Cette tâche ne peut pas changer de serveur ; crée une nouvelle tâche après avoir vérifié les réglages. "
+        } else {
+            "$reason "
+        }
+        let context = state.INVALID_TASK_CONTEXT_REASON.clone()
+        return .Some("$name : $lead$context")
+    }
+    if reason.contains("Clé inaccessible") {
+        return .Some("$name : clé inaccessible. La nouvelle clé ne modifie pas cette tâche ; il faudra la relancer avec les nouveaux réglages.")
+    }
+    if t.server_address.is_empty() {
+        return .Some("$name : adresse de serveur invalide. Cette tâche ne peut pas changer de serveur ; crée une nouvelle tâche après avoir vérifié les réglages.")
+    }
+    .None
+}
+
+/// The suspensions to fix and the local abandons, one line per task.
+pub fn transcription_task_messages(tasks: [model.TranscriptionTask]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tasks {
+        if abandoned_message(t) is .Some(m) { out.push(m.clone()) }
+    }
+    out
+}

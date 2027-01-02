@@ -1,0 +1,224 @@
+namespace records
+
+priv const UD_A: str = "20261117120000"
+priv const UD_B: str = "20261117120100"
+
+priv fn ud_destination() -> model.DriveDestination { model.DriveDestination { account: "account", folder_id: "folder" } }
+
+priv fn ud_local() -> model.LocalState {
+    model.LocalState { drive_account: .Some("account"), chosen_folder_id: .Some("folder"), drive_enabled: true }
+}
+
+priv fn ud_phone(name: str, kind: model.FileKind) -> Option<model.PhoneFile> {
+    .Some(model.PhoneFile { file_name: record_file_name(.Note, name, kind), size: 1 })
+}
+
+priv fn ud_all(name: str) -> model.PhoneFiles {
+    model.PhoneFiles { mp3: ud_phone(name, .Mp3), vtt: ud_phone(name, .Vtt), md: ud_phone(name, .Md) }
+}
+
+priv fn ud_rec(name: str, on_box: bool, move files: model.PhoneFiles) -> model.Recording {
+    model.Recording { name: name.clone(), r#type: .Note, size: 1, on_box, phone_files: files, state: .OnBox }
+}
+
+priv fn ud_drive(name: str, kind: model.FileKind) -> model.DriveFile {
+    model.DriveFile { id: "id-${kind.ext()}-$name", name: record_file_name(.Note, name, kind), size: 1 }
+}
+
+priv fn ud_listing(files: [model.DriveFile]) -> Option<model.DriveListing> {
+    .Some(model.DriveListing { files: Map.new(), entries: files.to_vec() })
+}
+
+/// The state with a receipt `sha` for each of these files.
+priv fn ud_proven(files: [model.DriveFile]) -> model.LocalState {
+    let local = ud_local()
+    for f in files {
+        local.drive_receipts.push(model.DriveReceipt { destination: ud_destination(), file_name: f.name.clone(), drive_file_id: f.id.clone(), sha256: "sha" })
+    }
+    local
+}
+
+priv fn ud_hashes(sha: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert(record_file_name(.Note, UD_A, .Vtt), sha.clone())
+    out.insert(record_file_name(.Note, UD_A, .Md), sha.clone())
+    out
+}
+
+priv fn ud_plan(
+    mode: model.DeletionMode,
+    recordings: [model.Recording],
+    drive: Option<model.DriveListing>,
+    local: model.LocalState,
+    sha: str = "sha",
+) -> model.UnifiedDeletionPlan fails { model.Failed } {
+    let selected: Vec<str> = [r.name.clone() for r in recordings]
+    plan_unified_deletion(mode, recordings, selected, ["other", UD_B], drive, local, .Some("address"), .Some("uri"), ud_hashes(sha), true)?
+}
+
+priv fn ud_target(name: str, box: bool, phone: bool, move drive_files: Vec<model.DriveFile> = []) -> model.DeletionTarget {
+    model.DeletionTarget { name: name.clone(), box, phone, drive_files }
+}
+
+test "Drive files of a recording: prefixed names and the old MP3, not the others" {
+    let legacy = model.DriveFile { id: "old", name: "$UD_A.mp3", size: 1 }
+    let files = drive_files_of(UD_A, ud_listing([ud_drive(UD_A, .Vtt), legacy.clone(), ud_drive(UD_B, .Mp3)]))
+    assert files == [ud_drive(UD_A, .Vtt), legacy]
+    assert drive_files_of(UD_A, .None).is_empty()
+}
+
+test "everywhere aims at the box, the phone and the Drive files, once per name" {
+    let files: Vec<model.DriveFile> = [ud_drive(UD_A, .Mp3), ud_drive(UD_A, .Vtt)]
+    let a = ud_rec(UD_A, true, ud_all(UD_A))
+    let empty = ud_rec("20261117120200", false, model.PhoneFiles {})
+    let plan = ud_plan(.Everywhere, [a.clone(), a, empty, ud_rec(UD_B, true, model.PhoneFiles {})], ud_listing(files), ud_local())?
+    assert plan.targets == [ud_target(UD_A, true, true, files.clone()), ud_target(UD_B, true, false)]
+    assert !plan.drive_skipped && plan.blocked_names == [UD_B]
+    assert plan.box_address == .Some("address") && plan.folder_uri == .Some("uri")
+}
+
+test "disabled Drive is left alone and said so when it holds files" {
+    let local = ud_local()
+    local.drive_enabled = false
+    let plan = ud_plan(.Everywhere, [ud_rec(UD_A, true, model.PhoneFiles {})], ud_listing([ud_drive(UD_A, .Mp3)]), local)?
+    assert plan.targets == [ud_target(UD_A, true, false)] && plan.drive_skipped
+    assert !ud_plan(.Everywhere, [ud_rec(UD_A, true, model.PhoneFiles {})], .None, local)?.drive_skipped
+}
+
+test "free space skips a recording whose recovery failed and never aims at Drive" {
+    let files: Vec<model.DriveFile> = [ud_drive(UD_A, .Mp3), ud_drive(UD_A, .Vtt), ud_drive(UD_A, .Md)]
+    let rs: Vec<model.Recording> = [ud_rec(UD_A, true, ud_all(UD_A))]
+    let local = ud_proven(files)
+    let fine = ud_plan(.FreeSpace, rs, ud_listing(files), local)?
+    assert fine.targets == [ud_target(UD_A, true, true)] && !fine.drive_skipped
+    local.errors.insert(UD_A.clone(), model.StepErrors { recover: .Some("interrompue") })
+    assert ud_plan(.FreeSpace, rs, ud_listing(files), local)?.targets.is_empty()
+}
+
+test "free space frees the phone only when Drive proves the current documents" {
+    let docs: Vec<model.DriveFile> = [ud_drive(UD_A, .Vtt), ud_drive(UD_A, .Md)]
+    let rs: Vec<model.Recording> = [ud_rec(UD_A, true, ud_all(UD_A))]
+    let kept: Vec<model.DeletionTarget> = [ud_target(UD_A, true, false)]
+    assert ud_plan(.FreeSpace, rs, ud_listing(docs), ud_proven(docs), "changed")?.targets == kept
+    assert ud_plan(.FreeSpace, rs, ud_listing(docs), ud_proven([ud_drive(UD_A, .Vtt)]))?.targets == kept
+    assert ud_plan(.FreeSpace, rs, .None, ud_proven(docs))?.targets == kept
+    let off = ud_proven(docs)
+    off.drive_enabled = false
+    assert ud_plan(.FreeSpace, rs, ud_listing(docs), off)?.targets == kept
+    let lost = ud_proven(docs)
+    lost.drive_account = .None
+    assert ud_plan(.FreeSpace, rs, ud_listing(docs), lost)?.targets == kept
+    // A document absent from the phone needs a confirmed copy.
+    let partial: Vec<model.Recording> = [ud_rec(UD_A, true, model.PhoneFiles { mp3: ud_phone(UD_A, .Mp3), md: ud_phone(UD_A, .Md) })]
+    assert ud_plan(.FreeSpace, partial, ud_listing(docs), ud_proven(docs))?.targets == [ud_target(UD_A, true, true)]
+}
+
+test "free space frees the box only with an MP3 on the phone or proven on Drive" {
+    let docs: Vec<model.DriveFile> = [ud_drive(UD_A, .Vtt), ud_drive(UD_A, .Md)]
+    let rs: Vec<model.Recording> = [ud_rec(UD_A, true, model.PhoneFiles { vtt: ud_phone(UD_A, .Vtt), md: ud_phone(UD_A, .Md) })]
+    assert ud_plan(.FreeSpace, rs, ud_listing(docs), ud_proven(docs))?.targets == [ud_target(UD_A, false, true)]
+    let mp3: Vec<model.DriveFile> = [ud_drive(UD_A, .Mp3)]
+    assert ud_plan(.FreeSpace, rs, ud_listing(mp3), ud_local())?.targets == [ud_target(UD_A, true, false)]
+    assert ud_plan(.FreeSpace, rs, .None, ud_local())?.targets.is_empty()
+}
+
+test "the MP3 is said lost when box and phone go without it on Drive" {
+    let docs: Vec<model.DriveFile> = [ud_drive(UD_A, .Vtt), ud_drive(UD_A, .Md)]
+    let rs: Vec<model.Recording> = [ud_rec(UD_A, true, ud_all(UD_A))]
+    assert ud_plan(.FreeSpace, rs, ud_listing(docs), ud_proven(docs))?.mp3_lost_names == [UD_A]
+    docs.push(ud_drive(UD_A, .Mp3))
+    assert ud_plan(.FreeSpace, rs, ud_listing(docs), ud_proven(docs))?.mp3_lost_names.is_empty()
+}
+
+test "a target is labelled by its subject, else its row title" {
+    let local = ud_local()
+    local.recording_subjects.insert(UD_A.clone(), "Réunion budget")
+    let plan = ud_plan(.Everywhere, [ud_rec(UD_A, true, model.PhoneFiles {}), ud_rec(UD_B, true, model.PhoneFiles {})], .None, local)?
+    assert plan.labels.get_cloned(UD_A) == .Some("Réunion budget")
+    assert plan.labels.get_cloned(UD_B) == .Some(row_title(.Note, UD_B)?)
+}
+
+test "unreadable Drive and unreadable phone folder are flagged with a target" {
+    let rs: Vec<model.Recording> = [ud_rec(UD_A, true, model.PhoneFiles {})]
+    assert ud_plan(.Everywhere, rs, .None, ud_local())?.drive_unreadable
+    assert !ud_plan(.Everywhere, rs, ud_listing([]), ud_local())?.drive_unreadable
+    assert !ud_plan(.Everywhere, rs, .None, model.LocalState { drive_enabled: true })?.drive_unreadable
+    assert !ud_plan(.FreeSpace, rs, .None, ud_local())?.drive_unreadable
+    let blind = plan_unified_deletion(.Everywhere, rs, [UD_A], [], .None, ud_local(), .None, .None, Map.new(), false)?
+    assert blind.phone_unreadable
+    let none = plan_unified_deletion(.Everywhere, rs, [], [], .None, ud_local(), .None, .None, Map.new(), false)?
+    assert !none.phone_unreadable && !none.drive_unreadable
+}
+
+priv fn ud_confirmed(move targets: Vec<model.DeletionTarget>) -> model.UnifiedDeletionPlan {
+    model.UnifiedDeletionPlan {
+        mode: .FreeSpace, targets, blocked_names: [], drive_skipped: false,
+        box_address: .Some("address"), folder_uri: .Some("uri"),
+    }
+}
+
+test "the fresh plan only takes levels away, and each one is noted" {
+    let vtt = ud_drive(UD_A, .Vtt)
+    let confirmed = ud_confirmed([ud_target(UD_A, true, true, [vtt.clone()]), ud_target(UD_B, true, false)])
+    confirmed.mp3_lost_names = [UD_A]
+    confirmed.drive_unreadable = true
+    let cut = restrict_deletion(confirmed, ud_confirmed([ud_target(UD_A, true, false)]))
+    assert cut.plan.targets == [ud_target(UD_A, true, false)]
+    assert cut.dropped == ["$UD_A : téléphone", "$UD_A : Drive", "$UD_B : boîtier"]
+    assert cut.plan.mp3_lost_names.is_empty() && cut.plan.drive_unreadable
+    let narrow = ud_confirmed([ud_target(UD_A, false, true)])
+    let same = restrict_deletion(narrow, ud_confirmed([ud_target(UD_A, true, true), ud_target(UD_B, true, true)]))
+    assert same.plan == narrow && same.dropped.is_empty()
+    assert restrict_deletion(confirmed, confirmed).plan.mp3_lost_names == [UD_A]
+}
+
+test "titles of the two modes" {
+    let plan = ud_confirmed([])
+    assert unified_deletion_title(plan) == "Libérer l'espace ?"
+    plan.mode = .Everywhere
+    assert unified_deletion_title(plan) == "Supprimer partout ?"
+}
+
+test "one target is named, levels are counted and empty ones left out" {
+    let plan = ud_confirmed([ud_target(UD_A, false, true)])
+    plan.mode = .Everywhere
+    plan.labels.insert(UD_A.clone(), "Réunion budget")
+    assert unified_deletion_body(plan) == ["Enregistrement : Réunion budget.", "1 enregistrement sera effacé : 1 du téléphone."]
+    plan.targets = [ud_target(UD_A, true, true, [ud_drive(UD_A, .Vtt)]), ud_target(UD_B, true, false)]
+    assert unified_deletion_body(plan) == ["2 enregistrements seront effacés : 2 du boîtier, 1 du téléphone, 1 de Drive."]
+}
+
+test "the warnings follow in order" {
+    let plan = ud_confirmed([ud_target(UD_A, true, true)])
+    plan.mp3_lost_names = [UD_A]
+    plan.drive_skipped = true
+    plan.drive_unreadable = true
+    plan.phone_unreadable = true
+    plan.blocked_names = [UD_A, UD_B]
+    assert unified_deletion_body(plan)[1..] == [
+        "Les copies Drive sont conservées.",
+        "Le MP3 ne sera plus conservé nulle part.",
+        "Drive est désactivé : ses copies ne sont pas touchées.",
+        "Drive illisible : ses copies ne seront pas touchées.",
+        "Dossier du téléphone illisible : ses fichiers ne seront pas touchés.",
+        "Enregistrements occupés : $UD_A, $UD_B. Attends la fin de leur traitement.",
+    ]
+    plan.mp3_lost_names = [UD_A, UD_B]
+    assert unified_deletion_body(plan)[2] == "Le MP3 de 2 enregistrements ne sera plus conservé nulle part."
+}
+
+test "confirmation needs a target, no block and no run in progress" {
+    let plan = ud_confirmed([ud_target(UD_A, true, false)])
+    assert unified_deletion_can_confirm(plan, false) && !unified_deletion_can_confirm(plan, true)
+    plan.blocked_names = [UD_A]
+    assert !unified_deletion_can_confirm(plan, false)
+    assert !unified_deletion_can_confirm(ud_confirmed([]), false)
+}
+
+test "the notice prefers a failure to a reduced plan" {
+    assert unified_deletion_failure_text([]).is_none()
+    assert unified_deletion_notice([], []).is_none()
+    assert unified_deletion_notice(["x", "y"], ["d"]) == .Some("Suppression incomplète : x (voir le journal)")
+    assert unified_deletion_notice([], ["d"])
+        == .Some("Suppression réduite : l'état a changé depuis la confirmation (voir le journal)")
+}

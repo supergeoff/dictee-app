@@ -1,0 +1,131 @@
+/// The engine's services over Bluetooth and Drive. `droid.ble.Radio.Live` is provided once for the whole
+/// life of the engine; `droid.ble.ReadingStore.Repo` saves what the box says.
+namespace app
+
+priv fn kept(repo: std.sync.Shared<std.sync.Mutex<state.Repo>>) -> state.Repo {
+    std.sync.Shared.with_mutex(repo, { mut r => r.share() })
+}
+
+/// `recordBoxReading`: durable, and accepted only for the associated box.
+pub layer droid.ble.ReadingStore.Repo(move repo: std.sync.Shared<std.sync.Mutex<state.Repo>>): droid.ble.ReadingStore
+needs { state.Disk, model.Bell } {
+    defer drop_repo(move repo)
+
+    fn save(reading: box.BoxReading) -> bool fails { model.Failed } {
+        let mine = kept(repo)
+        defer mine.release()
+        save_box_reading(mine, reading)?
+    }
+}
+
+fn drop_repo(move repo: std.sync.Shared<std.sync.Mutex<state.Repo>>) {
+    std.sync.Shared.release_mutex_with(move repo) { move r => r.release() }
+}
+
+fn drop_connection(move shared: std.sync.Shared<std.sync.Mutex<droid.ble.BoxConnection>>) {
+    std.sync.Shared.release_mutex_with(move shared) { move c => c.release() }
+}
+
+priv struct Held { hold: Option<droid.ble.Hold> = .None }
+
+// A job always gives its hold back with `done`; only the gate of a torn down link can remain.
+fn drop_held_hold(move held: std.sync.Mutex<Held>) {
+    let Held { hold } = std.sync.Mutex.into_inner(move held)
+    if move hold is .Some(left) { left.release() }
+}
+
+priv fn connection_of(shared: std.sync.Shared<std.sync.Mutex<droid.ble.BoxConnection>>) -> droid.ble.BoxConnection {
+    std.sync.Shared.with_mutex(shared, { mut c => c.share() })
+}
+
+priv fn Held.wire(h: Held) -> Option<std.sync.Shared<std.sync.Mutex<droid.ble.Wire>>> {
+    if h.hold is .Some(hold) { return .Some(hold.wire()) }
+    .None
+}
+
+/// The one session of the engine; `box.Link` speaks over the session held.
+pub layer app.BoxHost.Live(move shared: std.sync.Shared<std.sync.Mutex<droid.ble.BoxConnection>>): app.BoxHost, box.Link
+needs { droid.ble.Radio, droid.ble.ReadingStore, model.Log, model.Now, model.Bell } {
+    let held: std.sync.Mutex<Held> = std.sync.Mutex.new(Held {})
+    defer drop_connection(move shared)
+    defer drop_held_hold(move held)
+
+    fn status() -> model.LinkStatus {
+        let c = connection_of(shared)
+        defer c.release()
+        c.status()
+    }
+    fn list(address: str) -> Vec<model.Entry> fails { model.Failed } {
+        let c = connection_of(shared)
+        defer c.release()
+        c.list(address)?
+    }
+    fn write_setting(address: str, setting: model.BoxSetting) -> (model.BoxSettingResult, box.Publication)
+        fails { model.Failed } {
+        let c = connection_of(shared)
+        defer c.release()
+        c.write_setting(address, setting)?
+    }
+    fn hold(address: str) fails { model.Failed } {
+        let c = connection_of(shared)
+        defer c.release()
+        let taken = c.hold(address)?
+        let old = std.sync.Mutex.with(held, { mut h => std.mem.replace(mut h.hold, .Some(move taken)) })
+        if move old is .Some(former) { c.done(move former, .None) }
+    }
+    fn done(failure: Option<model.Failed>) {
+        let taken = std.sync.Mutex.with(held, { mut h => std.mem.replace(mut h.hold, .None) })
+        if move taken is .Some(hold) {
+            let c = connection_of(shared)
+            defer c.release()
+            c.done(move hold, failure)
+        }
+    }
+    fn disconnect() fails { model.Failed } {
+        let c = connection_of(shared)
+        defer c.release()
+        c.close()?
+    }
+
+    fn write(frame: [u8]) fails { model.Failed } {
+        let wire = std.sync.Mutex.with(held, { mut h => h.wire() })
+        let .Some(open) = move wire else { fail cut_link() }
+        provide { box.Link.Live(move open) } { box.Link.write(frame)? }
+    }
+    fn next(timeout_ms: i64) -> box.Next fails { model.Failed } {
+        let wire = std.sync.Mutex.with(held, { mut h => h.wire() })
+        let .Some(open) = move wire else { fail cut_link() }
+        provide { box.Link.Live(move open) } { box.Link.next(timeout_ms)? }
+    }
+    fn close() {
+        let wire = std.sync.Mutex.with(held, { mut h => h.wire() })
+        if move wire is .Some(open) { provide { box.Link.Live(move open) } { box.Link.close() } }
+    }
+}
+
+priv fn cut_link() -> model.Failed { model.Failed { why: .Session, message: "liaison Bluetooth coupée" } }
+
+/// Drive, with the tokens of the account that Google has now, and the requests journalised.
+pub layer app.Cloud.Live(client: droid.Obj): app.Cloud
+needs { droid.Java, net.Http, model.Log, model.Now } {
+    fn authorize() -> bool fails { model.Failed } {
+        match move droid.check_consent(client)? {
+            .Granted => true
+            .NeedsUser { pending } => {
+                droid.Java.release(pending)
+                false
+            }
+        }
+    }
+    fn list_entries(folder_id: str) -> Vec<model.DriveFile> fails { model.Failed } {
+        provide { droid.Tokens.Live(client, .None), net.Http.Logged } {
+            drive.list_entries(folder_id)?
+        }
+    }
+    fn account_email() -> Option<str> fails { model.Failed } {
+        provide { droid.Tokens.Live(client, .None), net.Http.Logged } { drive.account_email()? }
+    }
+    fn trash(file_id: str) fails { model.Failed } {
+        provide { droid.Tokens.Live(client, .None), net.Http.Logged } { drive.trash(file_id)? }
+    }
+}

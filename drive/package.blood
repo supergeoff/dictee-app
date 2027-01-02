@@ -1,0 +1,10 @@
+/// The Drive client, its decisions and the sending.
+Package {
+    name: "drive"
+    deps: [
+        Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "records", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "state", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

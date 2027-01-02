@@ -1,0 +1,227 @@
+/// Tests, builds and checks the APK of a release: the checks, messages and statuses of the former script. The
+/// workflow `release` publishes what it leaves.
+namespace tools
+
+priv const HELP: str = """
+Teste, construit et contrôle l'APK de release de Dictée. Le workflow release la lance
+au tag v*, puis publie la release GitHub.
+
+Usage : blood run tools.main -- release [v<version>] [-- arguments de blood test]
+
+La commande lit la version dans app/AndroidManifest.xml et refuse un tag qui en porte
+une autre. Elle lance les tests, construit l'APK signé avec le trousseau désigné par
+l'environnement, contrôle sa signature, puis écrit l'APK et les notes dans build/release/.
+Elle ne crée ni tag ni release. Seule la signature reçoit les mots de passe : les tests,
+la construction et git en sont privés.
+
+Variables d'environnement :
+  DICTEE_KEYSTORE           chemin du trousseau, absolu ou relatif à la racine du dépôt (obligatoire)
+  DICTEE_KEYSTORE_PASSWORD  mot de passe du trousseau (obligatoire)
+  DICTEE_KEY_ALIAS          alias de la clé dans le trousseau (obligatoire)
+  DICTEE_KEY_PASSWORD       mot de passe de la clé (celui du trousseau si absent)
+  DICTEE_EXPECTED_SHA1      empreinte SHA-1 attendue du certificat (facultative)
+"""
+
+/// A check that failed: the message goes to the user after « Erreur : ».
+struct Refused { message: str }
+
+priv fn info(line: str) needs { std.sys.Stdio } { say("==> $line") }
+
+/// Runs a program that must not see the passwords.
+priv fn quiet(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Refused } {
+    let all: Vec<str> = ["-u", "DICTEE_KEYSTORE_PASSWORD", "-u", "DICTEE_KEY_PASSWORD", program.clone()]
+    for a in args { all.push(a.clone()) }
+    try { output("env", all)? } catch { std.sys.IoError {} => fail Refused { message: "$program ne se lance pas." } }
+}
+
+priv fn ok(o: std.sys.Output) -> bool { o.status == .Code(0) }
+
+priv fn there(program: str) -> bool needs { std.sys.Process } fails { Refused } {
+    ok(quiet("sh", ["-c", "command -v \"$$1\"", "sh", program.clone()])?)
+}
+
+pub fn version_of(manifest: str) -> Option<str> {
+    let at = manifest.find("android:versionName=\"") ?? { return .None }
+    let rest = manifest[at + 21..]
+    .Some(rest[0..rest.find("\"") ?? 0].clone())
+}
+
+fn digits(part: str) -> bool {
+    !part.is_empty() && for i in 0..part.len() { if part.byte(i) < '0' || part.byte(i) > '9' { break false } } else { true }
+}
+
+pub fn is_version(v: str) -> bool {
+    let parts = v.split(".")
+    parts.len() == 3 && digits(parts[0]) && digits(parts[1]) && digits(parts[2])
+}
+
+/// `aabbcc` as `AA:BB:CC`.
+pub fn colons(sha1: str) -> str {
+    let out = ""
+    let upper = std.text.ascii_upper_str(sha1)
+    for i in 0..upper.len() {
+        if i > 0 && i % 2 == 0 { out.push(":") }
+        out.push(upper[i..i + 1])
+    }
+    out
+}
+
+priv fn expected_sha1() -> str needs { std.sys.Env } fails { Refused } {
+    let given = env("DICTEE_EXPECTED_SHA1")
+    if given.is_empty() { return "" }
+    let sha1 = std.text.ascii_lower_str(given.replace(":", "").replace(" ", ""))
+    let hex = !sha1.is_empty() && for i in 0..sha1.len() {
+        let c = sha1.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { break false }
+    } else { true }
+    if !hex { fail Refused { message: "DICTEE_EXPECTED_SHA1 n'est pas une empreinte SHA-1 valide." } }
+    if sha1.len() != 40 { fail Refused { message: "DICTEE_EXPECTED_SHA1 doit compter 40 chiffres hexadécimaux." } }
+    sha1
+}
+
+/// Whether version `a` sorts after `b`, number by number.
+pub fn newer(a: str, b: str) -> bool {
+    let (x, y) = (a.split("."), b.split("."))
+    for i in 0..std.num.max<u64>(x.len(), y.len()) {
+        let n = if i < x.len() { try { std.num.parse_u64(x[i])? } catch { std.Malformed {} | std.Overflow {} => 0 } } else { 0 }
+        let m = if i < y.len() { try { std.num.parse_u64(y[i])? } catch { std.Malformed {} | std.Overflow {} => 0 } } else { 0 }
+        if n != m { return n > m }
+    }
+    false
+}
+
+/// `apksigner` of the highest build-tools that is not a preview.
+priv fn find_apksigner() -> str needs { Machine } fails { Refused } {
+    let sdk = named_sdk()
+    if sdk.is_empty() { fail Refused { message: "SDK Android introuvable : définissez ANDROID_HOME ou sdk.dir dans local.properties." } }
+    let listed = quiet("ls", ["-1", "$sdk/build-tools"])?
+    if !ok(listed) { fail Refused { message: "Le dossier $sdk/build-tools n'existe pas." } }
+    let best = ""
+    for line in listed.stdout.lines() {
+        if line.contains("-") || !(best.is_empty() || newer(line, best)) { continue }
+        if ok(quiet("test", ["-x", "$sdk/build-tools/$line/apksigner"])?) { best = line.clone() }
+    }
+    if best.is_empty() { fail Refused { message: "apksigner est introuvable dans $sdk/build-tools (les préversions sont ignorées)." } }
+    "$sdk/build-tools/$best/apksigner"
+}
+
+priv fn checks() -> str needs { Machine } fails { Refused } {
+    if !there("git")? { fail Refused { message: "git est introuvable." } }
+    let status = quiet("git", ["status", "--porcelain"])?
+    if !ok(status) || !status.stdout.is_empty() {
+        std.sys.Stdio.eprintln(quiet("git", ["status", "--short"])?.stdout.trim())
+        fail Refused { message: "L'arbre git est modifié. Validez ou retirez les changements ci-dessus avant de publier." }
+    }
+    let store = env("DICTEE_KEYSTORE")
+    if store.is_empty() { fail Refused { message: "DICTEE_KEYSTORE n'est pas défini : sans trousseau, l'APK n'est pas signé." } }
+    if !exists(store) { fail Refused { message: "Le trousseau $store n'existe pas." } }
+    if env("DICTEE_KEYSTORE_PASSWORD").is_empty() { fail Refused { message: "DICTEE_KEYSTORE_PASSWORD n'est pas défini." } }
+    if env("DICTEE_KEY_ALIAS").is_empty() { fail Refused { message: "DICTEE_KEY_ALIAS n'est pas défini." } }
+    let expected = expected_sha1()?
+    if expected.is_empty() {
+        complain("Attention : DICTEE_EXPECTED_SHA1 n'est pas défini : la clé de signature n'est pas contrôlée. Une mauvaise clé empêche la mise à jour des installations existantes et l'accès à Drive, car l'identifiant OAuth de Google Cloud est lié à l'empreinte SHA-1 de la clé.")
+    }
+    expected
+}
+
+/// Tests, the APK, then its signature, which alone receives the passwords.
+priv fn construct(test_args: Vec<str>) needs { Machine } fails { Refused } {
+    let failed = "La construction a échoué. Rien n'a été publié."
+    let _ = quiet("rm", ["-f", APK])?
+    let tests: Vec<str> = ["test"]
+    for a in test_args { tests.push(a.clone()) }
+    for args in [tests, ["run", "tools.main", "--", "assemble"]] {
+        let o = quiet("blood", args)?
+        if !ok(o) {
+            complain("${o.stdout}\n${o.stderr}")
+            fail Refused { message: failed.clone() }
+        }
+    }
+    let signed = try { output("blood", ["run", "tools.main", "--", "sign"])? } catch { std.sys.IoError {} => fail Refused { message: failed.clone() } }
+    if !ok(signed) {
+        complain("${signed.stdout}\n${signed.stderr}")
+        fail Refused { message: failed.clone() }
+    }
+}
+
+/// The SHA-1 of the signer's certificate in what `apksigner` said. The start of the line changes with its version
+/// (« Signer #1 », « V3 Signer: »…); the lines of a source stamp are not the signer.
+priv fn certificate_sha1(said: str) -> str {
+    let mark = " certificate SHA-1 digest: "
+    for line in said.lines() {
+        if line.starts_with("Source Stamp") { continue }
+        let at = line.find(mark) ?? { continue }
+        if line[0..at].contains("Signer") || line[0..at].contains("signer") { return line[at + mark.len()..].clone() }
+    }
+    ""
+}
+
+/// The SHA-1 of the certificate that signed the APK, after checking it.
+priv fn signed_by(apksigner: str, expected: str) -> str needs { Machine } fails { Refused } {
+    info("Contrôle de la signature")
+    let certs = quiet(apksigner, ["verify", "--print-certs", APK])?
+    let said = "${certs.stdout}${certs.stderr}"
+    if !ok(certs) { fail Refused { message: "apksigner refuse l'APK :\n${said.trim()}" } }
+    let sha1 = certificate_sha1(said)
+    if sha1.is_empty() { fail Refused { message: "L'empreinte SHA-1 du certificat est introuvable dans la sortie d'apksigner :\n${said.trim()}" } }
+    let shown = colons(sha1)
+    info("Empreinte SHA-1 du certificat : $shown")
+    if !expected.is_empty() && sha1 != expected {
+        fail Refused { message: "L'empreinte du certificat ne correspond pas à DICTEE_EXPECTED_SHA1 (attendue ${colons(expected)}, obtenue $shown). Rien n'a été publié." }
+    }
+    shown
+}
+
+priv fn steps(asked: str, test_args: Vec<str>) needs { Machine } fails { Refused } {
+    let manifest = try { std.sys.Fs.read_text("app/AndroidManifest.xml")? } catch { std.sys.IoError {} | std.Malformed {} =>
+        fail Refused { message: "versionName est introuvable dans app/AndroidManifest.xml." }
+    }
+    let .Some(version) = version_of(manifest) else {
+        fail Refused { message: "versionName est introuvable dans app/AndroidManifest.xml." }
+    }
+    if !is_version(version) { fail Refused { message: "versionName « $version » n'a pas la forme X.Y.Z." } }
+    let tag = "v$version"
+    if !asked.is_empty() && asked != tag {
+        fail Refused { message: "Le tag $asked ne porte pas la version $version de app/AndroidManifest.xml." }
+    }
+    info("Version $version, tag $tag")
+    let expected = checks()?
+    let apksigner = find_apksigner()?
+    info("Tests et construction de l'APK de release")
+    construct(test_args)?
+    if !exists(APK) { fail Refused { message: "L'APK signé $APK est introuvable. Vérifiez les variables DICTEE_*." } }
+    let sha1 = signed_by(apksigner, expected)?
+    let asset = "$OUT/release/dictee-$version.apk"
+    try { std.sys.Fs.make_dir_all("$OUT/release")? } catch { std.sys.IoError {} => fail Refused { message: "$OUT/release ne se crée pas." } }
+    if !ok(quiet("cp", [APK, asset.clone()])?) { fail Refused { message: "L'APK ne se copie pas dans $asset." } }
+    let notes = "Dictée $version. Téléchargez dictee-$version.apk, puis autorisez l'installation depuis votre navigateur ou votre gestionnaire de fichiers. Empreinte SHA-1 du certificat de signature : $sha1.\n"
+    try { write("Notes", "$OUT/release/notes-$version.md", std.bytes.of_str(notes).view_of())? } catch { Failed {} => fail Refused { message: "Les notes ne s'écrivent pas." } }
+    info("APK prêt : $asset")
+}
+
+/// The status of `release` with these words.
+pub fn release(args: Vec<str>) -> u8 needs { Machine } {
+    let asked = ""
+    let test_args: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i].starts_with("v") { asked = args[i].clone() }
+        else if args[i] == "-h" || args[i] == "--help" {
+            say(HELP.trim())
+            return 0
+        } else if args[i] == "--" {
+            test_args = args[i + 1..].to_vec()
+            break
+        } else {
+            complain("Erreur : option inconnue ${args[i]}.")
+            complain(HELP.trim())
+            return 2
+        }
+    }
+    try {
+        steps(asked, test_args)?
+        0
+    } catch { Refused { message } => {
+        complain("Erreur : $message")
+        1
+    } }
+}

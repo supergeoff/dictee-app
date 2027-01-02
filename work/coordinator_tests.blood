@@ -1,0 +1,233 @@
+namespace work
+
+priv const QUEUE_FIRST: str = "20261111090000"
+
+/// A configured phone with one MP3, and the queue over it.
+priv fn configured_queue(dir: str) -> Coordinator needs { state.Disk, state.Alerts, model.Bell, model.Keys, model.FolderFake, std.sys.Fs }
+fails { model.Failed } {
+    model.FolderFake.put("f", "Note-$QUEUE_FIRST.mp3", std.bytes.of_str("audio"))
+    let stt_key = model.Keys.save(.Transcription, "t")?
+    let llm_key = model.Keys.save(.Synthesis, "s")?
+    let repo = state.Repo.open()
+    let _ = repo.update({ mut s =>
+        s.phone_tree_uri = .Some("f")
+        s.transcription_settings = model.TranscriptionSettings { base_url: "https://stt.invalid/v1", credential_ref: .Some(stt_key.clone()) }
+        s.synthesis_settings = model.SynthesisSettings { base_url: "https://llm.invalid/v1", model: "m", credential_ref: .Some(llm_key.clone()) }
+    })
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let safety = state.RecoverySafety.new(repo.share())
+    Coordinator.new(repo, safety, dir)
+}
+
+priv fn drop_queue(move left: Option<Coordinator>) {
+    match move left {
+        .Some(queue) => queue.release()
+        .None => ()
+    }
+}
+
+priv fn only_task() -> model.TranscriptionTask needs { state.DiskFake } {
+    state.DiskFake.stored().transcription_tasks[0].clone()
+}
+
+test "a transcription then its synthesis, to the two files of the phone" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-1")?
+        defer c.release()
+        let ids = c.start(.None, .Missing, false)?
+        assert ids.len() == 1
+        assert model.LogFake.lines() == ["STT Note-$QUEUE_FIRST : tâche créée, 1e dans la file"]
+        Script.say("submit", "queued")
+        Script.say("get", "completed")
+        Script.say("complete", "ok")
+        assert c.run_bounded(ids[0])? == .Resume
+        assert only_task().phase == .Tracking
+        assert c.run_bounded(ids[0])? == .Resume
+        assert only_task().phase == .Synthesizing
+        assert c.run_bounded(ids[0])? == .Finished
+        assert only_task().phase == .Completed
+        assert model.FolderFake.content("f", "Note-$QUEUE_FIRST.md") == .Some(std.bytes.of_str("# md\n"))
+        assert state.DiskFake.stored().synthesis_provenance.len() == 1
+        assert state.DiskFake.stored().recording_subjects.contains(QUEUE_FIRST)
+        c.retire_if_terminal(ids[0])?
+        assert Script.seen().contains("unschedule ${ids[0]}")
+    }
+    }
+    }
+}
+
+test "busy server, interrupted submission and lost task suspend the transcription" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-2")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        for _ in 0..2 {
+            Script.say("submit", "503")
+            assert c.run_bounded(id)? == .Resume
+            assert c.run_bounded(id)? == .Resume
+            model.NowFake.advance(120_000)
+        }
+        Script.say("submit", "503")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().submit_attempts == 3
+        assert c.start(.Some([QUEUE_FIRST]), .Missing, true)? == [id.clone()]
+        assert !only_task().suspended && only_task().submit_attempts == 0 && only_task().next_attempt_at_millis is .None
+        Script.say("submit", "queued")
+        assert c.run_bounded(id)? == .Resume
+        Script.say("get", "404")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().server_id == .Some("srv-1")
+    }
+    }
+    }
+}
+
+test "a lost answer to a submission is never sent twice" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-3")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().phase == .UnknownSubmission
+        assert c.run_bounded(id)? == .Suspended
+        c.request_cancel(id)?
+        assert only_task().phase == .Cancelled
+    }
+    }
+    }
+}
+
+test "a direct VTT is written, an invalid one keeps the old file" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-4")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "bad")
+        assert c.run_bounded(id)? == .Failed
+        assert model.FolderFake.content("f", "Note-$QUEUE_FIRST.vtt").is_none()
+        let again = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "direct")
+        assert c.run_bounded(again)? == .Resume
+        assert model.FolderFake.content("f", "Note-$QUEUE_FIRST.vtt").is_some()
+    }
+    }
+    }
+}
+
+test "synthesis: a credential refusal gives the attempt back, three transient failures suspend it" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-5")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "direct")
+        let _ = c.run_bounded(id)?
+        Script.say("complete", "credential")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().synthesis.is_some()
+        if only_task().synthesis is .Some(w) { assert w.attempts == 0 }
+        c.retry_synthesis(id)?
+        for _ in 0..2 {
+            assert c.run_bounded(id)? == .Resume
+            model.NowFake.advance(120_000)
+        }
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().phase == .Synthesizing
+    }
+    }
+    }
+}
+
+test "a cancellation stops a synthesis call in flight" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-6")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "direct")
+        let _ = c.run_bounded(id)?
+        Script.say("complete", "slow")
+        let handles = std.sync.Shared.new_mutex<Option<Coordinator>>(.None)
+        drop_queue(std.sync.Shared.with_mutex(handles, { mut held => std.mem.replace(mut held, .Some(c.share())) }))
+        let outcome = false
+        scope {
+            let wanted = id.clone()
+            let worker = fork {
+                let inbox = handles.share()
+                let finished = false
+                match std.sync.Shared.with_mutex(inbox, { mut held => std.mem.replace(mut held, .None) }) {
+                    .Some(queue) => {
+                    let done = try queue.run_bounded(wanted)
+                    queue.release()
+                    finished = done is .Ok(.Finished)
+                    }
+                    .None => ()
+                }
+                std.sync.Shared.release_mutex_with(move inbox) { move left => drop_queue(left) }
+                finished
+            }
+            let reached = Script.await_reached()
+            let stopped = try c.persist_cancel(id)
+            outcome = std.tasks.Task.join_ok(move worker) && reached && stopped is .Ok(_)
+        }
+        std.sync.Shared.release_mutex_with(move handles) { move left => drop_queue(left) }
+        assert outcome
+        assert only_task().phase == .Cancelled
+        assert model.FolderFake.content("f", "Note-$QUEUE_FIRST.md").is_none()
+    }
+    }
+    }
+}
+
+test "the worker retires a missing task after twelve runs and the follow-up ends on an empty queue" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        assert TRANSCRIPTION_TIMEOUT_MS == 540_000
+        let c = configured_queue("/tmp/blood-work-queue-7")?
+        defer c.release()
+        assert c.run_worker("gone", 11, TRANSCRIPTION_TIMEOUT_MS)? == .Retry
+        assert c.run_worker("gone", 12, TRANSCRIPTION_TIMEOUT_MS)? == .Finished
+        assert Script.seen().contains("unschedule gone")
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        assert c.run_worker(id, 0, 0)? == .Retry
+        Script.say("submit", "direct")
+        Script.say("complete", "ok")
+        let excluded: Set<str> = Set.new()
+        let done = c.run_interactive(mut excluded, TRANSCRIPTION_TIMEOUT_MS, { _task, _ms => .Ok(()) })?
+        assert done == .QueueEmpty
+        assert only_task().phase == .Completed
+    }
+    }
+    }
+}
+
+test "a rename writes the VTT once and refuses what it must" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-8")?
+        defer c.release()
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.vtt", std.bytes.of_str(QUEUE_VTT))
+        let label = model.SpeakerLabel { current: "SPEAKER_00", original: .Some("SPEAKER_00") }
+        let same: Vec<SpeakerRename> = [SpeakerRename { label: label.clone(), to: "SPEAKER_00" }]
+        assert c.rename_speakers(QUEUE_FIRST, "f", "Note-$QUEUE_FIRST.vtt", same.view_of())?
+            == .Refused { reason: "Aucun nom modifié." }
+        let renamed: Vec<SpeakerRename> = [SpeakerRename { label, to: "Alice" }]
+        assert c.rename_speakers(QUEUE_FIRST, "f", "Note-$QUEUE_FIRST.vtt", renamed.view_of())? == .Done
+        assert state.DiskFake.stored().speaker_names.len() == 1
+        assert Script.seen().contains("promoted")
+    }
+    }
+    }
+}

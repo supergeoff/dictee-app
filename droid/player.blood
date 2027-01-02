@@ -1,0 +1,174 @@
+/// The `MediaPlayer` of one recording screen. It lives on the main thread; the file is opened elsewhere.
+namespace droid
+
+priv const PLAYER: str = "android/media/MediaPlayer"
+priv const DESCRIPTOR: str = "android/content/res/AssetFileDescriptor"
+
+pub struct Player {
+    /// The `id` of the listener: what it hears arrives with it.
+    pub id: i64
+    pub state: Playback = Playback {}
+    /// The kept `MediaPlayer`.
+    priv media: Obj = NULL
+    priv released: bool = false
+}
+
+pub fn Player.new(id: i64) -> Player { Player { id } }
+
+@derive(Copy)
+pub enum PlayerEvent { Prepared, Completed, Error { what: i32, extra: i32 } }
+
+/// Opens the file for reading: the kept `AssetFileDescriptor`, or why there is none. It may block on a folder
+/// kept in the cloud.
+pub fn open_descriptor(folder: str, name: str) -> Result<Obj, str> needs { Java } {
+    let found = phone_uri(folder, name)
+    scoped() { try {
+        if found is .Some(uri) {
+            let d = obj(resolver()?, "android/content/ContentResolver.openAssetFileDescriptor(Landroid/net/Uri;Ljava/lang/String;)L$DESCRIPTOR;",
+                [.Obj { o: parse_uri(uri)? }, .Text { s: "r" }])?
+            if d.is_null() { .Err("fichier refusé par le système") } else { .Ok(Java.keep(d)) }
+        } else { .Err("fichier introuvable dans le dossier du téléphone") }
+    } catch { e => .Err(e.reason()) } }
+}
+
+/// Takes the file and prepares without blocking. The descriptor is closed here in every case.
+pub fn Player.open(mut p: Player, move source: Result<Obj, str>) needs { Java } {
+    match move source {
+        .Err(reason) => if !p.released { p.fail(reason) }
+        .Ok(descriptor) => {
+            if !p.released {
+                scoped() {
+                    let failed: Option<str> = try {
+                        p.prepare(descriptor)?
+                        .None
+                    } catch { e => .Some(e.reason()) }
+                    if failed is .Some(reason) { p.fail(reason) }
+                }
+            }
+            scoped() {
+                try { unit(descriptor, "$DESCRIPTOR.close()V", [])? } catch { e => logged(e) }
+                Java.release(descriptor)
+            }
+        }
+    }
+}
+
+priv fn Player.prepare(mut p: Player, descriptor: Obj) needs { Java } fails { Thrown } {
+    let media = Java.keep(Java.make("$PLAYER()", [])?)
+    p.media = media
+    let builder = Java.make("android/media/AudioAttributes$$Builder()", [])?
+    let b = "android/media/AudioAttributes$$Builder"
+    // USAGE_MEDIA and CONTENT_TYPE_SPEECH.
+    let _ = obj(builder, "$b.setUsage(I)L$b;", [.Int { v: 1 }])?
+    let _ = obj(builder, "$b.setContentType(I)L$b;", [.Int { v: 1 }])?
+    let attributes = obj(builder, "$b.build()Landroid/media/AudioAttributes;", [])?
+    unit(media, "$PLAYER.setAudioAttributes(Landroid/media/AudioAttributes;)V", [.Obj { o: attributes }])?
+    let listener = Java.make("top/supergeoff/dictee/Player(J)", [.Long { v: p.id }])?
+    for event in ["Prepared", "Completion", "Error"] {
+        unit(media, "$PLAYER.setOn${event}Listener(L$PLAYER$$On${event}Listener;)V", [.Obj { o: listener }])?
+    }
+    unit(media, "$PLAYER.setDataSource(L$DESCRIPTOR;)V", [.Obj { o: descriptor }])?
+    unit(media, "$PLAYER.prepareAsync()V", [])?
+}
+
+priv fn Player.fail(mut p: Player, reason: str) needs { Java } {
+    let commands = p.state.fail(reason)
+    p.run(commands)
+}
+
+/// Does what the state asked. An exception of the player is a failure of the playback.
+priv fn Player.run(mut p: Player, commands: Vec<PlayerCommand>) needs { Java } {
+    for command in commands {
+        if p.media.is_null() { return }
+        if command == .Release {
+            p.drop_media()
+            return
+        }
+        let failed: Option<str> = scoped() { try {
+            match command {
+                .Start => unit(p.media, "$PLAYER.start()V", [])?
+                .Pause => unit(p.media, "$PLAYER.pause()V", [])?
+                // SEEK_CLOSEST.
+                .Seek { ms } => unit(p.media, "$PLAYER.seekTo(JI)V", [.Long { v: ms.to_i64() }, .Int { v: 3 }])?
+                .Release => {}
+            }
+            .None
+        } catch { e => .Some(e.reason()) } }
+        if failed is .Some(reason) {
+            p.fail(reason)
+            return
+        }
+    }
+}
+
+priv fn Player.drop_media(mut p: Player) needs { Java } {
+    if p.media.is_null() { return }
+    scoped() {
+        try { unit(p.media, "$PLAYER.release()V", [])? } catch { e => logged(e) }
+        Java.release(p.media)
+    }
+    p.media = NULL
+}
+
+pub fn Player.toggle(mut p: Player) needs { Java } {
+    if p.media.is_null() { return }
+    let commands = p.state.toggle()
+    p.run(commands)
+}
+
+pub fn Player.pause(mut p: Player) needs { Java } {
+    let commands = p.state.pause()
+    if commands.is_empty() { return }
+    p.run(commands)
+    p.refresh()
+}
+
+pub fn Player.play_from(mut p: Player, ms: i64) needs { Java } {
+    let commands = p.state.play_from(ms)
+    p.run(commands)
+}
+
+pub fn Player.seek(mut p: Player, fraction: f32) needs { Java } {
+    if p.media.is_null() { return }
+    let commands = p.state.seek(fraction)
+    p.run(commands)
+}
+
+priv fn Player.number(mut p: Player, method: str) -> Option<i32> needs { Java } {
+    if p.media.is_null() { return .None }
+    let read: Result<i32, str> = scoped() { try { .Ok(int(p.media, "$PLAYER.$method()I", [])?) } catch {
+        e => .Err(e.reason())
+    } }
+    match move read {
+        .Ok(v) => .Some(v)
+        .Err(reason) => {
+            p.fail(reason)
+            .None
+        }
+    }
+}
+
+/// Reads the position, every [PLAYBACK_POLL_MS] while playing.
+pub fn Player.refresh(mut p: Player) needs { Java } {
+    if p.number("getCurrentPosition") is .Some(at) { p.state.position_ms = at }
+}
+
+/// What the listener of this player heard.
+pub fn Player.heard(mut p: Player, event: PlayerEvent) needs { Java } {
+    if p.media.is_null() { return }
+    match event {
+        .Prepared => if p.number("getDuration") is .Some(duration) {
+            let commands = p.state.prepared(duration)
+            p.run(commands)
+        }
+        .Completed => p.state.completed()
+        .Error { what, extra } => p.fail(player_error_reason(what, extra))
+    }
+}
+
+/// Once, when the screen is left.
+pub fn Player.release(mut p: Player) needs { Java } {
+    p.released = true
+    p.state.playing = false
+    p.drop_media()
+}

@@ -1,0 +1,32 @@
+/// What the person reads when the system or TLS fails.
+namespace net
+
+priv const TIMEOUT: str = "Délai dépassé."
+priv const UNTRUSTED: str = "Certificat du serveur non reconnu par le téléphone."
+
+priv fn unresolved(host: str) -> str { "Serveur introuvable : $host" }
+
+priv fn io_cause(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut => "délai dépassé"
+        .BrokenPipe | .Other { code: 104 } => "connexion coupée"
+        .Other { code: 111 } => "connexion refusée"
+        .Other { code: 99 | 100 | 101 | 113 } => "réseau injoignable"
+        _ => "erreur réseau"
+    }
+}
+
+priv fn interrupted(e: std.sys.IoError) -> str { "Échange avec le serveur interrompu : ${io_cause(e)}." }
+
+priv fn tls_message(e: tls.Error, host: str) -> str {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .UnknownIssuer => UNTRUSTED
+            .NameMismatch => "Le certificat ne correspond pas au serveur $host."
+            _ => "Certificat du serveur refusé (expiré ou invalide)."
+        }
+        .Truncated { .. } => "Connexion coupée par le serveur."
+        .Io { fault } => interrupted(fault)
+        .Protocol { .. } | .Alert { .. } | .Disabled => "Échec de la connexion sécurisée avec le serveur."
+    }
+}

@@ -1,0 +1,37 @@
+namespace work
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum ServerStatus { Queued, InProgress, Completed, Failed, Cancelled }
+
+/// `output` is the VTT in UTF-8, untouched.
+@derive(std.Json, Eq)
+pub struct ServerTask {
+    pub id: str
+    pub status: ServerStatus
+    pub progress: Option<f64>
+    pub output: Option<Vec<u8>>
+}
+
+@derive(std.Json, Eq)
+pub enum SubmitResult {
+    Accepted { task: ServerTask }
+    /// To be saved durably before `Saving`: no id gives this answer again.
+    DirectVtt { bytes: Vec<u8> }
+    BackgroundUnsupported
+}
+
+/// The speech to text server.
+pub shareable service Stt {
+    fn submit(task: model.TranscriptionTask) -> SubmitResult fails { model.Failed };
+    fn get(task: model.TranscriptionTask) -> ServerTask fails { model.Failed };
+    fn cancel(task: model.TranscriptionTask) -> ServerTask fails { model.Failed };
+    fn r#test(settings: model.TranscriptionSettings) fails { model.Failed };
+}
+
+/// The language model.
+pub shareable service Llm {
+    fn complete(context: model.SynthesisContext, vtt: [u8]) -> Vec<u8> fails { model.Failed };
+    fn subject(context: model.SynthesisContext, vtt: [u8]) -> Option<str> fails { model.Failed };
+    fn r#test(settings: model.SynthesisSettings, secret: str) fails { model.Failed };
+}

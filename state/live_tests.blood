@@ -1,0 +1,44 @@
+namespace state
+
+test "an absent file is the default state and nothing is written" {
+    provide { std.sys.MemFs, Disk.Live("/data/files") } {
+        assert Disk.load()? == model.LocalState {}
+        assert !std.sys.Fs.exists("/data/files/state.json")?
+    }
+}
+
+test "an unreadable or broken file fails and stays as it is" {
+    provide { std.sys.MemFs, Disk.Live("/data") } {
+        std.sys.Fs.make_dir_all("/data/state.json")?
+        let directory = try Disk.load()
+        assert directory.err().map({ move e => e.message.clone() })
+            == .Some("/data/state.json : c'est un dossier")
+        std.sys.Fs.remove("/data/state.json")?
+        std.sys.write_text("/data/state.json", "{\"version\":")?
+        let broken = try Disk.load()
+        assert broken.is_err()
+        assert std.sys.Fs.read_text("/data/state.json")? == "{\"version\":"
+    }
+}
+
+test "a save replaces the file through state.json.tmp, creating the folder" {
+    provide { std.sys.MemFs, Disk.Live("/data/new") } {
+        Disk.save(model.LocalState { drive_enabled: true })?
+        assert std.sys.Fs.read_text("/data/new/state.json")? == encode_state(model.LocalState { drive_enabled: true })?
+        assert !std.sys.Fs.exists("/data/new/state.json.tmp")?
+        assert Disk.load()?.drive_enabled
+    }
+}
+
+test "a refused or failed write keeps the old file and says it was not published" {
+    provide { std.sys.MemFs, Disk.Live("/data") } {
+        Disk.save(model.LocalState {})?
+        let before = std.sys.Fs.read_text("/data/state.json")?
+        let refused = try Disk.save(model.LocalState { synthesis_settings: model.SynthesisSettings { base_url: "x" } })
+        assert refused.err().map({ move e => e.why }) == .Some(model.Why.StateNotPublished)
+        std.sys.Fs.make_dir_all("/data/state.json.tmp")?
+        let blocked = try Disk.save(model.LocalState { drive_enabled: true })
+        assert blocked.err().map({ move e => e.message.clone() }) == .Some("Impossible de remplacer state.json")
+        assert std.sys.Fs.read_text("/data/state.json")? == before
+    }
+}

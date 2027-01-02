@@ -1,0 +1,149 @@
+/// Transfer of a recording with `0x0b`.
+namespace box
+
+@derive(Copy)
+priv struct Tally {
+    bytes: u64 = 0
+    packets: u64 = 0
+}
+
+priv struct Transfer {
+    announced: Option<i64> = .None
+    received: i64 = 0
+    ignored_live: u64 = 0
+    /// First two bytes, for the MP3 check.
+    head: Vec<u8> = []
+    per_source: Map<str, Tally> = Map.new()
+}
+
+priv fn failed(name: str, reason: str, fatal: bool, refused: bool = false) -> Download {
+    .Failed { name: name.clone(), reason: reason.clone(), fatal, refused }
+}
+
+priv fn disk_failed(message: str) -> model.Failed { model.Failed { why: .Other, message: message.clone() } }
+
+/// The name comes from the box: a `/` at its start must not leave `dir`, as `std.path.join` would.
+priv fn child_path(dir: str, child: str) -> str {
+    let path = "$dir/$child"
+    while path.contains("//") { path = path.replace("//", "/") }
+    if path.len() > 1 && path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    path
+}
+
+/// Removes a file that may be missing. The result is ignored, as `File.delete` was.
+priv fn discard_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() }
+
+/// Reads notifications until the end frame. Returns the failure that stopped the transfer, if any.
+priv fn receive(name: str, expected: i64, fd: view std.os.Fd, mut t: Transfer, on_progress: (i64, i64) -> ())
+-> Option<Download> needs { Link, model.Log, std.sys.Fs } fails { model.Failed } {
+    loop {
+        // The delay starts again after any notification.
+        let timeout = if t.announced.is_none() { COMMAND_TIMEOUT_MS } else { SILENCE_TIMEOUT_MS }
+        match move Link.next(timeout)? {
+            .Closed => { return .Some(failed(name, "liaison Bluetooth coupée pendant le transfert", true)) }
+            .TimedOut => {
+                let reason = if t.announced.is_none() {
+                    "pas de réponse à 0x0b"
+                } else {
+                    "aucun octet audio pendant ${SILENCE_TIMEOUT_MS / 1000} s"
+                }
+                return .Some(failed(name, reason, true))
+            }
+            .Got(n) => {
+                match n.channel {
+                    .FileAudio => {
+                        std.sys.Fs.write_all(fd, n.bytes) catch {
+                            e => fail disk_failed(model.io_message("$name.mp3.part", e.kind))
+                        }
+                        for b in n.bytes {
+                            if t.head.len() == 2 { break }
+                            t.head.push(b)
+                        }
+                        t.received += n.bytes.len().to_i64()
+                        let s = t.per_source.get_cloned(n.source) ?? Tally {}
+                        t.per_source.insert(n.source.clone(), Tally { bytes: s.bytes + n.bytes.len(), packets: s.packets + 1 })
+                        on_progress(t.received, t.announced ?? expected)
+                    }
+                    .RecordAudio => { t.ignored_live += n.bytes.len() }
+                    .Command => {
+                        let .Some(frame) = parse_frame(n.bytes) else {
+                            model.Log.add(.Ble, "RX ${model.hex(n.bytes)} (trame invalide, ignorée)")
+                            continue
+                        }
+                        model.Log.add(.Ble, "RX ${model.hex(n.bytes)}")
+                        if frame.cmd == CMD_FILE {
+                            let status = payload_status(frame.payload)
+                            if t.announced.is_none() {
+                                let size = file_size(frame.payload)
+                                if status != 0 || size.is_none() {
+                                    // A refusal only concerns this file.
+                                    let code = if status < 0 { "sans statut" } else { "statut ${std.text.fmt_hex_u64(status.to_u64(), 2)}" }
+                                    return .Some(failed(name, "le boîtier refuse l'envoi (0x0b, $code)", false, true))
+                                }
+                                t.announced = size
+                                model.Log.add(.Ble, "le boîtier envoie $name : ${size ?? 0} octets")
+                            } else if status == FILE_END {
+                                return .None
+                            } else {
+                                model.Log.add(.Ble, "0x0b inattendu pendant le transfert, ignoré")
+                            }
+                        } else if frame.cmd == CMD_NEW_RECORD {
+                            let added = new_record_name(frame.payload) ?? "null"
+                            model.Log.add(.Ble, "nouvel enregistrement signalé : $added")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes `<name>.mp3.part` in `dir`, checks size and MP3 header, then renames it to `<name>.mp3`.
+/// A cancellation or a disk failure leaves the `.part`.
+pub fn download(name: str, expected_size: i64, dir: str, on_progress: (i64, i64) -> ()) -> Download
+needs { Link, model.Log, std.sys.Fs } fails { model.Failed } {
+    let part = child_path(dir, "$name.mp3.part")
+    let t = Transfer {}
+    let request = file_request(name, 0)?
+    let frame = build_frame(CMD_FILE, request)?
+    model.Log.add(.Ble, "TX ${model.hex(frame)}")
+    Link.write(frame)?
+    let failure = {
+        let fd = std.sys.Fs.open(part, .Truncate) catch {
+            e => fail disk_failed(model.io_message(part, e.kind))
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        receive(name, expected_size, fd, mut t, on_progress)?
+    }
+    for source in t.per_source.keys_view() {
+        let s = t.per_source.get_cloned(source) ?? Tally {}
+        model.Log.add(.Ble, "audio reçu sur $source : ${s.bytes} octets en ${s.packets} notifications")
+    }
+    if t.ignored_live > 0 { model.Log.add(.Ble, "audio en direct ignoré : ${t.ignored_live} octets") }
+
+    if failure is .Some(.Failed { reason, .. }) {
+        let _ = discard_file(part)
+        model.Log.add(.Ble, "échec de $name : $reason")
+        return failure.clone() ?? failed(name, reason, true)
+    }
+    let size = t.announced ?? expected_size
+    if t.received != size {
+        let _ = discard_file(part)
+        model.Log.add(.Ble, "échec de $name : ${t.received} octets reçus, $size annoncés")
+        return failed(name, "taille reçue ${t.received} au lieu de $size", false)
+    }
+    if !is_mp3_header(t.head) {
+        let _ = discard_file(part)
+        model.Log.add(.Ble, "échec de $name : en-tête MP3 absent")
+        return failed(name, "en-tête MP3 absent", false)
+    }
+    let target = child_path(dir, "$name.mp3")
+    let _ = discard_file(target)
+    if (try std.sys.Fs.rename(part, target)).is_err() {
+        let _ = discard_file(part)
+        return failed(name, "renommage impossible", false)
+    }
+    on_progress(t.received, size)
+    model.Log.add(.Ble, "$name reçu : ${t.received} octets")
+    .Ok { name: name.clone(), path: target, size: t.received }
+}

@@ -1,0 +1,76 @@
+/// Publishes only the saved readings of the current link.
+namespace box
+
+/// `id` tells one publication from another, even with the same reading.
+@derive(std.Json, Eq)
+pub struct Publication {
+    pub id: u64
+    pub reading: BoxReading
+}
+
+priv struct Published {
+    generation: u64 = 0
+    count: u64 = 0
+    fresh: Option<Publication> = .None
+}
+
+/// A shared handle: `share` it for another task, `release` each one.
+pub linear struct Publisher {
+    priv state: std.sync.Shared<std.sync.Mutex<Published>>
+}
+
+pub fn Publisher.new() -> Publisher { Publisher { state: std.sync.Shared.new_mutex<Published>(Published {}) } }
+
+pub fn Publisher.share(p: Publisher) -> Publisher { Publisher { state: p.state.share() } }
+
+pub fn Publisher.release(move p: Publisher) {
+    let Publisher { state } = p
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn Publisher.publication(p: Publisher) -> Option<Publication> {
+    std.sync.Shared.with_mutex(p.state, { mut s => s.fresh.clone() })
+}
+
+/// A new link: returns its generation.
+pub fn Publisher.open(p: Publisher) -> u64 {
+    std.sync.Shared.with_mutex(p.state, { mut s =>
+        s.generation += 1
+        s.fresh = .None
+        s.generation
+    })
+}
+
+pub fn Publisher.close(p: Publisher, token: u64) {
+    std.sync.Shared.with_mutex(p.state, { mut s =>
+        if s.generation == token {
+            s.generation += 1
+            s.fresh = .None
+        }
+    })
+}
+
+priv fn refused(message: str) -> model.Failed { model.Failed { why: .Session, message: message.clone() } }
+
+/// `save` runs outside the lock and tells whether the reading was accepted.
+pub fn Publisher.publish(p: Publisher, token: u64, reading: BoxReading, save: BoxReading -> bool fails E) -> Publication
+fails { model.Failed, E } {
+    let current = std.sync.Shared.with_mutex(p.state, { mut s =>
+        if s.generation == token { s.fresh = .None }
+        s.generation == token
+    })
+    if !current { fail refused("liaison Bluetooth remplacée") }
+    let saved = save(reading)?
+    let publication = std.sync.Shared.with_mutex(p.state, { mut s =>
+        if s.generation != token || !saved {
+            Option<Publication>.None
+        } else {
+            s.count += 1
+            let published = Publication { id: s.count, reading: reading.clone() }
+            s.fresh = .Some(published.clone())
+            Option.Some(published)
+        }
+    })
+    let .Some(published) = publication else { fail refused("lecture du boîtier non publiée") }
+    published.clone()
+}

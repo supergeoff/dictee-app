@@ -1,0 +1,102 @@
+/// The editor of the synthesis prompt.
+namespace screens
+
+priv const VARIABLES: [str; 4] = ["{{type}}", "{{date}}", "{{duree}}", "{{intervenants}}"]
+priv const EDITOR_MIN: f32 = 340.0
+
+/// Writes the prompt in the editor, with the caret at `caret`, and in the draft.
+priv fn write_prompt(mut s: screens.Shown, text: str, caret: u64) {
+    let i = s.fields.index(PROMPT_FIELD)
+    if i == s.fields.list.len() || !s.settings.synthesis.editable() { return }
+    s.fields.list[i].editor.set(text.clone(), caret, caret)
+    s.settings.synthesis.edit(.Prompt, text)
+}
+
+/// Replaces the selection by the variable, and puts the caret after it.
+priv fn insert_variable(mut s: screens.Shown, variable: str) {
+    let i = s.fields.index(PROMPT_FIELD)
+    if i == s.fields.list.len() { return }
+    let text = s.fields.list[i].editor.value.clone()
+    let sel = s.fields.list[i].editor.selection
+    let start = std.num.min(std.num.min(sel.anchor, sel.caret), text.len())
+    let end = std.num.min(std.num.max(sel.anchor, sel.caret), text.len())
+    let out = text[0..start].clone()
+    out.push(variable)
+    out.push(text[end..text.len()])
+    write_prompt(mut s, out, start + variable.len())
+}
+
+fn prompt_page(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let draft = s.settings.synthesis
+    let enabled = draft.editable()
+    v.scroll("content", ui.Box { h: .Fill, gap: 12.0, pad: page_pad(8.0, 16.0) }) { mut v =>
+        caption(mut v, k, "intro", "Ces instructions et le format attendu sont envoyés dans le message system. Le VTT complet est envoyé séparément dans le message user.")
+        variable_buttons(mut v, k, enabled)
+        caption(mut v, k, "values", "Les valeurs sont tirées de l’enregistrement et du VTT. Les intervenants sont les étiquettes du VTT, pas des identités déduites.")
+        para(mut v, k, "label", PROMPT_FIELD, LABEL, k.t.text)
+        prompt_editor(s, mut v, k, draft.reacts())
+        button(mut v, k, "reset", screens.Button { label: "Rétablir le prompt par défaut", kind: .Secondary, enabled },
+            .Settings { msg: .ResetPrompt })
+        caption(mut v, k, "next", "Le nouveau prompt sera utilisé pour les prochaines synthèses. Les tâches déjà lancées gardent leurs instructions.")
+        if draft.message is .Some(m) {
+            v.col("message", ui.Box {}) { mut v => para(mut v, k, "text", m, BODY_SM, k.t.text) }
+            v.describe_live_polite()
+        }
+        let saving = draft.running is .Some(.Service) || draft.running is .Some(.Prompt)
+        button(mut v, k, "save", screens.Button { label: if saving { "Enregistrement…" } else { "Enregistrer le prompt" },
+            fill: true, enabled }, .Settings { msg: .Synthesis { op: .Prompt } })
+    }
+}
+
+priv fn variable_buttons(mut v: ui.View<screens.Act>, k: screens.Kit, enabled: bool) {
+    let font = k.font(MONO)
+    let widths = [v.measure_text(name, font) + 36.0 for name in VARIABLES]
+    wrapped(mut v, "variables", ui.Box { gap: 8.0 }, widths.view_of(), v.width() - 32.0 - k.insets.left - k.insets.right) { mut v, i =>
+        button(mut v, k, "variable$i", screens.Button { label: VARIABLES[i].clone(), kind: .Secondary, mono: true, enabled },
+            .Settings { msg: .InsertVariable { variable: VARIABLES[i].clone() } })
+    }
+}
+
+/// A field of at least 340 dp that grows with its text, aligned at the top. `ui` paints its text in no ink: the lines
+/// drawn over it are those of the native editor, which covers them while it has the focus.
+priv fn prompt_editor(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, enabled: bool) {
+    let i = s.fields.index(PROMPT_FIELD)
+    if i == s.fields.list.len() { return }
+    let e = s.fields.list[i].editor
+    let type_ = k.font(BODY)
+    let focused = k.focused == PROMPT_FIELD
+    let pad = field_pad(focused)
+    let wide = v.width() - 32.0 - k.insets.left - k.insets.right - 2.0 * pad.left
+    let count = line_count(mut v, e.value, type_, wide)
+    let full = std.num.max<f32>(k.line_box(BODY) + (count - 1u64).to_f32() * type_.line_height + 2.0 * pad.top, EDITOR_MIN)
+    // No higher than what the bars, the title and the keyboard leave: its text then scrolls inside, and the native
+    // editor keeps its caret in sight.
+    let title = std.num.max<f32>(TOUCH, k.line_box(TITLE_SECTION)) + 14.0
+    let room = v.height() - k.insets.top - k.insets.bottom - title
+    let height = std.num.min<f32>(full, std.num.max<f32>(room, k.line_box(BODY) + 2.0 * pad.top))
+    if enabled {
+        v.stack("prompt-editor", ui.Box { h: .Fixed { pt: height } }) { mut v =>
+            let style = field_style(mut v, k, focused, pad, 0x00000000u32)
+            let spec = ui.FieldSpec { h: .Fixed { pt: height }, font: .Some(type_), style, follow_caret: true }
+            v.platform_field_with_hint(PROMPT_FIELD, PROMPT_FIELD, "", e.value, e.selection, e.revision, true, spec)
+            if !focused {
+                v.scroll("drawn", ui.Box { h: .Fill, pad }) { mut v => prompt_text(mut v, k, e.value) }
+            }
+        }
+        return
+    }
+    let k = k.dimmed(k.t.background, DISABLED_ALPHA)
+    let box = v.style(ui.Style { bg: .Some(screens.color(k.t.field)), border: .Some(screens.color(k.t.input)), border_w: 1.0,
+        radius: screens.RADIUS, pad })
+    v.col("prompt-editor", ui.Box { min_h: EDITOR_MIN, style: box }) { mut v => prompt_text(mut v, k, e.value) }
+    v.describe_label(PROMPT_FIELD)
+    v.describe(ui.DISABLED, e.value)
+}
+
+/// The lines of the prompt, which the field tells itself.
+priv fn prompt_text(mut v: ui.View<screens.Act>, k: screens.Kit, shown: str) {
+    if shown == "" { return }
+    let style = text_style(mut v, k, BODY, k.t.text)
+    v.text_box("lines", shown, .Fill, .Hug, style)
+    v.decorative()
+}

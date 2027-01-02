@@ -1,0 +1,91 @@
+/// What several settings pages share.
+namespace screens
+
+priv fn caption(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str) {
+    para(mut v, k, key, content, CAPTION, k.t.text_secondary)
+}
+
+/// The field `name`; disabled, its value is only painted, at the disabled opacity. `room` as in [screens.field].
+fn form_field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Fields, name: str, enabled: bool, room: f32 = 0.0) {
+    if enabled {
+        field(mut v, k, fields, name, 0.0, { mut _v => }, room)
+        return
+    }
+    let i = fields.index(name)
+    if i == fields.list.len() { return }
+    let shown = fields.list[i].editor.display()
+    let empty = shown.is_empty()
+    let text = if empty { fields.list[i].editor.placeholder.clone() } else { shown.clone() }
+    let k = k.dimmed(k.t.background, DISABLED_ALPHA)
+    let box = v.style(ui.Style { bg: .Some(screens.color(k.t.field)), border: .Some(screens.color(k.t.input)), border_w: 1.0, radius: screens.RADIUS })
+    v.row(name, ui.Box { h: .Hug, min_h: 44.0, align: .Center, style: box,
+        pad: field_pad(false) }) { mut v =>
+        // The field tells its value itself.
+        if empty && room > 0.0 { para(mut v, k, "line:$name", text, BODY, k.t.text_secondary) }
+        else {
+            let style = text_style(mut v, k, BODY, if empty { k.t.text_secondary } else { k.t.text })
+            v.text_box(name, text.replace("\n", " "), .Fill, .Fixed { pt: k.line_box(BODY) }, style)
+            if empty && text != "" { as_text(mut v) } else { v.decorative() }
+        }
+    }
+    v.describe_label(name)
+    v.describe(ui.DISABLED, shown)
+}
+
+/// A label above its field.
+fn labelled_field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Fields, name: str, enabled: bool) {
+    para(mut v, k, "label:$name", name, LABEL, k.t.text)
+    form_field(mut v, k, fields, name, enabled)
+}
+
+/// The 44 by 24 dp track, without an action of its own: the row toggles.
+priv fn switch_face(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, on: bool) {
+    let track = v.style(ui.Style { bg: .Some(screens.color(if on { k.t.primary } else { k.t.switch_off })), radius: RADIUS_PILL })
+    v.row(key, ui.Box { w: .Fixed { pt: SWITCH_WIDTH }, h: .Fixed { pt: SWITCH_HEIGHT }, align: .Center,
+        justify: if on { .End } else { .Start }, pad: ui.Insets.all(3.0), style: track }) { mut v =>
+        let shadow: f32 = if k.dark { SHADOW_DARK } else { SHADOW_LIGHT }
+        let thumb = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: 9.0, shadow_blur: 2.0,
+            shadow_dy: 1.0, shadow_alpha: shadow })
+        v.rect("thumb", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: thumb })
+    }
+}
+
+/// A row that is a switch as a whole.
+fn switch_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str, on: bool, move msg: screens.Act) {
+    list_row(mut v, k, key, screens.ListRow { title: title.clone(), weight: .Some(400), ring: false }, .Some(msg)) { mut v =>
+        switch_face(mut v, k, "switch", on)
+    }
+    told_switch(mut v, on)
+}
+
+/// The items of these widths, 8 dp apart, on as many lines of `room` points as they need.
+fn wrapped(mut v: ui.View<screens.Act>, key: str, b: ui.Box, widths: [f32], room: f32, item: |mut ui.View<screens.Act>, u64|) {
+    let lines = wrap_lines(widths, 8.0, room)
+    v.col(key, b) { mut v =>
+        let next: u64 = 0
+        for line in 0..lines.len() {
+            v.row_ix(line, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                for i in next..next + lines[line] { item(mut v, i) }
+            }
+            next += lines[line]
+        }
+    }
+}
+
+/// How many of these widths each line takes, `gap` apart, in `room` points.
+priv fn wrap_lines(widths: [f32], gap: f32, room: f32) -> Vec<u64> {
+    let lines: Vec<u64> = []
+    let used: f32 = 0.0
+    let count: u64 = 0
+    for w in widths {
+        if count > 0 && used + gap + w > room {
+            lines.push(count)
+            used = 0.0
+            count = 0
+        }
+        used += if count == 0 { w } else { gap + w }
+        count += 1
+    }
+    if count > 0 { lines.push(count) }
+    lines
+}

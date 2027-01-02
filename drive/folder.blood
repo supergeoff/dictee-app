@@ -1,0 +1,70 @@
+/// The folder of a sending, and what a sending leaves in the state.
+namespace drive
+
+/// A chosen folder is checked and never replaced. Without one: a known « Dictée » that passes the
+/// check, else one found in the Drive, else a new one at the root.
+pub fn resolve_folder(local: model.LocalState) -> (DriveFolder, model.LocalState)
+needs { net.Http, Tokens } fails { model.Failed } {
+    if local.chosen_folder_id is .Some(id) {
+        let folder = check_folder(id)?
+        let next = with_chosen_folder(local, folder, .Picked)
+        return (folder, next)
+    }
+    let known: Option<DriveFolder> = .None
+    for k in local.known_folders {
+        if k.name != DEFAULT_FOLDER { continue }
+        try { known = .Some(check_folder(k.id)?) } catch {
+            e => if e.why == .Cancelled { fail e.clone() }
+        }
+        if known.is_some() { break }
+    }
+    let folder = match move known {
+        .Some(f) => f
+        .None => match move find_folder(DEFAULT_FOLDER)? {
+            .Some(f) => f
+            .None => create_folder(DEFAULT_FOLDER)?
+        }
+    }
+    let next = with_chosen_folder(local, folder, .Created)
+    (folder, next)
+}
+
+/// A folder already known keeps its origin and takes the new name.
+priv fn with_chosen_folder(local: model.LocalState, folder: DriveFolder, origin: model.FolderOrigin) -> model.LocalState {
+    let next = local.clone()
+    let known = false
+    for k in mut next.known_folders {
+        if k.id == folder.id {
+            k.name = folder.name.clone()
+            known = true
+        }
+    }
+    if !known { next.known_folders.push(model.KnownFolder { id: folder.id.clone(), name: folder.name.clone(), origin }) }
+    next.chosen_folder_id = .Some(folder.id.clone())
+    next
+}
+
+/// Earlier errors are lifted only when the whole batch was handled.
+pub fn apply_send_outcome(mut s: model.LocalState, outcome: SendOutcome) {
+    let (results, done) = match outcome {
+        .Done { results } => (results.clone(), true)
+        .Stopped { results, .. } => (results.clone(), false)
+    }
+    let failures: Vec<str> = []
+    let handled: Vec<str> = []
+    for result in results {
+        match result {
+            .Failed { name, reason, .. } => {
+                state.with_error(mut s, name, .Send, reason)
+                failures.push(name.clone())
+                handled.push(name.clone())
+            }
+            .Sent { name, .. } => handled.push(name.clone())
+            .AlreadyThere { name, .. } => handled.push(name.clone())
+        }
+    }
+    if !done { return }
+    for name in handled {
+        if !failures.contains(name) { state.without_error(mut s, name, .Send) }
+    }
+}

@@ -1,0 +1,75 @@
+/// The player of the MP3: the round button, the bar of position and the two times.
+namespace screens
+
+priv fn play_button(mut v: ui.View<screens.Act>, k: screens.Kit, player: screens.PlayerView) {
+    let ready = player.status == .Ready
+    let k = if ready { k.clone() } else { k.dimmed(k.t.surface, DISABLED_ALPHA) }
+    let style = v.style(k.pressable(v.scope_id().child("play"), k.t.primary, ui.Style { bg: .Some(screens.color(k.t.primary)), radius: RADIUS_PILL }))
+    let name = if player.playing { "Pause" } else { "Lecture" }
+    // A disc of 40 dp in a target of 48 dp.
+    v.row("play", ui.Box { w: .Fixed { pt: TOUCH }, h: .Fixed { pt: TOUCH }, align: .Center, justify: .Center }) { mut v =>
+        v.row("face", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style }) { mut v =>
+            icon(mut v, "icon", if player.playing { .Pause } else { .Play }, 16.0, k.t.on_primary)
+        }
+    }
+    if !ready {
+        told_disabled(mut v, name)
+        return
+    }
+    v.on_click(.Ask { msg: .PlayerToggle })
+    v.describe_label(name)
+}
+
+const SEEK_BAR: str = "Position de lecture"
+
+/// 0 and 100 are for the ends alone.
+fn told_percent(fraction: f32) -> i32 {
+    if fraction <= 0.0 { 0 } else if fraction >= 1.0 { 100 }
+    else { std.num.clamp<i32>((fraction * 100.0 + 0.5).to_i32(), 1, 99) }
+}
+
+priv fn seek_bar(mut v: ui.View<screens.Act>, k: screens.Kit, fraction: f32, width: f32, ready: bool) {
+    let track = screens.color(k.t.border)
+    let ink = screens.color(k.t.primary)
+    v.col("seek", ui.Box { h: .Fixed { pt: TOUCH } }) { mut v =>
+        v.canvas("bar", ui.Size { w: width, h: TOUCH }, |mut c, _| {
+            let at = width * fraction
+            let y: f32 = TOUCH / 2.0
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), ui.canvas.StrokeStyle { width: 4.0, ink: track, caps: ui.CAP_ROUND })
+            if at > 0.0 {
+                c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(at, y), ui.canvas.StrokeStyle { width: 4.0, ink, caps: ui.CAP_ROUND })
+            }
+            c.arc(ui.canvas.Pt.new(at, y), 3.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 6.0, ink })
+        })
+    }
+    if ready { v.on_drag { e => .Some(screens.Act.Record { msg: .Seek { event: e } }) } }
+    v.describe_label(SEEK_BAR)
+    v.describe(0u8, "${told_percent(fraction)} pour cent.")
+    v.describe_range(fraction, 0.0, 1.0, ready, ready)
+}
+
+pub fn player_card(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, player: screens.PlayerView, width: f32) {
+    let duration = player.duration_ms.to_f64().to_f32()
+    let played: f32 = if player.duration_ms > 0 { std.num.clamp<f32>(player.position_ms.to_f64().to_f32() / duration, 0.0, 1.0) } else { 0.0 }
+    let fraction = s.record.drag ?? played
+    card(mut v, k, "player") { mut v =>
+        v.row("line", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, top: 1.0, bottom: 11.0 } }) { mut v =>
+            v.col("button", ui.Box { w: .Hug }) { mut v => play_button(mut v, k, player) }
+            v.col("position", ui.Box {}) { mut v =>
+                seek_bar(mut v, k, fraction, width - 24.0 - TOUCH - 12.0, player.status == .Ready)
+                if player.status == .Failed {
+                    para(mut v, k, "failed", "Lecture impossible.", CAPTION, k.t.destructive)
+                } else {
+                    // Through the share of the bar: its rounding shows one second less at some places.
+                    let at = (fraction * duration).to_i32()
+                    let style = screens.Type { sp: 12.0, line: 1.33, weight: 400u16, mono: true }
+                    v.row("times", ui.Box {}) { mut v =>
+                        label(mut v, k, "at", record_clock(at.to_i64()), style, k.t.text_secondary)
+                        spacer(mut v, "space")
+                        label(mut v, k, "end", record_clock(player.duration_ms.to_i64()), style, k.t.text_secondary)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,96 @@
+/// Proofs of the model, the search and the consent.
+namespace app
+
+test "what there is to recover and to send follows the list, and nothing is sent with Drive off" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = fl_state()
+        local.box_list = [ck_entry(FL_NAME), ck_entry("20260109120000")]
+        local.drive_send_formats = [.Mp3]
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        assert current_model(core).to_recover().map({ r => r.name.clone() }) == ["20260109120000"]
+        assert current_model(core).to_send().is_empty()
+        let _ = core.repo.update({ mut s => s.drive_enabled = true })
+        assert current_model(core).to_send().map({ r => r.name.clone() }) == [FL_NAME.clone()]
+        core.release()
+    }
+}
+
+test "a new process keeps the stored state and nothing of the work, requests or messages" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let first = ck_core(pr_drive(fl_state()))
+        pr_ok(try read_phone(first))
+        say(first, "bonjour")
+        let _ = send(first, .None, true)
+        first.live.with({ mut v => v.live.recovering = true })
+        first.release()
+        let second = ck_core(state.DiskFake.stored())
+        assert second.repo.get().drive_enabled
+        let live = ck_live(second)
+        assert !live.recovering && !live.sending && live.message.is_none() && live.drive_send_request.is_none() && live.deletion_request.is_none()
+        second.release()
+    }
+}
+
+test "an unreadable folder counts as empty and is said; FREE_SPACE ignores Drive while it is off" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        pr_ok(try read_phone(core))
+        core.live.with({ mut v => v.drive = .Some(model.DriveListing {
+            files: Map.new(), entries: [model.DriveFile { id: "a", name: "Call-$FL_NAME.mp3", size: 600 }],
+        }) })
+        request_deletion(core, .Everywhere, [FL_NAME.clone()])
+        let all = ck_live(core).deletion_request
+        assert all is .Some(plan) && !plan.phone_unreadable && plan.targets[0].phone && plan.drive_skipped
+        cancel_deletion(core)
+        core.live.with({ mut v => v.phone.ok = false })
+        request_deletion(core, .Everywhere, [FL_NAME.clone()])
+        let blind = ck_live(core).deletion_request
+        assert blind is .Some(plan) && plan.phone_unreadable && !plan.targets[0].phone
+        core.release()
+    }
+}
+
+test "a phone deletion lifts the errors of what it takes" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let other = "20260109120000"
+        let local = pr_error(model.StepErrors { recover: .Some("r"), send: .Some("s"), transcribe: .Some("t") })
+        local.errors.insert(other.clone(), model.StepErrors { send: .Some("x") })
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        pr_ok(try {
+            let _ = delete_on_phone(core, .Some("folder"), [FL_NAME.clone()])?
+        })
+        let errors = core.repo.get().errors
+        assert !errors.contains(FL_NAME.clone()) && errors.contains(other)
+        core.release()
+    }
+}
+
+test "a consent that fails tells the timeout in its own words, anything else as renewal" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(pr_drive(fl_state()))
+        FlScript.say("authorize", "consent")
+        FlScript.say("authorize", "consent")
+        assert (try authorize_or_ask(core, .Folders { action: .UseDefault })) == .Ok(false)
+        assert (try authorize_or_ask(core, .Folders { action: .Create { name: "n" } })) == .Ok(false)
+        assert on_google_result(core, false).is_none()
+        assert core.live.with({ mut v => v.after_google.is_none() })
+        FlScript.say("authorize", "fail")
+        assert (try authorize_or_ask(core, .Folders { action: .UseDefault })) == .Ok(false)
+        assert ck_live(core).message == .Some("Accès Google à renouveler")
+        assert pr_log().contains("DRIVE erreur : accord Google : refus")
+        core.release()
+    }
+}
+
+test "opening the search closes the link of the app" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/p21")
+        pr_run(core, flows, ask_screen(core, .Search))
+        assert BoxFake.box_calls().contains("close")
+        flows.release()
+        core.release()
+    }
+}

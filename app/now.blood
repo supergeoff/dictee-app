@@ -1,0 +1,15 @@
+/// The clock of the phone. Bionic gives `localtime_r` the time zone chosen in the settings.
+namespace app
+
+pub layer PhoneClock: model.Now needs { std.sys.Clock } {
+    fn ms() -> i64 { std.sys.Clock.wall().ns / 1_000_000 }
+
+    fn nanos() -> u64 { std.sys.Clock.now() }
+
+    fn local(ms: i64) -> model.DateTime {
+        let at = std.time.Timestamp { ns: ms * 1_000_000 }
+        // An instant that the zone cannot place reads as UTC.
+        let offset: i64 = std.sys.Clock.zone_offset(at) catch { std.sys.IoError { .. } => 0 }
+        model.DateTime.from_ms(ms + offset * 1000)
+    }
+}

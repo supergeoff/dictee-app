@@ -1,0 +1,25 @@
+namespace work
+
+test "provenance is unknown, current or stale" {
+    let known = model.SynthesisProvenance { folder_uri: "f", md_name: "a.md", model: "m", vtt_sha256: "v", md_sha256: "d" }
+    assert provenance_status(.None, "f", .Some("v"), .Some("d")) == .Unknown
+    assert provenance_status(.Some(known.clone()), "g", .Some("v"), .Some("d")) == .Unknown
+    assert provenance_status(.Some(known.clone()), "f", .Some("v"), .Some("d")) == .Current
+    assert provenance_status(.Some(known), "f", .Some("x"), .Some("d")) == .Stale
+}
+
+test "a staged synthesis is read only with its fingerprint" {
+    provide { std.sys.MemFs } {
+    let dir = "/tmp/blood-work-storage"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let digest = stage_synthesis(dir, "id-1", std.bytes.of_str("md"))?
+    assert staged_synthesis_sha256(dir, "id-1")? == .Some(digest.clone())
+    assert staged_synthesis(dir, "id-1", digest)?.len() == 2
+    let wrong = try staged_synthesis(dir, "id-1", "0")
+    assert wrong.is_err()
+    let bad = try stage_synthesis(dir, "../x", std.bytes.of_str("md"))
+    assert bad.is_err()
+    discard_synthesis(dir, "id-1")?
+    assert staged_synthesis_sha256(dir, "id-1")?.is_none()
+    }
+}

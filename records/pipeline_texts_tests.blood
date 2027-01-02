@@ -1,0 +1,62 @@
+namespace records
+
+priv fn pl_label(input: model.PipelineInput) -> str {
+    let p = pl_run(input)
+    let .Some(b) = p.button else { return "" }
+    b.label.clone()
+}
+
+test "the main button says these words, for each of its actions" {
+    assert pl_label(pl_with_tasks(pl_mp3(), [pl_task(PL_NAME, .Tracking)])) == "Annuler la transcription"
+    assert pl_label(pl_with_tasks(pl_vtt(), [pl_synth(.Calling, false)])) == "Annuler la synthèse"
+    assert pl_label(pl_with_errors(pl_none(), model.StepErrors { recover: .Some("x") })) == "Réessayer"
+    assert pl_label(pl_input(pl_none())) == "Récupérer"
+    assert pl_label(pl_with_tasks(pl_mp3(), [pl_failed()])) == "Réessayer le VTT"
+    assert pl_label(pl_input(pl_mp3())) == "Créer le VTT et le MD"
+    assert pl_label(pl_input(pl_recording([.Mp3, .Md], true))) == "Créer le VTT"
+    assert pl_label(pl_unconfigured(pl_vtt())) == "Ouvrir les réglages"
+    assert pl_label(pl_input(pl_vtt())) == "Créer le MD"
+    assert pl_label(pl_provenance(pl_all(), .Stale)) == "Relancer le MD"
+    assert pl_label(pl_enabled(pl_all())) == "Envoyer sur Drive"
+    assert pl_label(pl_enabled(pl_recording([.Vtt, .Md], false))) == "Envoyer sur Drive"
+    let refused = pl_enabled(pl_all())
+    refused.local.errors.insert(PL_NAME.clone(), model.StepErrors { send: .Some("e") })
+    assert pl_label(refused) == "Réessayer l'envoi"
+}
+
+test "the badge of a recording says these words" {
+    assert pl_run(pl_with_errors(pl_none(), model.StepErrors { recover: .Some("x") })).badge == "Erreur"
+    let running = pl_recovering(pl_none())
+    running.busy.recovering_percent = 40
+    assert pl_run(running).badge == "Récupération 40 %"
+    assert pl_run(pl_with_tasks(pl_mp3(), [pl_task(PL_NAME, .Tracking)])).badge == "Transcription…"
+    assert pl_run(pl_with_tasks(pl_vtt(), [pl_synth(.Calling, false)])).badge == "Synthèse…"
+    let sending = pl_enabled(pl_all())
+    sending.busy.sending = .Some(PL_NAME.clone())
+    assert pl_run(sending).badge == "Envoi…"
+    assert pl_run(pl_with_tasks(pl_mp3(), [pl_task(PL_OLDER, .Tracking), pl_task(PL_NAME, .Tracking)])).badge == "En attente"
+    assert pl_run(pl_input(pl_all())).badge == "MD"
+    assert pl_run(pl_input(pl_vtt())).badge == "VTT"
+    assert pl_run(pl_input(pl_mp3())).badge == "MP3"
+    assert pl_run(pl_input(pl_none())).badge == "Sur le boîtier"
+    assert pl_run(pl_input(pl_recording([], false))).badge == "Absent"
+}
+
+test "the steps say these words" {
+    let sending = pl_enabled(pl_all())
+    sending.busy.sending = .Some(PL_NAME.clone())
+    assert pl_step(sending, .Drive).label == "Envoi"
+    let refused = pl_enabled(pl_all())
+    refused.local.errors.insert(PL_NAME.clone(), model.StepErrors { send: .Some("panne") })
+    assert pl_step(refused, .Drive).label == "Erreur"
+    assert pl_step(refused, .Drive).reason == .Some("panne")
+    assert pl_step(pl_input(pl_vtt()), .Vtt).label == "Fait"
+    assert pl_step(pl_input(pl_all()), .Md).label == "Fait"
+    assert pl_step(pl_unconfigured(pl_vtt()), .Md).reason == .Some("Configure la synthèse dans les réglages.")
+    assert pl_step(pl_input(pl_recording([], false)), .Vtt).label == "Absent"
+}
+
+test "a redo without exactly one selected recording says so" {
+    let refused = try select_files([], .None, Map.new(), [], .RedoMd)
+    if refused is .Err(e) { assert e.message == "Une reprise explicite porte sur un seul enregistrement sélectionné." } else { assert false }
+}

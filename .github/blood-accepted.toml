@@ -1,0 +1,246 @@
+# Points du contrôle Blood acceptés, chacun pour un fichier et une règle. À revoir à la date indiquée.
+
+[[suppress]]
+rule = "HARDCODED_SECRET"
+path = "robo/talkback.blood"
+reason = "Fausse clé d'un essai, qui vérifie que le lecteur d'écran ne la lit jamais"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "SHELL_WRAPPER"
+path = "tools/build.blood"
+reason = "Outil de construction ou d'essai, hors de l'application, avec des commandes fixes"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "SHELL_WRAPPER"
+path = "tools/emulator_trust.blood"
+reason = "Outil de construction ou d'essai, hors de l'application, avec des commandes fixes"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "SHELL_WRAPPER"
+path = "tools/release.blood"
+reason = "Outil de construction ou d'essai, hors de l'application, avec des commandes fixes"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "droid/java.blood"
+reason = "Passerelle JNI avec Android, que le langage n'offre qu'à travers std.Unsafe"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "host/callbacks.blood"
+reason = "Passerelle JNI avec Android, que le langage n'offre qu'à travers std.Unsafe"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "host/droid_exports.blood"
+reason = "Passerelle JNI avec Android, que le langage n'offre qu'à travers std.Unsafe"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "host/exports.blood"
+reason = "Passerelle JNI avec Android, que le langage n'offre qu'à travers std.Unsafe"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "host/share.blood"
+reason = "Passerelle JNI avec Android, que le langage n'offre qu'à travers std.Unsafe"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "jni/jni.blood"
+reason = "Passerelle JNI avec Android, que le langage n'offre qu'à travers std.Unsafe"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/again.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/back.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/ble.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/deaths.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/field_reader.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/field_secret.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/files.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/files_fakes.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/google.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/hello.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/junction.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/life.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/life_android.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/life_background.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/list.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/network.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/play.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/proof.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/refused.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/retry.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/slice.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/synthesis.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/talkback.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/view.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/wrapped.blood"
+reason = "Essais Robolectric : la passerelle JNI demande std.Unsafe, hors de l'application"
+owner = "supergeoff"
+expires = "2028-01-02"

@@ -1,0 +1,219 @@
+/// Google authorization over a fake `AuthorizationClient`: the requests, the tasks and the answers of the real
+/// classes of Play services. `Tasks.await` refuses the main thread, so the body runs on a thread of its own.
+namespace robo
+
+priv const IDENTITY: str = "com/google/android/gms/auth/api/identity"
+priv const TASKS: str = "com/google/android/gms/tasks/Tasks"
+priv const INTENT: str = "android/content/Intent"
+
+priv fn fake_client() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.keep(droid.Java.make("top/supergeoff/fake/AuthClient()", [])?)
+}
+
+priv fn pending() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let intent = droid.Java.make("$INTENT(Ljava/lang/String;)", [.Text { s: "consent" }])?
+    droid.Java.static_call("android/app/PendingIntent.getActivity(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
+        [.Obj { o: droid.Java.app() }, .Int { v: 0 }, .Obj { o: intent }, .Int { v: 67108864 }])?.as_obj()
+}
+
+/// The answer named by `what`: a token, a screen to show, neither, or the ids of the picker.
+priv fn result(what: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let token: Option<str> = if what == "token" || what == "picked" { .Some("jeton") } else { .None }
+    let screen = if what == "resolution" { pending()? } else { droid.NULL }
+    let params = droid.Java.make("android/os/Bundle()", [])?
+    if what == "picked" {
+        droid.unit(params, "android/os/Bundle.putString(Ljava/lang/String;Ljava/lang/String;)V",
+            [.Text { s: "picked_file_ids" }, .Text { s: " ,dossier-1,dossier-2" }])?
+    }
+    droid.Java.make("$IDENTITY/AuthorizationResult(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Lcom/google/android/gms/auth/api/signin/GoogleSignInAccount;Landroid/app/PendingIntent;Landroid/os/Bundle;)",
+        [.MaybeText { s: .None }, .MaybeText { s: token }, .MaybeText { s: .None },
+         .Obj { o: droid.Java.static_call("java/util/Collections.emptyList()Ljava/util/List;", [])?.as_obj() },
+         .Obj { o: droid.NULL }, .Obj { o: screen }, .Obj { o: params }])?
+}
+
+priv fn task(value: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let what = told("fake.google")?
+    if what == "cancel" {
+        return droid.Java.static_call("$TASKS.forCanceled()Lcom/google/android/gms/tasks/Task;", [])?.as_obj()
+    }
+    if what == "fail" {
+        let e = droid.Java.make("java/lang/IllegalStateException(Ljava/lang/String;)", [.Text { s: "8: panne" }])?
+        return droid.Java.static_call("$TASKS.forException(Ljava/lang/Exception;)Lcom/google/android/gms/tasks/Task;", [.Obj { o: e }])?.as_obj()
+    }
+    droid.Java.static_call("$TASKS.forResult(Ljava/lang/Object;)Lcom/google/android/gms/tasks/Task;", [.Obj { o: value }])?.as_obj()
+}
+
+@export("Java_top_supergeoff_fake_AuthClient_authorize")
+pub fn fake_authorize(env: u64, _this: u64, request: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            keep("fake.request", droid.Obj.from_raw(request))?
+            task(result(told("fake.google")?)?)?.raw()
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_fake_AuthClient_getAuthorizationResultFromIntent")
+pub fn fake_from_intent(env: u64, _this: u64, data: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let intent = droid.Obj.from_raw(data)
+            // The real client throws on a missing answer.
+            if intent.is_null() {
+                droid.Java.raise("java/lang/IllegalArgumentException", "no data")?
+                droid.NULL.raw()
+            } else {
+                result(droid.text(intent, "$INTENT.getAction()Ljava/lang/String;", [])? ?? "")?.raw()
+            }
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn done_task(name: str, request: u64) -> u64 needs { droid.Java } {
+    try {
+        keep(name, droid.Obj.from_raw(request))?
+        task(droid.NULL)?.raw()
+    } catch { e => droid.died(e) }
+}
+
+@export("Java_top_supergeoff_fake_AuthClient_revokeAccess")
+pub fn fake_revoke(env: u64, _this: u64, request: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { done_task("fake.revoked", request) }
+    } }
+}
+
+@export("Java_top_supergeoff_fake_AuthClient_clearToken")
+pub fn fake_clear(env: u64, _this: u64, request: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { done_task("fake.cleared", request) }
+    } }
+}
+
+priv fn failure_of<T>(r: Result<T, model.Failed>) -> (str, model.Why) {
+    match r {
+        .Ok(_) => ("", .Other)
+        .Err(e) => (e.message.clone(), e.why)
+    }
+}
+
+priv fn silent(client: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    tell("fake.google", "token")?
+    assert (try droid.check_consent(client)) is .Ok(.Granted)
+    let kind = "$IDENTITY/AuthorizationRequest"
+    let request = kept("fake.request")?
+    assert droid.obj(request, "$kind.getAccount()Landroid/accounts/Account;", [])?.is_null()
+    assert !droid.bool(request, "$kind.getOptOutIncludingGrantedScopes()Z", [])?
+    let scopes = droid.obj(request, "$kind.getRequestedScopes()Ljava/util/List;", [])?
+    assert droid.int(scopes, "java/util/List.size()I", [])? == 1
+    let scope = droid.obj(scopes, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: 0 }])?
+    assert droid.text(scope, "com/google/android/gms/common/api/Scope.getScopeUri()Ljava/lang/String;", [])? == .Some("https://www.googleapis.com/auth/drive.file")
+
+    tell("fake.google", "resolution")?
+    let asked = try droid.check_consent(client)
+    assert asked is .Ok(.NeedsUser { .. })
+    if asked is .Ok(.NeedsUser { pending }) {
+        assert !pending.is_null()
+        droid.Java.release(pending)
+    }
+    tell("fake.google", "none")?
+    let (message, why) = failure_of(try droid.check_consent(client))
+    assert message == "Accès Google à renouveler" && why == .Drive { code: 401 }
+    tell("fake.google", "fail")?
+    assert failure_of(try droid.check_consent(client)).0 == "8: panne"
+    tell("fake.google", "cancel")?
+    assert failure_of(try droid.check_consent(client)).1 == .Cancelled
+}
+
+priv fn tokens(client: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    provide { droid.Tokens.Live(client, .Some("a@example.test")) } {
+        tell("fake.google", "token")?
+        assert (try drive.Tokens.token()) == .Ok("jeton")
+        let account = droid.obj(kept("fake.request")?, "$IDENTITY/AuthorizationRequest.getAccount()Landroid/accounts/Account;", [])?
+        assert droid.text(account, "java/lang/Object.toString()Ljava/lang/String;", [])? == .Some("Account {name=a@example.test, type=com.google}")
+        assert (try drive.Tokens.clear("jeton")) is .Ok(_)
+        assert droid.text(kept("fake.cleared")?, "$IDENTITY/ClearTokenRequest.getToken()Ljava/lang/String;", [])? == .Some("jeton")
+        for what in ["resolution", "none"] {
+            tell("fake.google", what)?
+            assert failure_of(try drive.Tokens.token()).0 == "Accès Google à renouveler"
+        }
+        // The blocking wait names the exception too.
+        tell("fake.google", "fail")?
+        assert failure_of(try drive.Tokens.token()).0 == "java.lang.IllegalStateException: 8: panne"
+        assert (try drive.Tokens.clear("jeton")) is .Ok(_)
+    }
+}
+
+priv fn picker(client: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    tell("fake.google", "resolution")?
+    let shown = try droid.picker_intent(client)
+    assert shown is .Ok(.Some(_))
+    if shown is .Ok(.Some(screen)) { droid.Java.release(screen) }
+    let kind = "$IDENTITY/AuthorizationRequest"
+    let request = kept("fake.request")?
+    assert droid.bool(request, "$kind.getOptOutIncludingGrantedScopes()Z", [])?
+    assert droid.int(request, "$kind.getPrompt()I", [])? == droid.Java.static_field("$kind$$Prompt.CONSENT:I")?.as_int()
+    for name in ["PICKER_OAUTH_TRIGGER", "PICKER_ALLOW_FOLDER_SELECTION"] {
+        let parameter = droid.Java.static_field("$kind$$ResourceParameter.$name:L$kind$$ResourceParameter;")?.as_obj()
+        assert droid.text(request, "$kind.getResourceParameter(L$kind$$ResourceParameter;)Ljava/lang/String;", [.Obj { o: parameter }])? == .Some("true")
+    }
+    tell("fake.google", "token")?
+    assert (try droid.picker_intent(client)) is .Ok(.None)
+
+    let data = droid.Java.make("$INTENT(Ljava/lang/String;)", [.Text { s: "picked" }])?
+    assert droid.consent_granted(client, -1, data)
+    assert !droid.consent_granted(client, 0, data)
+    assert droid.picked_drive_folder(client, -1, data) == .Some("dossier-1")
+    assert droid.picked_drive_folder(client, 0, data) is .None
+    let empty = droid.Java.make("$INTENT(Ljava/lang/String;)", [.Text { s: "none" }])?
+    assert !droid.consent_granted(client, -1, empty)
+    assert droid.picked_drive_folder(client, -1, empty) is .None
+
+    tell("fake.google", "token")?
+    assert (try droid.revoke_access(client, "a@example.test")) is .Ok(_)
+    assert !kept("fake.revoked")?.is_null()
+    tell("fake.google", "fail")?
+    assert failure_of(try droid.revoke_access(client, "a@example.test")).0 == "8: panne"
+}
+
+@export("Java_top_supergeoff_fake_Body_run")
+pub fn google_body(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let client = fake_client()?
+            silent(client)?
+            tokens(client)?
+            picker(client)?
+            droid.Java.release(client)
+            tell("fake.over", "1")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboGoogle_authorization")
+pub fn google_authorization(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            forget("fake.over")?
+            let body = droid.Java.make("top/supergeoff/fake/Body(J)", [.Long { v: 1 }])?
+            let thread = droid.Java.make("java/lang/Thread(Ljava/lang/Runnable;)", [.Obj { o: body }])?
+            droid.unit(thread, "java/lang/Thread.start()V", [])?
+            droid.unit(thread, "java/lang/Thread.join(J)V", [.Long { v: 60000 }])?
+            assert told("fake.over")? == "1"
+
+            // The real client of Play services is reachable.
+            let real = droid.authorization_client()?
+            assert !real.is_null()
+            droid.Java.release(real)
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            droid.launch_consent(activity, pending()?, 9)?
+            passed("RoboGoogle.authorization")?
+        } catch { e => droid.died(e) } }
+    } }
+}

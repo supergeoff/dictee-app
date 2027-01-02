@@ -1,0 +1,148 @@
+/// What the recording page receives: `app.build_model` calls `record_view` for the open page.
+namespace screens
+
+@derive(Copy, Eq)
+pub enum PlayerStatus { Preparing, Ready, Failed }
+
+/// The values of the player of the page, which the engine owns.
+@derive(Eq, Copy)
+pub struct PlayerView {
+    pub status: screens.PlayerStatus = .Preparing
+    pub playing: bool = false
+    pub position_ms: i32 = 0
+    pub duration_ms: i32 = 0
+}
+
+/// The MD of the recording, read off the folder.
+@derive(Eq)
+pub enum DocumentRead {
+    Reading,
+    Unreadable,
+    Read { document: model.SynthesisDocument },
+}
+
+/// The VTT: its cues, its speakers (`work.speaker_labels`) and where each first speaks.
+@derive(Eq)
+pub enum TranscriptRead {
+    Reading,
+    Unreadable,
+    Read { cues: Vec<model.VttCue>, speakers: Vec<model.SpeakerLabel>, first_cue_ms: Vec<(model.SpeakerLabel, i64)> },
+}
+
+@derive(Eq)
+pub struct RecordView {
+    pub name: str
+    pub title: str
+    /// The line under the title, before the badge.
+    pub duration: str
+    pub presentation: model.PipelinePresentation
+    pub settings: model.SettingsDestination
+    pub can_recover: bool
+    pub can_redo_vtt: bool
+    pub can_redo_md: bool
+    /// "Envoyer sur Drive" may show under the card.
+    pub can_choose_formats: bool
+    pub mp3: Option<str> = .None
+    pub player: Option<screens.PlayerView> = .None
+    pub md_present: bool = false
+    pub document: screens.DocumentRead = .Reading
+    pub has_vtt: bool = false
+    pub transcript: screens.TranscriptRead = .Reading
+    /// A task of this recording runs: no renaming.
+    pub task_active: bool = false
+    /// The task "Annuler" would cancel is writing the synthesis.
+    pub cancel_synthesis: bool = false
+    pub cancel_message: str = ""
+    /// The task "Relancer le MD" takes up again.
+    pub synthesis_task: Option<str> = .None
+}
+
+pub struct RecordSource {
+    pub name: str
+    pub recordings: Vec<model.Recording>
+    pub local: model.LocalState
+    pub busy: model.Busy = model.Busy {}
+    pub drive: Option<model.DriveListing> = .None
+    pub link: model.LinkStatus = .None
+    pub recovering: bool = false
+    pub document_hashes: Map<str, str> = Map.new()
+    pub player: Option<screens.PlayerView> = .None
+    pub document: screens.DocumentRead = .Reading
+    pub transcript: screens.TranscriptRead = .Reading
+}
+
+priv fn synthesis_configured(s: model.SynthesisSettings) -> bool {
+    s.base_url != "/v1" && state.is_valid_synthesis_base_url(s.base_url) && !model.is_blank(s.model)
+        && !model.is_blank(s.prompt) && s.credential_ref is .Some(key) && !model.is_blank(key)
+}
+
+priv fn cancel_message(task: Option<model.TranscriptionTask>) -> str {
+    let shared = "Si cette tâche est partagée avec d'autres clients du serveur, elle sera annulée pour eux aussi."
+    let .Some(t) = task else { return shared }
+    if t.phase == .Synthesizing { return "L'arrêt du traitement et de la facturation côté serveur ne peut pas être garanti." }
+    if t.server_id is .None && (t.phase == .Submitting || t.phase == .UnknownSubmission) {
+        return "Cet envoi sera abandonné sans appel au serveur. Si le serveur a reçu la demande, une relance lancera une seconde transcription."
+    }
+    if records.is_local_transcription_abandon(t) {
+        return "Cette tâche sera abandonnée localement, sans appel au serveur. L'arrêt côté serveur n'est pas confirmé."
+    }
+    shared
+}
+
+/// `.None` when the recording left the list.
+pub fn record_view(src: screens.RecordSource) -> Option<screens.RecordView> needs { model.Now } {
+    let found: Option<model.Recording> = .None
+    for r in src.recordings {
+        if r.name == src.name {
+            found = .Some(r.clone())
+            break
+        }
+    }
+    let .Some(r) = found else { return .None }
+    let active: Option<model.TranscriptionTask> = .None
+    let synthesis: Option<str> = .None
+    for t in src.local.transcription_tasks {
+        if t.recording_name != src.name { continue }
+        if active is .None && !t.phase.is_terminal() { active = .Some(t.clone()) }
+        if t.synthesis is .Some(_) { synthesis = .Some(t.local_id.clone()) }
+    }
+    let provenance: model.ProvenanceStatus = match src.document {
+        .Read { document } => document.status,
+        _ => .Unknown,
+    }
+    let connected = src.link == .Connected && !src.recovering
+    let input = model.PipelineInput {
+        recording: r.clone(), local: src.local.clone(), busy: src.busy.clone(), drive: src.drive.clone(), connected,
+        synthesis_configured: synthesis_configured(src.local.synthesis_settings), provenance,
+        document_hashes: src.document_hashes.clone(),
+    }
+    let presentation = records.calculate_pipeline(input)
+    let settings = records.settings_destination(presentation, input)
+    let kind_title = records.detail_title(r.r#type, r.name) ?? r.name.clone()
+    let length = records.format_duration(records.duration_seconds(r.size))
+    let title: str = ""
+    let duration: str = ""
+    if src.local.recording_subjects.get_cloned(src.name) is .Some(subject) {
+        title = subject.clone()
+        duration = "$kind_title · $length"
+    } else {
+        title = kind_title.clone()
+        duration = length.clone()
+    }
+    // A redo takes the recording alone: an MP3 without recovery error and no running task.
+    let redo = active is .None && r.phone_files.mp3 is .Some(_)
+        && !(src.local.errors.get_cloned(src.name) is .Some(errors) && errors.recover is .Some(_))
+    let all = model.LocalState { drive_send_formats: [.Mp3, .Vtt, .Md], ..src.local.clone() }
+    let can_choose_formats = src.local.drive_enabled
+        && !records.to_send_current([r.clone()], src.drive, all, src.document_hashes).is_empty()
+    let mp3: Option<str> = if r.phone_files.mp3 is .Some(f) { .Some(f.file_name.clone()) } else { .None }
+    .Some(screens.RecordView {
+        name: src.name.clone(), title, duration, presentation, settings,
+        can_recover: src.local.box_list.any({ e => e.name == src.name }) && connected,
+        can_redo_vtt: redo, can_redo_md: redo && r.phone_files.vtt is .Some(_), can_choose_formats,
+        mp3, player: src.player, md_present: r.phone_files.md is .Some(_), document: src.document.clone(),
+        has_vtt: r.phone_files.vtt is .Some(_), transcript: src.transcript.clone(), task_active: active is .Some(_),
+        cancel_synthesis: active is .Some(t) && t.phase == .Synthesizing, cancel_message: cancel_message(active),
+        synthesis_task: synthesis,
+    })
+}

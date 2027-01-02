@@ -1,0 +1,13 @@
+namespace net
+
+priv fn from() -> Target { Target { secure: false, host: "example.invalid", port: 80, authority: "example.invalid", path: "/v1/x?a=1" } }
+
+test "a POST, PUT or PATCH without type names the default one" {
+    for method in ["POST", "PUT", "PATCH"] {
+        let head = request_head(Request { method: method.clone(), url: "http://example.invalid/v1/x" }, from(), Source.None, false)
+        assert head.contains("Content-Type: application/x-www-form-urlencoded\r\n")
+        assert !head.contains("Accept-Encoding")
+    }
+    let get = request_head(Request { method: "GET", url: "http://example.invalid/v1/x" }, from(), Source.None, false)
+    assert !get.contains("Content-Type")
+}

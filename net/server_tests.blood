@@ -1,0 +1,65 @@
+/// A scripted server on 127.0.0.1.
+namespace net
+
+/// Bytes the server writes after waiting `wait_ms`.
+priv struct Piece {
+    wait_ms: i64
+    bytes: Vec<u8>
+}
+
+priv fn piece(text: str) -> Piece { Piece { wait_ms: 0, bytes: std.bytes.of_str(text) } }
+priv fn later(wait_ms: i64, text: str) -> Piece { Piece { wait_ms, bytes: std.bytes.of_str(text) } }
+
+priv fn ok(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+priv fn listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    let port = std.sys.Net.local_port(fd) ?? 0
+    (fd, port)
+}
+
+priv fn contains_at(hay: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    for i in 0u64..needle.len() {
+        if hay[at + i] != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn find(hay: [u8], needle: str) -> Option<u64> {
+    for i in 0u64..hay.len() {
+        if contains_at(hay, i, needle) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `raw` holds a whole request.
+priv fn whole(raw: [u8]) -> bool {
+    let .Some(end) = find(raw, "\r\n\r\n") else { return false }
+    let head = std.bytes.to_str(raw[..end]) ?? ""
+    if head.contains("Transfer-Encoding: chunked") { return raw.len() >= 5 && contains_at(raw, raw.len() - 5, "0\r\n\r\n") }
+    let length: u64 = 0
+    for line in head.split("\r\n") {
+        if line.starts_with("Content-Length: ") {
+            let n: Option<u64> = try std.num.parse_u64(line[16..].clone())
+            length = n ?? 0
+        }
+    }
+    raw.len() >= end + 4 + length
+}
+
+/// Accepts one connection, reads the request, writes the pieces, then closes. Returns the request.
+priv fn serve(listener: std.os.Fd, pieces: [Piece]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return [] }
+    let raw = std.bytes.Bytes.new()
+    while !whole(raw.view_of()) {
+        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut raw, 65536) else { break }
+        if n == 0 { break }
+    }
+    for p in pieces {
+        if p.wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(p.wait_ms)) }
+        let _ = try std.sys.Net.send(fd, p.bytes.view_of())
+    }
+    std.sys.Net.close_quiet(move fd)
+    raw.view_of().to_vec()
+}

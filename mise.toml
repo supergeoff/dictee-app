@@ -3,3 +3,5 @@ java = "temurin-17.0.21+9"
 
 [env]
 ANDROID_HOME = "{{env.HOME}}/Android/Sdk"
+ANDROID_NDK_HOME = "{{env.HOME}}/Android/Sdk/ndk/27.2.12479018"
+_.path = ["{{env.HOME}}/.blood/bin"]

@@ -1,0 +1,115 @@
+/// What the screens show: the state of the app, in the types of `model`.
+namespace screens
+
+/// Equal models draw the same screen.
+@derive(Eq)
+pub struct Model {
+    /// The resolved theme.
+    pub dark: bool
+    pub local: model.LocalState = model.LocalState {}
+    pub initialized: bool = true
+    pub initialization_error: Option<str> = .None
+    pub recordings: Vec<model.Recording> = []
+    pub link: model.LinkStatus = .None
+    pub refreshing: bool = false
+    pub recovering: bool = false
+    pub sending: bool = false
+    pub recovery: Option<model.Progress> = .None
+    pub send: Option<model.Progress> = .None
+    pub drive_send_request: Option<model.DriveSendRequest> = .None
+    pub deletion_request: Option<model.UnifiedDeletionPlan> = .None
+    pub deleting: bool = false
+    pub notice: Option<str> = .None
+    /// A setting of the box is being written.
+    pub setting_box: bool = false
+    /// The reading of the current link matches the associated box.
+    pub box_status_fresh: bool = false
+    pub transcription: Option<model.Progress> = .None
+    /// The shown path of the phone folder.
+    pub phone_folder: Option<str> = .None
+    pub phone_folder_ok: bool = false
+    pub phone_revision: i64 = 0
+    pub document_hashes: Map<str, str> = Map.new()
+    /// None when Drive is off or unreadable.
+    pub drive: Option<model.DriveListing> = .None
+    pub busy: model.Busy = model.Busy {}
+    pub message: Option<str> = .None
+    /// The installed version, `BuildConfig.VERSION_NAME`.
+    pub version: str = ""
+    /// One line per recording, in the order of `recordings`: `screens.list_rows`.
+    pub rows: Vec<screens.ListEntry> = []
+    /// The search of a box; the sheet is open while it is there.
+    pub search: Option<screens.BoxSearch> = .None
+    /// Grows each time a send asked with names is confirmed: the selection closes.
+    pub send_confirmations: u64 = 0u64
+    /// What only the settings pages show.
+    pub settings: screens.SettingsData = screens.SettingsData {}
+    /// The open recording: `screens.record_view`.
+    pub record: Option<screens.RecordView> = .None
+}
+
+/// A recording as the list shows it.
+@derive(Eq)
+pub struct ListEntry {
+    pub name: str
+    /// The day of its group, and the title of that group.
+    pub date: model.Date
+    pub day: str
+    pub title: str
+    pub detail: str
+    pub badge: str
+    /// Each step and what a screen reader says of it.
+    pub steps: Vec<(screens.StepState, str)>
+    pub call: bool = false
+    pub on_box: bool = false
+    pub on_phone: bool = false
+    pub on_drive: bool = false
+}
+
+@derive(Eq, Copy)
+pub enum SearchPhase {
+    Running,
+    Done,
+    /// The search could not start: Bluetooth absent, off or refused.
+    Unavailable,
+}
+
+@derive(Eq)
+pub struct FoundBox {
+    pub name: str
+    pub address: str
+}
+
+/// The sheet of the search of a box.
+@derive(Eq)
+pub struct BoxSearch {
+    pub boxes: Vec<screens.FoundBox> = []
+    pub phase: screens.SearchPhase = .Running
+    pub seconds_left: u64 = 15u64
+    /// A box another app holds, when the search ends with nothing.
+    pub busy_name: Option<str> = .None
+}
+
+/// The theme of the choice; `System` follows the phone.
+pub fn resolve_dark(choice: model.ThemeChoice, system_dark: bool) -> bool {
+    match choice {
+        .Light => false,
+        .Dark => true,
+        .System => system_dark,
+    }
+}
+
+/// Whether something on screen turns by itself and needs frames.
+pub fn Model.animates(m: screens.Model) -> bool {
+    !m.initialized || m.refreshing || m.recovering || m.sending || m.recovery is .Some(_) || m.send is .Some(_)
+        || m.transcription is .Some(_)
+}
+
+/// Box recordings neither on the phone nor on Drive.
+pub fn Model.to_recover(m: screens.Model) -> Vec<model.Recording> { records.to_recover(m.recordings.view_of(), m.drive) }
+
+/// What a send would take: nothing while Drive is off.
+pub fn Model.to_send(m: screens.Model) -> Vec<model.Recording> {
+    if !m.local.drive_enabled { return [] }
+    records.to_send_current(m.recordings.view_of(), m.drive, m.local, m.document_hashes)
+}

@@ -1,0 +1,101 @@
+namespace work
+
+priv fn rename_answer(result: SpeakerRenameResult) -> str {
+    match result {
+        .Done => "done"
+        .Refused { reason } => reason.clone()
+    }
+}
+
+test "a refused rename says why and leaves the VTT as it was" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-loss-1")?
+        defer c.release()
+        let vtt = "Note-$QUEUE_FIRST.vtt"
+        model.FolderFake.put("f", vtt, std.bytes.of_str(QUEUE_VTT))
+        let known = model.SpeakerLabel { current: "SPEAKER_00", original: .Some("SPEAKER_00") }
+        let unknown = model.SpeakerLabel { current: "SPEAKER_07", original: .Some("SPEAKER_07") }
+        let bad: Vec<SpeakerRename> = [SpeakerRename { label: known.clone(), to: "a<b" }]
+        assert rename_answer(c.rename_speakers(QUEUE_FIRST, "f", vtt, bad.view_of())?) == "Nom invalide."
+        let absent: Vec<SpeakerRename> = [SpeakerRename { label: unknown, to: "Alice" }]
+        assert rename_answer(c.rename_speakers(QUEUE_FIRST, "f", vtt, absent.view_of())?) == "Locuteur introuvable."
+        let good: Vec<SpeakerRename> = [SpeakerRename { label: known, to: "Alice" }]
+        model.FolderFake.fail_next("open", model.Failed { why: .Other, message: "panne" })
+        assert rename_answer(c.rename_speakers(QUEUE_FIRST, "f", vtt, good.view_of())?) == "Dossier ou fichier inaccessible."
+        let _ = c.start(.None, .Missing, false)?
+        assert rename_answer(c.rename_speakers(QUEUE_FIRST, "f", vtt, good.view_of())?) == "Un traitement est en cours sur cet enregistrement."
+        assert model.FolderFake.content("f", vtt) == .Some(std.bytes.of_str(QUEUE_VTT))
+        c.repo.update_durably({ mut s => s.transcription_tasks.clear() })?
+        assert rename_answer(c.rename_speakers(QUEUE_FIRST, "f", vtt, good.view_of())?) == "done"
+        assert model.LogFake.lines().contains("APP Locuteurs renommés")
+    }
+    }
+    }
+}
+
+/// Every submission is refused with the status named in the script.
+priv layer Stt.Coded: Stt needs { Script } {
+    fn submit(task: model.TranscriptionTask) -> SubmitResult fails { model.Failed } {
+        let code = std.num.parse_i64(Script.take("submit")) ?? 0
+        fail model.Failed { why: .Http { code: code.to_i32() }, message: "refus" }
+    }
+    fn get(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } {
+        fail model.Failed { why: .Network, message: "refus" }
+    }
+    fn cancel(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } {
+        fail model.Failed { why: .Network, message: "refus" }
+    }
+    fn r#test(settings: model.TranscriptionSettings) fails { model.Failed } {}
+}
+
+test "a server busy with 429, 502 or 504 is tried again, another status fails" {
+    for word in ["429", "502", "504", "500"] {
+        provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+        provide { Stt.Coded, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+            let c = configured_queue("/tmp/blood-work-loss-2")?
+            defer c.release()
+            let id = c.start(.None, .Missing, false)?[0].clone()
+            Script.say("submit", word)
+            let outcome = c.run_bounded(id)?
+            assert outcome == (if word == "500" { RunOutcome.Failed } else { RunOutcome.Resume })
+        }
+        }
+        }
+    }
+}
+
+test "the staged synthesis names its failures, and only safe ids of at most 128 characters" {
+    provide { std.sys.MemFs } {
+        let dir = "/s"
+        let _ = stage_synthesis(dir, "a".repeat(128), std.bytes.of_str("md"))?
+        for id in ["a".repeat(129), "", "a.b", "a/b"] {
+            let refused = try stage_synthesis(dir, id, std.bytes.of_str("md"))
+            if refused is .Err(e) { assert e.message == "Identifiant de tâche invalide" } else { assert false }
+        }
+        let gone = try staged_synthesis(dir, "absent", "0")
+        if gone is .Err(e) { assert e.message == "Synthèse privée absente ou corrompue" } else { assert false }
+        let digest = stage_synthesis(dir, "one", std.bytes.of_str("md"))?
+        std.sys.write_text("/s/synthesis-one.123.tmp", "x")?
+        std.sys.write_text("/s/synthesis-two.123.tmp", "x")?
+        std.sys.write_text("/s/synthesis-one.keep", "x")?
+        assert staged_synthesis_sha256(dir, "one")? == .Some(digest)
+        assert !std.sys.Fs.exists("/s/synthesis-one.123.tmp")?
+        assert std.sys.Fs.exists("/s/synthesis-two.123.tmp")? && std.sys.Fs.exists("/s/synthesis-one.keep")?
+        assert std.sys.Fs.read_text("/s/synthesis-one.md")? == "md"
+        discard_synthesis(dir, "one")?
+        assert !std.sys.Fs.exists("/s/synthesis-one.md")?
+    }
+}
+
+test "the notification says Synthèse while the first active task is synthesizing" {
+    let task = model.TranscriptionTask {
+        local_id: "l", recording_name: "n", mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "f", mp3_sha256: "h",
+        server_address: "u", encrypted_key_ref: "k", language: "fr", model: "m", phase: .Synthesizing,
+    }
+    let progress = model.Progress { kind: .Transcription, index: 1, total: 2, percent: 40 }
+    let tasks: Vec<model.TranscriptionTask> = [task]
+    assert transcription_notification_label(progress, tasks.view_of()) == "Synthèse 1/2 · 40 %"
+}

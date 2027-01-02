@@ -1,0 +1,102 @@
+/// Which way a connection takes: the HTTP proxies of the phone, then the server itself, each by all of its addresses.
+namespace net
+
+@derive(std.Json, Eq)
+pub enum Proxy {
+    Direct
+    Http { host: str, port: i32 }
+}
+
+/// What the phone decides for the network. `net` knows nothing of Android.
+pub shareable service Paths {
+    /// The proxies for the server of `url`, in order, as `ProxySelector.select`.
+    fn proxies(url: str) -> Vec<Proxy> fails { Trouble };
+    /// The addresses of a name, in the order to try them, as `InetAddress.getAllByName`.
+    fn addresses(host: str) -> Vec<str> fails { Trouble };
+}
+
+/// No proxy, and the names as the machine finds them.
+pub layer Paths.Straight: Paths needs { std.sys.Dns } {
+    fn proxies(url: str) -> Vec<Proxy> fails { Trouble } { [] }
+    fn addresses(host: str) -> Vec<str> fails { Trouble } {
+        try { std.sys.Dns.resolve(host)? } catch { _ => fail Trouble.NotSent { detail: unresolved(host) } }
+    }
+}
+
+/// The longest wait for one address while another one is left to try.
+priv const OTHER_LEFT_MS: i64 = 5_000
+
+/// Why one route failed. `next` is false when another route would not help.
+priv struct Lost { trouble: Trouble, next: bool }
+
+priv fn lost(detail: str) -> Lost { Lost { trouble: Trouble.NotSent { detail: detail.clone() }, next: true } }
+
+/// Nothing of the request has left while the way is being opened.
+priv fn unsent(e: Trouble) -> Trouble { if e is .NoResponse { detail } { Trouble.NotSent { detail: detail.clone() } } else { e.clone() } }
+
+priv fn stopped(e: Trouble) -> Lost { Lost { trouble: unsent(e), next: false } }
+
+/// What each request needs to open a connection.
+priv struct Setup {
+    cert_dirs: Vec<str>
+    removed: str
+    connect_ms: i64
+    end: Option<u64>
+}
+
+/// The addresses of a proxy, or of the server, with the name and the port they stand for.
+priv fn routes_by(proxy: Proxy, target: Target) -> (Target, Vec<str>) needs { Paths } fails { Lost } {
+    let (host, port) = match proxy {
+        .Direct => (target.host.clone(), target.port.to_i32())
+        .Http { host, port } => (host.clone(), port)
+    }
+    if port < 1 || port > 65535 { fail lost("Port de proxy invalide : $host:$port") }
+    let addresses = try { Paths.addresses(host)? } catch { e => fail Lost { trouble: e.clone(), next: true } }
+    if addresses.is_empty() { fail lost(unresolved(host)) }
+    (Target { secure: false, host: host.clone(), port: port.to_u16(), authority: "", path: "" }, move addresses)
+}
+
+/// Opens the way to `target`, TLS included for https: the next address or proxy is tried when one fails. Nothing of
+/// the request leaves here. Clear http goes straight to the server.
+priv fn open_pipe(tok: std.tasks.CancelToken, setup: Setup, target: Target) -> Pipe
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls, Paths, std.tasks.Tasks } fails { Trouble } {
+    guard(tok, setup.end, false)?
+    // The path stays here: Android hides it from its script too.
+    let choices: Vec<Proxy> = []
+    if target.secure { choices = [p.clone() for p in Paths.proxies("https://${target.authority}/")? if !(p is .Direct)] }
+    choices.push(.Direct)
+    let last = Trouble.NotSent { detail: "" }
+    for proxy in choices {
+        guard(tok, setup.end, false)?
+        let (peer, ips) = match move try routes_by(proxy, target) {
+            .Ok(found) => found
+            .Err(e) => {
+                last = e.trouble.clone()
+                continue
+            }
+        }
+        for i in 0u64..ips.len() {
+            // The direct way comes last.
+            let final_one = proxy is .Direct && i + 1 == ips.len()
+            let connect_ms = if final_one { setup.connect_ms } else { std.num.min(setup.connect_ms, OTHER_LEFT_MS) }
+            match move try follow(tok, setup, target, proxy, peer, ips[i], connect_ms) {
+                .Ok(pipe) => return move pipe
+                .Err(e) => {
+                    if !e.next { fail e.trouble.clone() }
+                    last = e.trouble.clone()
+                }
+            }
+        }
+    }
+    // A search for a name does not stop by itself.
+    guard(tok, setup.end, false)?
+    fail last
+}
+
+priv fn follow(tok: std.tasks.CancelToken, setup: Setup, target: Target, proxy: Proxy, peer: Target, ip: str, connect_ms: i64) -> Pipe
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } fails { Lost } {
+    let fd = dial(tok, peer, ip, connect_ms, setup.end)?
+    if proxy is .Http { .. } { fd = tunnel(tok, move fd, target, setup)? }
+    if !target.secure { return Pipe.Plain { fd } }
+    handshake(tok, setup, target.host, move fd)?
+}

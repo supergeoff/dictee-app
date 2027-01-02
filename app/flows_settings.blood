@@ -1,0 +1,202 @@
+/// The settings of the processing, the book of speakers and the journal.
+namespace app
+
+priv const TEST_MS: u64 = 30_000
+
+pub fn set_auto_process(core: app.Core, enabled: bool) needs { state.Disk, state.Alerts, model.Bell } {
+    let _ = core.repo.update({ mut s => s.auto_process_after_recovery = enabled })
+}
+
+/// A new name that is not valid is not written.
+pub fn rename_speaker_name(core: app.Core, old: str, new: str) needs { state.Disk, state.Alerts, model.Bell } {
+    let .Some(name) = work.validate_speaker_name(new) else { return }
+    let _ = core.repo.update({ mut s => s.speaker_names = work.rename_speaker_name(s.speaker_names.view_of(), old, name) })
+}
+
+pub fn remove_speaker_name(core: app.Core, name: str) needs { state.Disk, state.Alerts, model.Bell } {
+    let _ = core.repo.update({ mut s => s.speaker_names = work.remove_speaker_name(s.speaker_names.view_of(), name) })
+}
+
+/// Saves, then takes up the requests that waited for these settings.
+pub fn save_transcription(core: app.Core, flows: app.Flows, request: u64, settings: model.TranscriptionSettings,
+    secret: str) needs { state.Disk, model.Bell, model.Keys, app.Processing, model.Log } {
+    let new_secret: Option<str> = if secret.is_empty() { .None } else { .Some(secret.clone()) }
+    let outcome: screens.TranscriptionOutcome = .Saved
+    try { work.save_transcription_settings(core.repo, flows.saving, settings.clone(), new_secret)? } catch {
+        e => outcome = match e.why {
+            .Cancelled => .Interrupted
+            .Address => .InvalidAddress
+            _ => .Failed
+        }
+    }
+    core.live.update({ mut v =>
+        v.settings.transcription_done = .Some(screens.TranscriptionDone { request, outcome })
+    })
+    if outcome == .Saved { reconcile_automatic() }
+}
+
+priv fn synthesis_done(core: app.Core, request: u64, failure: Option<model.Failed>) needs { model.Bell } {
+    let outcome: screens.SynthesisOutcome = match failure {
+        .None => .Done
+        .Some(e) => match e.why {
+            .Cancelled => .Interrupted
+            .Synthesis { kind } => .Failed { kind: .Some(kind) }
+            _ => .Failed { kind: .None }
+        }
+    }
+    core.live.update({ mut v => v.settings.synthesis_done = .Some(screens.SynthesisDone { request, outcome }) })
+}
+
+priv fn service_of(base_url: str, model_name: str, prompt: str, core: app.Core) -> model.SynthesisSettings {
+    let next = core.repo.get().synthesis_settings.clone()
+    next.base_url = base_url.clone()
+    next.model = model_name.clone()
+    next.prompt = prompt.clone()
+    next
+}
+
+pub fn save_synthesis(core: app.Core, flows: app.Flows, request: u64, base_url: str, model_name: str, secret: str)
+needs { state.Disk, model.Bell, model.Keys } {
+    let settings = service_of(base_url, model_name, core.repo.get().synthesis_settings.prompt, core)
+    let new_secret: Option<str> = if secret.is_empty() { .None } else { .Some(secret.clone()) }
+    let failure: Option<model.Failed> = .None
+    try { work.save_synthesis_service(core.repo, flows.saving, settings, new_secret)? } catch { e => failure = .Some(e.clone()) }
+    synthesis_done(core, request, failure)
+}
+
+pub fn save_prompt(core: app.Core, flows: app.Flows, request: u64, prompt: str) needs { state.Disk, model.Bell } {
+    let failure: Option<model.Failed> = .None
+    try { work.save_synthesis_prompt(core.repo, prompt)? } catch { e => failure = .Some(e.clone()) }
+    synthesis_done(core, request, failure)
+}
+
+/// Tries the service without saving. Thirty seconds without an answer is a transient failure.
+pub fn test_synthesis(core: app.Core, flows: app.Flows, request: u64, base_url: str, model_name: str, prompt: str,
+    secret: str) needs { model.Keys, work.Llm, std.tasks.Tasks, model.Bell } {
+    let settings = service_of(base_url, model_name, prompt, core)
+    let failure: Option<model.Failed> = .None
+    let fired = false
+    let done = std.tasks.CancelSource.new()
+    scope {
+        let token = std.tasks.scope_token()
+        let ended = done.token()
+        let timer = fork {
+            if !ended.wait_timeout(TEST_MS * 1_000_000) { token.cancel() }
+        }
+        try { work.test_synthesis_service(core.repo, settings.clone(), secret)? } catch { e => failure = .Some(e.clone()) }
+        fired = std.tasks.scope_token().is_cancelled()
+        done.cancel()
+        std.tasks.Task.join_ok(move timer)
+    }
+    done.close()
+    if fired {
+        failure = .Some(model.Failed { why: .Synthesis { kind: .Transient }, message: "" })
+    }
+    synthesis_done(core, request, failure)
+}
+
+/// The lines again; a failed reading keeps the former ones.
+pub fn read_journal(core: app.Core) needs { state.Journal, model.Now, model.Bell } {
+    if !core.live.with({ mut v => v.journal_open }) { return }
+    let revision = state.Journal.revision()
+    let lines: Option<Vec<model.JournalLine>> = .None
+    if (try state.Journal.lines()) is .Ok(found) { lines = .Some(found.clone()) }
+    core.live.update({ mut v =>
+        if !v.journal_open { return }
+        v.journal_revision = revision
+        v.settings.journal_unreadable = lines.is_none()
+        if lines is .Some(read) { v.settings.journal = .Some(read.clone()) }
+    })
+}
+
+pub fn open_journal(core: app.Core) needs { model.Now, model.Bell } {
+    let today = model.Now.local(model.Now.ms()).date
+    core.live.update({ mut v =>
+        v.journal_open = true
+        v.settings.today = today
+    })
+}
+
+pub fn leave_journal(core: app.Core) needs { model.Bell } {
+    core.live.update({ mut v =>
+        v.journal_open = false
+        v.settings.journal = .None
+        v.settings.journal_unreadable = false
+    })
+}
+
+pub fn clear_journal() needs { state.Journal } {
+    state.Journal.clear()
+}
+
+pub fn export_journal() needs { state.Journal, app.Screenless, model.Now } {
+    try {
+        let body = state.Journal.export_text()?
+        let at = model.Now.local(model.Now.ms()).date
+        app.Screenless.share(at.iso(), body)?
+    } catch {
+        e => app.Screenless.share_failed(if e.detail.is_empty() { e.message.clone() } else { e.detail.clone() })
+    }
+}
+
+/// The sheet of this round is still open.
+priv fn still_searching(core: app.Core, round: u64) -> bool {
+    core.live.with({ mut v => v.search_round == round && v.search is .Some(_) })
+}
+
+/// The sheet of the search: fifteen seconds, the boxes as they are heard, then the one another app holds.
+pub fn search_boxes(core: app.Core, round: u64)
+needs { app.BoxHost, app.Scanner, model.Now, model.Bell, model.Log, std.tasks.Tasks } {
+    try { close_for_search(core)? } catch { e => model.Log.error(.App, e.message) }
+    // A round just replaced leaves the scanner first: it would stop the scan of this one.
+    while !core.live.with({ mut v =>
+        if v.scanning != 0 { return false }
+        v.scanning = round
+        true
+    }) { if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return } }
+    defer core.live.with({ mut v => v.scanning = 0 })
+    if !still_searching(core, round) { return }
+    if !app.Scanner.start() {
+        core.live.update({ mut v => if v.search is .Some(s) && v.search_round == round {
+            let next = s.clone()
+            next.phase = .Unavailable
+            v.search = .Some(next)
+        } })
+        return
+    }
+    let start = model.Now.nanos()
+    loop {
+        let spent = (model.Now.nanos() - start) / 1_000_000_000
+        if spent >= 15 || !still_searching(core, round) { break }
+        let found: Option<screens.FoundBox> = .None
+        try { found = app.Scanner.next(200)? } catch { e => {
+            let _ = e
+            break
+        } }
+        update_search(core, round, { mut s =>
+            s.seconds_left = 15 - spent
+            if found is .Some(one) { s.boxes.push(screens.FoundBox { name: one.name.clone(), address: one.address.clone() }) }
+        })
+    }
+    app.Scanner.stop()
+    if !still_searching(core, round) { return }
+    let empty = core.live.with({ mut v => v.search is .Some(s) && s.boxes.is_empty() })
+    let busy: Vec<str> = if empty { app.Scanner.connected() } else { [] }
+    update_search(core, round, { mut s =>
+        s.phase = .Done
+        s.busy_name = if busy.is_empty() { .None } else { .Some(busy[0].clone()) }
+    })
+}
+
+priv fn update_search(core: app.Core, round: u64, change: (mut screens.BoxSearch) -> ()) needs { model.Bell } {
+    let changed = core.live.with({ mut v =>
+        if v.search_round != round { return false }
+        let .Some(s) = v.search else { return false }
+        let next = s.clone()
+        change(mut next)
+        if next == s { return false }
+        v.search = .Some(next)
+        true
+    })
+    if changed { model.Bell.ring() }
+}

@@ -1,0 +1,4 @@
+/// Data types, errors and services shared by every package. No rules.
+Package {
+    name: "model"
+}

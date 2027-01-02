@@ -1,0 +1,84 @@
+/// An `Http` that answers from a script, for the tests of the clients.
+namespace net
+
+/// A request as it would have left, its body put together.
+@derive(std.Json, Eq)
+pub struct Seen {
+    pub request: Request
+    pub body: Vec<u8>
+    pub chunked: bool
+}
+
+pub shareable service HttpFake {
+    /// The next answers, in order.
+    fn answer(response: Response);
+    fn refuse(trouble: Trouble);
+    fn seen() -> Vec<Seen>;
+}
+
+priv struct Script {
+    replies: Vec<Result<Response, Trouble>> = []
+    used: u64 = 0
+    seen: Vec<Seen> = []
+}
+
+pub layer Http.Memory: Http, HttpFake needs { model.Folder, std.sys.Fs } {
+    let script: std.sync.Shared<std.sync.Mutex<Script>> = std.sync.Shared.new_mutex<Script>(Script {})
+
+    fn send(request: Request, body: Source, sent: i64 -> ()) -> Response fails { Trouble } {
+        let (bytes, chunked) = gather(body, sent)?
+        let reply: Option<Result<Response, Trouble>> = std.sync.Shared.with_mutex(script, { mut s =>
+            s.seen.push(Seen { request: request.clone(), body: bytes.clone(), chunked })
+            if s.used >= s.replies.len() { return Option.None }
+            s.used += 1
+            Option.Some(s.replies[s.used - 1].clone())
+        })
+        match reply {
+            .Some(.Ok(response)) => response.clone()
+            .Some(.Err(trouble)) => fail trouble.clone()
+            .None => fail Trouble.NotSent { detail: "aucune réponse préparée" }
+        }
+    }
+
+    fn answer(response: Response) {
+        std.sync.Shared.with_mutex(script, { mut s => s.replies.push(Result.Ok(response.clone())) })
+    }
+
+    fn refuse(trouble: Trouble) {
+        std.sync.Shared.with_mutex(script, { mut s => s.replies.push(Result.Err(trouble.clone())) })
+    }
+
+    fn seen() -> Vec<Seen> {
+        std.sync.Shared.with_mutex(script, { mut s => s.seen.clone() })
+    }
+}
+
+priv fn gather(body: Source, sent: i64 -> ()) -> (Vec<u8>, bool) needs { model.Folder, std.sys.Fs } fails { Trouble } {
+    match body {
+        .None => ([], false)
+        .Bytes { bytes } => (bytes.clone(), false)
+        .File { folder, name, prefix, suffix, length } => {
+            let out = prefix.clone()
+            let handle = try { model.Folder.open(folder, name)? } catch { e => fail broken(e.message) }
+            defer model.Folder.close(handle)
+            let total: i64 = 0
+            loop {
+                let block = try { model.Folder.read(handle, BLOCK_BYTES)? } catch { e => fail broken(e.message) }
+                if block.len() == 0 { break }
+                total += block.len().to_i64()
+                out.append_copy(block)
+                sent(total)
+            }
+            out.append_copy(suffix)
+            (out, length is .None)
+        }
+        .Private { path, prefix, suffix, length } => {
+            let out = prefix.clone()
+            let file = try { std.sys.Fs.read(path)? } catch { _ => fail broken(UNREADABLE_FILE) }
+            sent(file.len().to_i64())
+            out.append_copy(file)
+            out.append_copy(suffix)
+            (out, length is .None)
+        }
+    }
+}

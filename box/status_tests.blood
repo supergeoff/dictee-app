@@ -1,0 +1,91 @@
+namespace box
+
+priv fn payload(total: i64, free: i64, battery: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(52, 0)
+    for i in 0u64..4 {
+        let shift = 24 - 8 * i.to_i64()
+        out[i] = (total >> shift).to_u8()
+        out[4 + i] = (free >> shift).to_u8()
+    }
+    out[9] = battery
+    out[39] = 0x09
+    out[41] = 0x02
+    out[42] = 0x01
+    out
+}
+
+priv fn high_payload() -> Vec<u8> {
+    let out = payload(0xffffffff, 59_911, 100)
+    out[39] = 0xff
+    out[41] = 0xff
+    out[42] = 0xff
+    out
+}
+
+test "every field of the state, unsigned" {
+    let status = parse_status(payload(59_934, 59_911, 71))?
+    assert status == model.BoxStatus { battery_percent: 71, total_mb: 59_934, free_mb: 59_911, noise: 9, segment_duration: 2, backlight: 1 }
+    let high = parse_status(high_payload())?
+    assert high.total_mb == 4_294_967_295
+    assert (high.battery_percent, high.noise, high.segment_duration, high.backlight) == (100i32, 255i32, 255i32, 255i32)
+}
+
+test "the length is 52 and the battery at most 100" {
+    assert message_of(try parse_status(Vec.filled<u8>(51, 0))) == "état du boîtier : 51 octets, 52 attendus"
+    assert message_of(try parse_status(Vec.filled<u8>(53, 0))) == "état du boîtier : 53 octets, 52 attendus"
+    assert message_of(try parse_status(payload(59_934, 59_911, 101))) == "batterie hors plage : 101"
+    assert message_of(try parse_status(payload(59_934, 59_911, 255))) == "batterie hors plage : 255"
+}
+
+test "documented noise levels, durations and unknown values" {
+    assert [n.value.raw() for n in noise_choices()] == [0i32, 5, 9, 15]
+    assert [n.label.clone() for n in noise_choices()] == ["Coupée", "Faible", "Moyenne", "Élevée"]
+    let durations = duration_choices()
+    assert [d.value.raw() for d in durations] == [0i32, 1, 2, 3]
+    assert [d.label.clone() for d in durations] == ["30 minutes", "1 heure", "2 heures", "3 heures"]
+}
+
+test "command and byte of each setting" {
+    assert (setting_command(.Noise(.Moyen)), setting_raw(.Noise(.Moyen))) == (0x17u8, 9i32)
+    assert (setting_command(.Duration(.Heures2)), setting_raw(.Duration(.Heures2))) == (0x16u8, 2i32)
+    assert (setting_command(.Backlight(true)), setting_raw(.Backlight(true))) == (0x1au8, 1i32)
+    assert setting_raw(.Backlight(false)) == 0
+    let status = parse_status(payload(59_934, 59_911, 71))?
+    assert setting_applied(.Noise(.Moyen), status) && !setting_applied(.Noise(.Faible), status)
+    assert setting_applied(.Duration(.Heures2), status) && !setting_applied(.Duration(.Heure1), status)
+}
+
+test "storage is shown in MB grouped by three" {
+    assert storage_label(parse_status(payload(59_934, 59_911, 71))?) == "23 Mo utilisés sur 59 934 Mo"
+    assert storage_label(parse_status(payload(1_234_567, 0, 71))?) == "1 234 567 Mo utilisés sur 1 234 567 Mo"
+    assert storage_label(parse_status(payload(59_934, 59_935, 71))?) == "Stockage inconnu"
+}
+
+test "editable only online, fresh, idle and read" {
+    assert settings_editable(.Connected, true, false, true)
+    for link in [model.LinkStatus.Offline, .Connecting, .None] {
+        assert !settings_editable(link, true, false, true)
+    }
+    assert !settings_editable(.Connected, false, false, true)
+    assert !settings_editable(.Connected, true, true, true)
+    assert !settings_editable(.Connected, true, false, false)
+}
+
+test "status text marks missing and stale readings" {
+    assert settings_status_text(false, false) == .Some("Non lu")
+    assert settings_status_text(false, true) == .Some("Non lu")
+    assert settings_status_text(true, false) == .Some("Dernières valeurs lues")
+    assert settings_status_text(true, true).is_none()
+}
+
+test "choices in order, none active for an unknown value" {
+    let noise = noise_choices()
+    assert [c.label.clone() for c in noise] == ["Coupée", "Faible", "Moyenne", "Élevée"]
+    assert [c.value.raw() for c in noise] == [0i32, 5, 9, 15]
+    for c in noise { assert noise_choice(c.value.raw()) == .Some(c.value) }
+    for c in duration_choices() { assert duration_choice(c.value.raw()) == .Some(c.value) }
+    assert backlight_choices() == [BacklightChoice { value: false, label: "Désactivé" }, BacklightChoice { value: true, label: "Activé" }]
+    assert backlight_choice(0) == .Some(false) && backlight_choice(1) == .Some(true)
+    assert noise_choice(7).is_none() && duration_choice(9).is_none() && backlight_choice(2).is_none()
+    assert battery_label(71) == "71 %"
+}

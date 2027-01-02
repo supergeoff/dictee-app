@@ -1,0 +1,86 @@
+/// The pure changes of the local state.
+namespace state
+
+/// Removes the proof of a file name sent to this destination.
+pub fn without_drive_receipt(mut s: model.LocalState, destination: model.DriveDestination, file_name: str) {
+    s.drive_receipts.retain({ r => !(r.destination == destination && r.file_name == file_name) })
+}
+
+/// Removes the proofs of these Drive files, whatever their destination.
+pub fn without_drive_receipts(mut s: model.LocalState, file_ids: Vec<str>) {
+    s.drive_receipts.retain({ r => !file_ids.contains(r.drive_file_id) })
+}
+
+/// The new proof replaces the one of the same destination and name, and goes last.
+pub fn with_drive_receipt(mut s: model.LocalState, receipt: model.DriveReceipt) {
+    without_drive_receipt(mut s, receipt.destination, receipt.file_name)
+    s.drive_receipts.push(receipt.clone())
+}
+
+priv fn targets(r: model.AutomaticProcessingRequest, name: str, folder_uri: str) -> bool {
+    r.recording_name == name && r.folder_uri == folder_uri
+}
+
+/// Captures the setting at the start of a transfer. `force` is the "Traiter" swipe.
+pub fn begin_automatic_recovery(mut s: model.LocalState, name: str, folder_uri: str, id: str, force: bool) {
+    if s.auto_process_after_recovery || force {
+        s.automatic_processing_requests.retain({ r => !targets(r, name, folder_uri) })
+        s.automatic_processing_requests.push(model.AutomaticProcessingRequest {
+            id: id.clone(),
+            recording_name: name.clone(),
+            folder_uri: folder_uri.clone(),
+            phase: .Recovering,
+        })
+    } else {
+        s.automatic_processing_requests.retain({ r =>
+            !(targets(r, name, folder_uri) && r.phase == .Recovering)
+        })
+    }
+}
+
+priv fn result_name(result: model.RecoveryResult) -> str {
+    match result {
+        .Ok { name, .. } => name.clone()
+        .Failed { name, .. } => name.clone()
+    }
+}
+
+/// A success validates the waiting request, a failure removes it.
+pub fn finish_automatic_recovery(mut s: model.LocalState, result: model.RecoveryResult, folder_uri: str) {
+    let name = result_name(result)
+    let success = result is .Ok { .. }
+    let kept: Vec<model.AutomaticProcessingRequest> = []
+    for r in s.automatic_processing_requests {
+        if !targets(r, name, folder_uri) || r.phase != .Recovering {
+            kept.push(r.clone())
+        } else if success {
+            let ready = r.clone()
+            ready.phase = .Ready
+            kept.push(move ready)
+        }
+    }
+    s.automatic_processing_requests = move kept
+}
+
+/// Adds the error of this step, or replaces the one it had for this name.
+pub fn with_error(mut s: model.LocalState, name: str, step: model.Step, message: str) {
+    let steps = s.errors.lookup(name.clone()) ?? model.StepErrors {}
+    steps.set(step, .Some(message.clone()))
+    s.errors.insert(name.clone(), move steps)
+}
+
+/// The name disappears with its last error.
+pub fn without_error(mut s: model.LocalState, name: str, step: model.Step) {
+    let .Some(steps) = s.errors.lookup(name.clone()) else { return }
+    steps.set(step, .None)
+    if steps.is_empty() {
+        let _ = s.errors.shift_remove(name.clone())
+    } else {
+        s.errors.insert(name.clone(), move steps)
+    }
+}
+
+pub fn without_errors(mut s: model.LocalState, step: model.Step) {
+    let names = [name.clone() for name in s.errors.keys_view()]
+    for name in names { without_error(mut s, name, step) }
+}

@@ -1,0 +1,68 @@
+/// The reader of the path data: expected values worked out by hand, and every vector read to its end.
+namespace screens
+
+priv fn close_to(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+priv fn ends(s: screens.Segment, wanted_x: f64, wanted_y: f64) -> bool {
+    match s {
+        .Move { x, y } | .Line { x, y } | .Cubic { x, y, .. } => close_to(x, wanted_x) && close_to(y, wanted_y)
+        .Close => false
+    }
+}
+
+priv fn controls(s: screens.Segment, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    match s {
+        .Cubic { c1x, c1y, c2x, c2y, .. } => close_to(c1x, ax) && close_to(c1y, ay) && close_to(c2x, bx) && close_to(c2y, by)
+        _ => false
+    }
+}
+
+test "lines in both cases, glued signs, repeated pairs and the return to the start after Z" {
+    let p = screens.path_segments("M9,16.17L4.83,12l-1.42,1.41L9,19 21,7H5v-2h6V5z M1,1l2,0zl0,2")
+    let wanted: [(f64, f64); 9] = [(9.0, 16.17), (4.83, 12.0), (3.41, 13.41), (9.0, 19.0), (21.0, 7.0), (5.0, 7.0),
+        (5.0, 5.0), (11.0, 5.0), (11.0, 5.0)]
+    assert p.len() == 14u64
+    for i in 0..8u64 { assert ends(p[i], wanted[i].0, wanted[i].1) }
+    assert p[8u64] == .Line { x: 11.0, y: 5.0 } && p[9u64] == .Close
+    assert p[10u64] == .Move { x: 1.0, y: 1.0 } && p[11u64] == .Line { x: 3.0, y: 1.0 } && p[12u64] == .Close
+    assert p[13u64] == .Line { x: 1.0, y: 3.0 }
+    let pairs = screens.path_segments("M1,2 3,4")
+    assert pairs.len() == 2u64 && pairs[1u64] == .Line { x: 3.0, y: 4.0 }
+}
+
+test "S mirrors the control of the cubic before it, and takes the current point after anything else" {
+    let p = screens.path_segments("M0,0C0,1 1,2 2,2S4,1 4,0s1,-1 2,-2H0S1,1 2,2c1,0 2,0 3,0")
+    assert p.len() == 7u64
+    assert controls(p[1u64], 0.0, 1.0, 1.0, 2.0) && ends(p[1u64], 2.0, 2.0)
+    assert controls(p[2u64], 3.0, 2.0, 4.0, 1.0) && ends(p[2u64], 4.0, 0.0)
+    assert controls(p[3u64], 4.0, -1.0, 5.0, -1.0) && ends(p[3u64], 6.0, -2.0)
+    assert controls(p[5u64], 0.0, -2.0, 1.0, 1.0)
+    assert controls(p[6u64], 3.0, 2.0, 4.0, 2.0) && ends(p[6u64], 5.0, 2.0)
+}
+
+test "an arc is a cubic by quarter turn, on the side that the two flags choose" {
+    // 4/3 of tan(pi/8), times the radius 2.
+    let k: f64 = 1.1045694996615869
+    let corner = screens.path_segments("M18,9a2,2 0 0 1 2,2")
+    assert corner.len() == 2u64 && controls(corner[1u64], 18.0 + k, 9.0, 20.0, 11.0 - k) && ends(corner[1u64], 20.0, 11.0)
+    let other = screens.path_segments("M4,7A2,2 0 0 0 2,9")
+    assert other.len() == 2u64 && controls(other[1u64], 4.0 - k, 7.0, 2.0, 9.0 - k) && ends(other[1u64], 2.0, 9.0)
+    let half = screens.path_segments("M11,4a7,7 0 1 0 0,14")
+    assert half.len() == 3u64 && ends(half[1u64], 4.0, 11.0) && ends(half[2u64], 11.0, 18.0)
+    // Radii too short grow until they reach the end.
+    let short = screens.path_segments("M0,0A1,1 0 0 1 4,0")
+    assert short.len() == 3u64 && ends(short[1u64], 2.0, -2.0) && ends(short[2u64], 4.0, 0.0)
+}
+
+test "a command that no vector uses, a rotated arc or a number cut short gives nothing" {
+    for data in ["M1,1Q2,2 3,3", "M1,1A2,2 45 0 1 3,3", "M1,1L", "M1,1 1e3,2"] { assert screens.path_segments(data).is_empty() }
+}
+
+test "every vector of the icons is read to its end" {
+    let icons: [screens.Icon; 23] = [.Add, .Back, .Call, .Check, .Chevron, .Close, .Cloud, .Copy, .Download, .File,
+        .Folder, .Info, .Mic, .More, .Note, .Open, .Pause, .Play, .Recorder, .Search, .Settings, .Trash, .Upload]
+    let counts = ""
+    for i in 0..23u64 { counts.push(" ${screens.path_segments(screens.vector(icons[i]).data).len()}") }
+    // The counts that the reader of the `svg` package gave on the same data.
+    assert counts == " 14 7 16 7 3 13 9 14 7 16 12 22 19 18 27 13 12 4 18 8 48 14 7"
+}

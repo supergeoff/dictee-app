@@ -1,0 +1,90 @@
+/// Pull to refresh and the swipe of a row: a distance, then a return. The ways are those of the finger once past the
+/// slop, which the view takes off.
+namespace screens
+
+fn pulls(ways: Vec<f32>) -> bool {
+    let p = screens.Pull {}
+    let _ = p.step(0.0, true, false, true)
+    for way in ways { let _ = p.step(way, false, false, true) }
+    p.step(0.0, false, true, true)
+}
+
+test "a pull refreshes past 160 dp of finger, what goes up again being taken off" {
+    assert !pulls([100.0]) && !pulls([152.0]) && !pulls([160.0]) && pulls([160.5]) && pulls([224.0])
+    assert !pulls([224.0, -80.0]) && !pulls([224.0, -72.0]) && pulls([224.0, -60.0])
+    // The list takes the rest of what goes up: it is pulled from its top again.
+    assert !pulls([84.0, -200.0, 100.0])
+    let p = screens.Pull {}
+    // From the middle of the list: only what comes once it is at its top.
+    let _ = p.step(100.0, true, false, false)
+    let _ = p.step(100.0, false, false, true)
+    assert !p.step(0.0, false, true, true)
+    assert p.total == 0.0 && !p.step(500.0, false, true, true)
+}
+
+test "the disc follows the finger by halves up to the threshold, and leaves on the release" {
+    let p = screens.Pull {}
+    let _ = p.step(0.0, true, false, true)
+    let _ = p.step(84.0, false, false, true)
+    assert std.f32.abs(p.at(false) - 0.525) < 0.001 && p.at(true) == 1.0
+    let _ = p.step(500.0, false, false, true)
+    assert p.at(false) == 1.0
+    assert p.step(0.0, false, true, true) && p.at(false) == 0.0
+    // A pull does nothing while the box is read.
+    let _ = p.step(300.0, true, false, true, true)
+    assert !p.step(0.0, false, true, true, true)
+}
+
+test "the disc of 40 dp comes from above the list, 40 dp under its top at the threshold" {
+    provide { ui.WindowHost } {
+        let top = disc_top(168.0) - PULL_DISTANCE
+        for way in [40.0f32, 84.0, 144.0] {
+            assert near(disc_top(way) - top, way / 2.0)
+        }
+        assert near(disc_top(0.0, true) - top, 80.0)
+    }
+}
+
+/// The top of the disc after a pull of `way`.
+priv fn disc_top(way: f32, refreshing: bool = false) -> f32 needs { ui.WindowHost } {
+    let s = opened(screens.Model { refreshing, ..full() })
+    let _ = s.shown.list.pull.step(way, true, false, true)
+    s.surface.inner.window.invalidate()
+    let _ = frame(mut s, T0)
+    for q in s.surface.inner.shell.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if near(r[2u64], 40.0) && near(r[3u64], 40.0) && near(r[0u64], 180.0) { return r[1u64] }
+    }
+    -1000.0
+}
+
+test "a row acts on its release past the threshold, on the side it went to" {
+    // 8 dp of slop come off the way of the finger.
+    for (way, side) in [(63.0f32, 0i32), (65.0, 1), (-65.0, -1)] {
+        let g = screens.Gesture {}
+        let _ = g.drag(touched(), event(.Start, 0.0, 0.0), 0u64)
+        assert g.drag(touched(), event(.Move, way, 0.0), SEC) is .None
+        let act = g.drag(touched(), event(.End, way, 0.0), 2u64 * SEC)
+        assert match act { .Some(.Ask { msg: .Search }) => 1i32, .Some(.Ask { msg: .Retry }) => -1i32, _ => 0i32 } == side
+    }
+    // A long press keeps the finger.
+    let held = screens.Gesture {}
+    let _ = held.drag(touched(), event(.Start, 0.0, 0.0), 0u64)
+    assert held.tick(LONG_PRESS_NS) is .Some(.Nothing) && held.drag(touched(), event(.End, 230.0, 0.0), SEC) is .None
+}
+
+test "under the tabs of 48 dp, a line of 3 dp for the chosen one and the divider of 1, as in Material" {
+    provide { ui.WindowHost } {
+        // `TabBaselineLayout` and `PrimaryNavigationTabTokens`: 48 dp; `SecondaryIndicator` 3 and `DividerTokens` 1.
+        let s = open_sheet(sheet_model(), spoken())
+        let tab = nodes_of(s, "Synthèse")[0u64]
+        let (lines, thin) = (0u64, 0u64)
+        for q in s.surface.inner.shell.core.fb.quads {
+            let r = std.simd.f32x4.to_array(q.rect)
+            if !near(r[2u64], tab.w) || !near(r[1u64] + r[3u64], tab.y + tab.h) { continue }
+            if near(r[3u64], 3.0) { lines += 1u64 }
+            if near(r[3u64], 1.0) { thin += 1u64 }
+        }
+        assert near(tab.h, 48.0) && lines == 1u64 && thin == 1u64
+    }
+}

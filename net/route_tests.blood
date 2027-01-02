@@ -1,0 +1,186 @@
+/// The addresses of a server and the silences of a proxy. Same sources as `proxy_tests`.
+namespace net
+
+priv fn listen_at(ip: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Net.listen(std.sys.SocketAddr.parse("$ip:$port")?, std.sys.ListenOptions { backlog: 4 })?
+}
+
+test "a server that refuses at its first address is asked at the next one" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Paths.Told([]) } { provide { Http.Live([], true, "") } {
+            // Nobody listens at 127.0.0.2.
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let result = scope {
+                let server = fork { serve(listener, [piece(ok("second"))]) }
+                let result = try { Http.send(Request { method: "GET", url: "http://two.test:$port/" }, .None, { _ => () })? }
+                let _ = std.tasks.Task.join_ok(move server)
+                result
+            }
+            assert body_of(result) == "second"
+            // Both refuse: the last one is named.
+            let gone = dead_port()?
+            let result = try { Http.send(Request { method: "GET", url: "http://two.test:$gone/" }, .None, { _ => () })? }
+            assert body_of(result) == "trouble: NotSent Connexion impossible à two.test (port $gone) : connexion refusée."
+        } }
+    }
+}
+
+test "TLS that fails at the first address goes to the next one, but not a certificate that is refused" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        trust_root()?
+        let (second, port) = listen()?
+        defer std.sys.Net.close_quiet(move second)
+        let first = listen_at("127.0.0.2", port)?
+        defer std.sys.Net.close_quiet(move first)
+        provide { Paths.Told([]) } { provide { Http.Live(["/certs"], false, "") } {
+            let result = scope {
+                // Closes in place of answering.
+                let bad = fork { proxy_once(first, "", false) }
+                let good = fork { serve_tls(second, ok("second")) }
+                let result = try { Http.send(secret_get("https://localhost:$port/"), .None, { _ => () })? }
+                let _ = std.tasks.Task.join_ok(move bad)
+                let _ = std.tasks.Task.join_ok(move good)
+                result
+            }
+            assert body_of(result) == "second"
+            // The certificate is that of localhost. Nobody answers at the second address, where the wait would be seen.
+            let result = scope {
+                let bad = fork { serve_tls(first, ok("never")) }
+                let result = try { Http.send(secret_get("https://two.test:$port/"), .None, { _ => () })? }
+                let _ = std.tasks.Task.join_ok(move bad)
+                result
+            }
+            assert body_of(result) == "trouble: NotSent Le certificat ne correspond pas au serveur two.test."
+        } }
+    }
+}
+
+test "a proxy silent after CONNECT is left once the delay of a connection is over" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        trust_root()?
+        // Accepts by its queue alone, and never answers.
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let (server, end) = listen()?
+        defer std.sys.Net.close_quiet(move server)
+        let request = secret_get("https://localhost:$end/")
+        request.connect_ms = 600
+        request.idle_ms = 5_000
+        provide { Paths.Told([.Http { host: "127.0.0.1", port: port.to_i32() }]) } { provide { Http.Live(["/certs"], false, "") } {
+            let from = now_ms()
+            let result = scope {
+                let direct = fork { serve_tls(server, ok("direct")) }
+                let result = try { Http.send(request, .None, { _ => () })? }
+                let _ = std.tasks.Task.join_ok(move direct)
+                result
+            }
+            assert body_of(result) == "direct" && now_ms() - from >= 550 && now_ms() - from < 3_000
+        } }
+        let setup = Setup { cert_dirs: [], removed: "", connect_ms: 300, end: .None }
+        let peer = Target { secure: false, host: "127.0.0.1", port, authority: "", path: "" }
+        let silent: Result<(), Lost> = scope { try {
+            let fd = dial(std.tasks.scope_token(), peer, "127.0.0.1", 5_000, .None)?
+            std.sys.Net.close_quiet(tunnel(std.tasks.scope_token(), move fd, peer, setup)?)
+        } }
+        assert silent is .Err(e) && e.trouble == Trouble.NotSent { detail: TIMEOUT } && e.next
+    }
+}
+
+test "an address that does not answer is left after five seconds for the next one" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        let (second, port) = listen()?
+        defer std.sys.Net.close_quiet(move second)
+        // A queue that is full drops the next connections without a word.
+        let address = std.sys.SocketAddr.parse("127.0.0.2:$port")?
+        let first = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move first)
+        let wait = std.os.Timespec { sec: 2, nsec: 0 }
+        let one = std.sys.Net.connect(address, .Some(wait))?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.connect(address, .Some(wait))?
+        defer std.sys.Net.close_quiet(move two)
+        provide { Paths.Told([]) } { provide { Http.Live([], true, "") } {
+            let from = now_ms()
+            let result = scope {
+                let server = fork { serve(second, [piece(ok("second"))]) }
+                let result = try { Http.send(Request { method: "GET", url: "http://two.test:$port/" }, .None, { _ => () })? }
+                let _ = std.tasks.Task.join_ok(move server)
+                result
+            }
+            assert body_of(result) == "second" && now_ms() - from >= 4_500 && now_ms() - from < 12_000
+        } }
+    }
+}
+
+/// Takes `size` bytes of a request a little at a time, then answers.
+priv fn read_slowly(listener: std.os.Fd, size: u64) needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    let got: u64 = 0
+    while got < size {
+        std.sys.Clock.sleep(std.time.millis(100))
+        let round: u64 = 0
+        while round < 524_288 && got + round < size {
+            let raw = std.bytes.Bytes.new()
+            let .Ok(n) = try std.sys.Net.recv_upto(fd, mut raw, 65_536) else { break }
+            if n == 0 { break }
+            round += n
+        }
+        if round == 0 { break }
+        got += round
+    }
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(ok("slow")).view_of())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn hold(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    std.sys.Clock.sleep(std.time.millis(2_000))
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "an upload lasts while it moves, and fails once the server stops reading" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Paths.Told([]) } { provide { Http.Live([], true, "") } {
+            let audio: Vec<u8> = []
+            for _ in 0u64..16_000_000u64 { audio.push('a') }
+            model.FolderFake.put("f", "a.mp3", audio.view_of())
+            let source = Source.File { folder: "f", name: "a.mp3", prefix: [], suffix: [], length: .Some(16_000_000) }
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let request = Request { method: "POST", url: "http://127.0.0.1:$port/", idle_ms: 1_500 }
+            let from = now_ms()
+            let result = scope {
+                let server = fork { read_slowly(listener, 16_000_000) }
+                let result = try { Http.send(request, source, { _ => () })? }
+                std.tasks.Task.join_ok(move server)
+                result
+            }
+            // Longer in all than the silence that is allowed.
+            assert body_of(result) == "slow" && now_ms() - from > 1_500
+            request.idle_ms = 500
+            let from = now_ms()
+            let (result, took) = scope {
+                let server = fork { hold(listener) }
+                let result = try { Http.send(request, source, { _ => () })? }
+                let took = now_ms() - from
+                std.tasks.Task.join_ok(move server)
+                (result, took)
+            }
+            assert body_of(result) == "trouble: NoResponse $TIMEOUT" && took < 1_900
+        } }
+    }
+}
+
+test "the whole delay counts the search for a name" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Paths.Told([]) } { provide { Http.Live([], true, "") } {
+            let request = Request { method: "GET", url: "http://slow.test/" }
+            let found = try { Http.send(request, .None, { _ => () })? }
+            assert body_of(found) == "trouble: NotSent not found"
+            request.total_ms = .Some(100)
+            let late = try { Http.send(request, .None, { _ => () })? }
+            assert body_of(late) == "trouble: NotSent $TIMEOUT"
+        } }
+    }
+}

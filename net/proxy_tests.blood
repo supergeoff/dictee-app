@@ -1,0 +1,238 @@
+/// The proxies of the phone, played by a scripted proxy on 127.0.0.1.
+namespace net
+
+/// The proxies of a test.
+pub layer Paths.Told(list: Vec<Proxy>): Paths needs { std.sys.Clock } {
+    fn proxies(url: str) -> Vec<Proxy> fails { Trouble } { list.clone() }
+    fn addresses(host: str) -> Vec<str> fails { Trouble } {
+        match host {
+            "two.test" | "localhost" => ["127.0.0.2", "127.0.0.1"]
+            "slow.test" => {
+                std.sys.Clock.sleep(std.time.millis(300))
+                fail Trouble.NotSent { detail: "not found" }
+            }
+            "127.0.0.1" => [host.clone()]
+            _ => fail Trouble.NotSent { detail: "Unable to resolve host \"$host\": No address associated with hostname" }
+        }
+    }
+}
+
+/// Reads one head and answers it.
+priv fn greet(listener: std.os.Fd, answer: str) -> Option<(std.os.Fd, str)> needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return .None }
+    let raw = std.bytes.Bytes.new()
+    while find(raw.view_of(), "\r\n\r\n") is .None {
+        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut raw, 65536) else { break }
+        if n == 0 { break }
+    }
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(answer).view_of())
+    .Some((move fd, raw.view_of().to_vec().into_str_lossy()))
+}
+
+/// Answers `answer`, then speaks TLS as the server if `goes_on`. Returns what the proxy could read, and the request.
+priv fn proxy_once(listener: std.os.Fd, answer: str, goes_on: bool) -> (str, str) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    match move greet(listener, answer) {
+        .None => ("", "")
+        .Some((fd, head)) => {
+            if !goes_on {
+                std.sys.Net.close_quiet(move fd)
+                return (head, "")
+            }
+            (head, tls_over(move fd, ok("by proxy")).into_str_lossy())
+        }
+    }
+}
+
+priv fn secret_get(url: str) -> Request {
+    Request { method: "GET", url: url.clone(), headers: [Header { name: "Authorization", value: "Bearer secret" }], connect_ms: 5_000, idle_ms: 5_000 }
+}
+
+priv fn trust_root() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("/certs")?
+    std.sys.Fs.write_atomic("/certs/root.pem", std.bytes.of_str(ROOT_PEM).view_of())?
+}
+
+/// A port that nothing listens to.
+priv fn dead_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let (fd, port) = listen()?
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+test "https goes through CONNECT, and the proxy reads neither the key nor the path" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        trust_root()?
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { Paths.Told([.Http { host: "127.0.0.1", port: port.to_i32() }]) } { provide { Http.Live(["/certs"], false, "") } {
+            // Nothing listens to port 9: only the proxy can answer.
+            let (result, seen) = scope {
+                let server = fork { proxy_once(listener, "HTTP/1.1 200 Connection established\r\n\r\n", true) }
+                let result = try { Http.send(secret_get("https://localhost:9/v1/x?q=1"), .None, { _ => () })? }
+                (result, std.tasks.Task.join_ok(move server))
+            }
+            let (head, request) = seen
+            assert body_of(result) == "by proxy"
+            assert head == "CONNECT localhost:9 HTTP/1.1\r\nHost: localhost:9\r\nProxy-Connection: Keep-Alive\r\nUser-Agent: Dalvik/2.1.0\r\n\r\n"
+            assert request.starts_with("GET /v1/x?q=1 HTTP/1.1\r\n") && request.contains("Authorization: Bearer secret\r\n")
+            // The certificate is the one of the server asked for, whose name only the proxy resolves.
+            let result = scope {
+                let server = fork { proxy_once(listener, "HTTP/1.1 200 OK\r\n\r\n", true) }
+                let result = try { Http.send(secret_get("https://other.invalid/"), .None, { _ => () })? }
+                let _ = std.tasks.Task.join_ok(move server)
+                result
+            }
+            assert body_of(result) == "trouble: NotSent Le certificat ne correspond pas au serveur other.invalid."
+        } }
+    }
+}
+
+test "a proxy that refuses is left for the server itself, and asked again the next time" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        trust_root()?
+        for refusal in [
+            "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 2\r\n\r\nno",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            // Accepts, then leaves before TLS.
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "",
+        ] {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let (server, end) = listen()?
+            defer std.sys.Net.close_quiet(move server)
+            provide { Paths.Told([.Http { host: "127.0.0.1", port: port.to_i32() }]) } { provide { Http.Live(["/certs"], false, "") } {
+                let ask = secret_get("https://localhost:$end/")
+                for _ in 0..2 {
+                    let (result, head) = scope {
+                        let direct = fork { serve_tls(server, ok("direct")) }
+                        let before = fork { proxy_once(listener, refusal, false) }
+                        let result = try { Http.send(ask, .None, { _ => () })? }
+                        let _ = std.tasks.Task.join_ok(move direct)
+                        (result, std.tasks.Task.join_ok(move before).0)
+                    }
+                    assert body_of(result) == "direct"
+                    assert head.starts_with("CONNECT ") && !head.contains("secret")
+                }
+            } }
+        }
+    }
+}
+
+test "a proxy that refuses is named in French" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, tls.Unaudited, std.tasks.PoolTasks } {
+        for (answer, said) in [
+            ("HTTP/1.1 407 X\r\n\r\n", "Le proxy demande un mot de passe."),
+            ("HTTP/1.1 502 X\r\nContent-Length: 9\r\n\r\nab", "Le proxy refuse la connexion (statut 502)."),
+            ("HTTP/1.1 200 X\r\n\r\nmore", "Réponse illisible du proxy."),
+            ("SSH-2.0-x\r\n\r\n", "Réponse illisible du proxy."),
+            ("", PROXY_CUT),
+        ] {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let peer = Target { secure: false, host: "127.0.0.1", port, authority: "", path: "" }
+            let target = Target { secure: true, host: "::1", port: 443, authority: "[::1]", path: "/" }
+            let setup = Setup { cert_dirs: [], removed: "", connect_ms: 5_000, end: .None }
+            let (failure, head) = scope {
+                let proxy = fork { proxy_once(listener, answer, false).0 }
+                let opened: Result<(), Lost> = try {
+                    let fd = dial(std.tasks.scope_token(), peer, "127.0.0.1", 5_000, .None)?
+                    std.sys.Net.close_quiet(tunnel(std.tasks.scope_token(), move fd, target, setup)?)
+                }
+                (opened, std.tasks.Task.join_ok(move proxy))
+            }
+            assert head.starts_with("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n")
+            assert failure is .Err(e) && e.trouble == Trouble.NotSent { detail: said.clone() } && e.next
+        }
+    }
+}
+
+test "the proxies are tried in order, a dead one and an unknown one included" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, model.Folder.Memory, std.tasks.PoolTasks } {
+        trust_root()?
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let list: Vec<Proxy> = [
+            // The phone may put the direct way first: it is kept for the end.
+            .Direct,
+            .Http { host: "127.0.0.1", port: dead_port()?.to_i32() },
+            .Http { host: "proxy.invalid", port: 80 },
+            .Http { host: "127.0.0.1", port: 0 },
+            .Http { host: "127.0.0.1", port: port.to_i32() },
+        ]
+        provide { Paths.Told(list) } { provide { Http.Live(["/certs"], false, "") } {
+            let closed = dead_port()?
+            let result = scope {
+                let proxy = fork { proxy_once(listener, "HTTP/1.1 200 OK\r\n\r\n", true) }
+                let result = try { Http.send(secret_get("https://localhost:$closed/"), .None, { _ => () })? }
+                let _ = std.tasks.Task.join_ok(move proxy)
+                result
+            }
+            assert body_of(result) == "by proxy"
+        } }
+        // All fail: the last word is that of the server itself.
+        provide { Paths.Told([.Http { host: "127.0.0.1", port: 0 }]) } { provide { Http.Live(["/certs"], false, "") } {
+            let gone = dead_port()?
+            let result = try { Http.send(secret_get("https://localhost:$gone/"), .None, { _ => () })? }
+            assert body_of(result) == "trouble: NotSent Connexion impossible à localhost (port $gone) : connexion refusée."
+        } }
+    }
+}
+
+test "a certificate that the user turned off is refused at the next connection" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        trust_root()?
+        assert removed_certs_dir(10) == "/data/misc/user/10/cacerts-removed"
+        std.sys.Fs.create_dir("/removed")?
+        // Another name, even with the same certificate, turns nothing off: only the name of the file counts.
+        std.sys.Fs.write_atomic("/removed/other.0", std.bytes.of_str(ROOT_PEM).view_of())?
+        provide { Http.Live(["/certs"], false, "/removed") } {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            for step in ["on", "off", "on again"] {
+                if step == "off" { std.sys.Fs.write_atomic("/removed/root.pem", std.bytes.of_str("x").view_of())? }
+                if step == "on again" { std.sys.Fs.remove("/removed/root.pem")? }
+                let result = scope {
+                    let server = fork { serve_tls(listener, ok("trusted")) }
+                    let result = try { Http.send(secret_get("https://localhost:$port/"), .None, { _ => () })? }
+                    let _ = std.tasks.Task.join_ok(move server)
+                    result
+                }
+                assert body_of(result) == (if step == "off" { "trouble: NotSent $UNTRUSTED" } else { "trusted" })
+            }
+        }
+    }
+}
+
+test "the first directory of certificates is the one used, even when all of them are turned off" {
+    provide { std.sys.MemFs } {
+        trust_root()?
+        std.sys.Fs.create_dir("/older")?
+        std.sys.Fs.write_atomic("/older/root.pem", std.bytes.of_str(ROOT_PEM).view_of())?
+        std.sys.Fs.write_atomic("/older/extra.pem", std.bytes.of_str(ROOT_PEM).view_of())?
+        std.sys.Fs.create_dir("/removed")?
+        std.sys.Fs.write_atomic("/removed/root.pem", [])?
+        std.sys.Fs.create_dir("/empty")?
+        // An empty directory counts for nothing, as an absent one.
+        let kept = try { load_roots(["/absent", "/empty", "/certs"], "")? }
+        assert kept is .Ok(_)
+        let roots = try { load_roots(["/certs", "/older"], "/removed")? }
+        assert roots is .Err(.NotSent { detail }) && detail == UNTRUSTED
+    }
+}
+
+test "a silent handshake lasts as long as a connection, not as a read" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        trust_root()?
+        provide { Http.Live(["/certs"], false, "") } {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let request = secret_get("https://localhost:$port/")
+            request.connect_ms = 700
+            request.idle_ms = 5_000
+            let from = now_ms()
+            let result = try { Http.send(request, .None, { _ => () })? }
+            assert body_of(result) == "trouble: NotSent $TIMEOUT" && now_ms() - from >= 650 && now_ms() - from < 3_000
+        }
+    }
+}

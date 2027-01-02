@@ -1,0 +1,75 @@
+/// The box: its association, the state read and the three settings.
+namespace screens
+
+fn box_section(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let m = s.model
+    let local = m.local
+    let associated = local.device_address is .Some(_)
+    let busy = m.refreshing || m.recovering || m.deleting || m.setting_box
+    let editable = box.settings_editable(m.link, m.box_status_fresh, busy, local.box_status is .Some(_))
+    section(mut v, k, "box", "Boîtier") { mut v =>
+        card(mut v, k, "card") { mut v =>
+            let title: str = if associated { local.device_name.clone() ?? "MECHEN" } else { "Aucun boîtier" }
+            list_row(mut v, k, "device", screens.ListRow { title: move title, subtitle: local.device_address.clone(),
+                mono: true, tile: .Some(.Recorder) }, .None) { mut v =>
+                button(mut v, k, "change", screens.Button { label: if associated { "Changer" } else { "Associer" },
+                    kind: if associated { .Secondary } else { .Primary }, shape: .Compact, enabled: !busy, raised: true },
+                    .Ask { msg: .Search })
+            }
+            if associated && local.box_status is .Some(status) {
+                divider(mut v, k, "line0")
+                value_row(mut v, k, "battery", "Batterie", box.battery_label(status.battery_percent))
+                divider(mut v, k, "line1")
+                value_row(mut v, k, "storage", "Stockage", box.storage_label(status))
+                divider(mut v, k, "line2")
+                let noise = box.noise_choices()
+                let names = [c.label.clone() for c in noise]
+                let chosen = box.noise_choice(status.noise)
+                let selected: Option<u64> = .None
+                for i in 0..noise.len() {
+                    if chosen is .Some(c) && c == noise[i].value { selected = .Some(i) }
+                }
+                selector(mut v, k, "noise", "Réduction du bruit", names, selected, editable,
+                    { i => .Ask { msg: .Settings { ask: .SetBoxSetting { setting: .Noise(noise[i].value) } } } })
+                divider(mut v, k, "line3")
+                let durations = box.duration_choices()
+                let names = [c.label.clone() for c in durations]
+                let chosen = box.duration_choice(status.segment_duration)
+                let selected: Option<u64> = .None
+                for i in 0..durations.len() {
+                    if chosen is .Some(c) && c == durations[i].value { selected = .Some(i) }
+                }
+                selector(mut v, k, "duration", "Durée des segments", names, selected, editable,
+                    { i => .Ask { msg: .Settings { ask: .SetBoxSetting { setting: .Duration(durations[i].value) } } } })
+                divider(mut v, k, "line4")
+                let lights = box.backlight_choices()
+                let names = [c.label.clone() for c in lights]
+                let selected: Option<u64> = if box.backlight_choice(status.backlight) is .Some(on) {
+                    .Some(if on { 1 } else { 0 })
+                } else { .None }
+                selector(mut v, k, "backlight", "Rétro-éclairage", names, selected, editable,
+                    { i => .Ask { msg: .Settings { ask: .SetBoxSetting { setting: .Backlight(lights[i].value) } } } })
+            }
+        }
+        if associated && box.settings_status_text(local.box_status is .Some(_), m.box_status_fresh) is .Some(mention) {
+            caption(mut v, k, "status", mention)
+        }
+    }
+}
+
+priv fn value_row(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str, value: str) {
+    list_row(mut v, k, key, screens.ListRow { title: title.clone(), subtitle: .Some(value.clone()), weight: .Some(400) }, .None) { _ => {} }
+}
+
+/// A title, "Inconnu" for an undocumented value, and the segments.
+priv fn selector(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, title: str, names: Vec<str>,
+    selected: Option<u64>, enabled: bool, pick: |u64| -> screens.Act) {
+    v.col(key, ui.Box { gap: 10.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 12.0, bottom: 12.0 } }) { mut v =>
+        let faded = v.style(ui.Style { opacity: if enabled { 1.0 } else { INACTIVE_ALPHA } })
+        v.row("head", ui.Box { align: .Center, style: faded }) { mut v =>
+            v.col("title", ui.Box {}) { mut v => para(mut v, k, "text", title, ROW_TITLE, k.t.text) }
+            if selected is .None { label(mut v, k, "unknown", "Inconnu", CAPTION, k.t.text_secondary) }
+        }
+        segments(mut v, k, "choices", names.view_of(), selected, enabled, pick)
+    }
+}

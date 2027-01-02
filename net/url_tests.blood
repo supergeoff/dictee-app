@@ -1,0 +1,41 @@
+namespace net
+
+test "the host is sent in small letters and the usual port is left out" {
+    for (url, authority, connect) in [
+        ("https://Host.Example:443/v1", "host.example", "host.example:443"),
+        ("https://Host.Example:8443/v1", "host.example:8443", "host.example:8443"),
+        ("http://HOST:80", "host", "host:80"),
+        ("http://host:443/", "host:443", "host:443"),
+        ("https://[2001:DB8:0:0::1]:443/", "[2001:db8::1]", "[2001:db8::1]:443"),
+    ] {
+        let target = parse_url(url)?
+        assert target.authority == authority
+        assert connect_head(target).starts_with("CONNECT $connect HTTP/1.1\r\nHost: $connect\r\n")
+        let head = request_head(Request { method: "GET", url: url.clone() }, target, Source.None, false)
+        assert head.contains("\r\nHost: $authority\r\n")
+    }
+}
+
+test "a path is percent-encoded, and what is encoded already stays" {
+    for (url, path) in [
+        ("http://h/été/a b?q=é", "/%C3%A9t%C3%A9/a%20b?q=%C3%A9"),
+        ("http://h/a%20b%2F%zz", "/a%20b%2F%zz"),
+        ("http://h/a/../b#f", "/b"),
+        ("http://h?x=1", "/?x=1"),
+    ] {
+        assert parse_url(url)?.path == path
+    }
+}
+
+test "the 100 answers leave the memory as they are read" {
+    let raw = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for _ in 0..1000 {
+        raw.push_str("HTTP/1.1 100 Continue\r\nX-Filler: 0123456789\r\n\r\nHTTP/1.1 1")
+        assert take_answer(mut raw, mut at)? is .None && at == 0 && raw.len() == 10
+        raw.push_str("00 Continue\r\n\r\n")
+        assert take_answer(mut raw, mut at)? is .None && raw.len() == 0
+    }
+    raw.push_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No\r\n\r\nbody")
+    assert take_answer(mut raw, mut at)? is .Some(head) && head.code == 204 && raw.view_of()[at..].to_vec().into_str_lossy() == "body"
+}

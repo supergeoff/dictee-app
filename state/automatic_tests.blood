@@ -1,0 +1,27 @@
+namespace state
+
+priv fn intent(id: str, phase: model.AutomaticProcessingPhase) -> model.AutomaticProcessingRequest {
+    model.AutomaticProcessingRequest { id: id.clone(), recording_name: "n", folder_uri: "f", phase }
+}
+
+test "every validated intent is tried, and one failure does not stop the others" {
+    provide { Disk.Memory, model.Log.Memory } {
+        DiskFake.put(model.LocalState {
+            automatic_processing_requests: [intent("a", .Ready), intent("b", .Recovering),
+                intent("c", .WaitingSettings)],
+        })
+        let repo = Repo.open()
+        defer repo.release()
+        let automatic = AutomaticProcessing.new()
+        defer automatic.release()
+        let tried: Vec<str> = []
+        automatic.reconcile(repo, { id =>
+            tried.push(id.clone())
+            if id == "a" { Result.Err(model.Failed { why: .Other, message: "panne" }) } else { Result.Ok(()) }
+        })?
+        assert tried == ["a", "c"]
+        assert model.LogFake.lines() == ["APP erreur : Programmation automatique impossible : panne"]
+        let cancelled = try automatic.reconcile(repo, { _ => Result.Err(model.Failed { why: .Cancelled, message: "" }) })
+        assert cancelled.is_err()
+    }
+}

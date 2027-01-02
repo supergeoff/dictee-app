@@ -1,0 +1,27 @@
+/// The parts of an http or https address, as `std.url` reads them (WHATWG).
+namespace net
+
+priv struct Target {
+    secure: bool
+    /// Without the brackets of an IPv6 literal.
+    host: str
+    port: u16
+    /// The value of the Host header: the port only when it is not the usual one.
+    authority: str
+    /// The path and the query.
+    path: str
+}
+
+/// The message never repeats the address, which may hold what must not be shown.
+priv const BAD_URL: str = "Adresse du serveur invalide."
+
+priv fn parse_url(url: str) -> Target fails { Trouble } {
+    let .Ok(u) = try std.url.parse(url) else { fail Trouble.NotSent { detail: BAD_URL } }
+    let secure = u.scheme == "https"
+    let port = u.port ?? (if secure { 443u16 } else { 80u16 })
+    if !(secure || u.scheme == "http") || u.userinfo != "" || u.host == "" || port == 0 { fail Trouble.NotSent { detail: BAD_URL } }
+    let host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    let authority = if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() }
+    let path = if u.query is .Some(q) { "${u.path}?$q" } else { u.path.clone() }
+    Target { secure, host, port, authority, path }
+}

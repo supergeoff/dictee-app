@@ -1,0 +1,179 @@
+/// Synthetic files as older versions wrote them: `org.json` escapes `/`, and each version adds keys.
+namespace state
+
+/// Accents, an emoji, `/`, `\`, quotes and control characters.
+priv const HARD: str = "Été à Noël 😀 a/b c\\d \"e\" \t\n\u{1}"
+
+/// `HARD` as `org.json` writes it.
+priv const WRITTEN: str = r#"Été à Noël 😀 a\/b c\\d \"e\" \t\n\u0001"#
+
+priv fn with_hard(json: str) -> str { json.replace("@H", WRITTEN) }
+
+priv fn since_1() -> str {
+    with_hard(r#""deviceAddress": "AA:BB", "deviceName": "@H",
+  "boxList": [{"name": "20261030160502", "size": 9223372036854775807, "flag": -1}, {"name": "20261030160503", "size": 4294967295, "flag": 1}],
+  "phoneTreeUri": "content:\/\/synthetic\/tree\/@H", "driveEnabled": true, "driveAccount": "compte@example.invalid",
+  "knownFolders": [{"id": "f1", "name": "@H", "origin": "PICKED"}, {"id": "f2", "name": "n", "origin": "CREATED"}],
+  "chosenFolderId": "f1", "errors": {"@H": {"RECOVER": "@H", "SEND": "s", "TRANSCRIBE": "t"}}, "theme": "DARK""#)
+}
+
+priv fn task_2() -> str {
+    with_hard(r#""localId": "l", "recordingName": "n", "mp3Name": "@H.mp3", "vttName": "@H.vtt", "folderUri": "u\/v",
+    "mp3Sha256": "h", "serverAddress": "https:\/\/example.invalid\/v1", "encryptedKeyRef": "k", "language": "fr",
+    "model": "m", "phase": "SYNTHESIZING", "serverId": "job", "progress": 0.25, "error": "@H",
+    "suspended": true, "suspensionReason": "@H""#)
+}
+
+priv fn task_4() -> str {
+    with_hard(r#""replaceVtt": false, "synthesis": {"phase": "SAVE_PENDING", "mdName": "@H.md", "replaceMd": true,
+    "context": {"baseUrl": "https:\/\/example.invalid\/v1", "credentialRef": "sk", "model": "sm", "promptTemplate": "@H",
+      "metadata": {"type": "Note", "date": "@H", "duree": "1 min"}, "systemPrompt": "@H", "vttSha256": "vh"},
+    "attempts": 2, "nextAttemptAtMillis": 1899999999999, "stagedSha256": "st", "suspensionReason": null,
+    "promotionStarted": true, "previousMdSha256": "pm"}"#)
+}
+
+/// The whole file of a version: what it did not write is not there.
+priv fn file(version: i32) -> str {
+    let out = "{\"version\": $version, ${since_1()}"
+    let task = task_2()
+    if version >= 2 {
+        out.push(with_hard(r#", "transcriptionAddressNeedsReview": true,
+  "transcriptionSettings": {"baseUrl": "https:\/\/example.invalid\/v1", "language": "en", "model": "m", "credentialRef": null"#))
+        if version >= 9 { out.push(with_hard(r#", "glossary": "@H\n Terme (a, b) ""#)) }
+        out.push("}")
+    }
+    if version >= 4 {
+        out.push(with_hard(r#", "synthesisSettings": {"baseUrl": "https:\/\/example.invalid\/v1", "model": "sm", "credentialRef": "sk", "prompt": "@H"},
+  "synthesisProvenance": [{"folderUri": "u", "mdName": "@H.md", "model": "sm", "vttSha256": "v", "mdSha256": "d"}]"#))
+        task.push(", ${task_4()}")
+    }
+    if version >= 5 {
+        out.push(with_hard(r#", "recordingSubjects": {"20261030160502": "@H"}"#))
+        task.push(", \"subjectAttempted\": true")
+    }
+    if version >= 6 {
+        out.push(with_hard(r#", "autoProcessAfterRecovery": true,
+  "automaticProcessingRequests": [{"id": "r", "recordingName": "n", "folderUri": "u", "phase": "WAITING_SETTINGS", "reason": "@H"}]"#))
+        task.push(", \"submitAttempts\": 3, \"nextAttemptAtMillis\": 9223372036854775807")
+    }
+    if version >= 7 {
+        out.push(with_hard(r#", "driveSendChoice": "DOCUMENTS_ONLY",
+  "driveReceipts": [{"destination": {"account": "a", "folderId": "f1"}, "fileName": "@H.vtt", "driveFileId": "id", "sha256": "abc"}]"#))
+    }
+    if version >= 8 {
+        out.push(r#", "boxStatus": {"batteryPercent": 100, "totalMb": 4294967295, "freeMb": 0, "noise": 255, "segmentDuration": 3, "backlight": 1}"#)
+    }
+    if version >= 9 {
+        out.push(with_hard(r#", "speakerNames": [{"name": "@H", "lastUsedAt": 9223372036854775807}]"#))
+        task.push(with_hard(r#", "glossary": "@H""#))
+    }
+    if version >= 10 { out.push(r#", "driveSendFormats": ["MP3", "VTT", "MD"]"#) }
+    if version >= 2 { out.push(", \"transcriptionTasks\": [{$task}]") }
+    out.push("}")
+    out
+}
+
+priv fn expected(version: i32) -> model.LocalState {
+    let s = model.LocalState {
+        device_address: .Some("AA:BB"), device_name: .Some(HARD.clone()),
+        box_list: [
+            model.Entry { name: "20261030160502", size: std.i64.MAX, flag: -1 },
+            model.Entry { name: "20261030160503", size: 4_294_967_295, flag: 1 },
+        ],
+        phone_tree_uri: .Some("content://synthetic/tree/$HARD"), drive_enabled: true,
+        drive_account: .Some("compte@example.invalid"),
+        known_folders: [
+            model.KnownFolder { id: "f1", name: HARD.clone(), origin: .Picked },
+            model.KnownFolder { id: "f2", name: "n", origin: .Created },
+        ],
+        chosen_folder_id: .Some("f1"), theme: .Dark,
+    }
+    s.errors.insert(HARD.clone(), model.StepErrors { recover: .Some(HARD.clone()), send: .Some("s"), transcribe: .Some("t") })
+    if version < 2 { return s }
+    s.transcription_address_needs_review = true
+    s.transcription_settings = model.TranscriptionSettings {
+        base_url: "https://example.invalid/v1", language: "en", model: "m",
+        glossary: if version >= 9 { "$HARD\n Terme (a, b) " } else { "" },
+    }
+    let t = model.TranscriptionTask {
+        local_id: "l", recording_name: "n", mp3_name: "$HARD.mp3", vtt_name: "$HARD.vtt", folder_uri: "u/v",
+        mp3_sha256: "h", server_address: "https://example.invalid/v1", encrypted_key_ref: "k", language: "fr",
+        model: "m", phase: .Synthesizing, server_id: .Some("job"), progress: .Some(0.25), error: .Some(HARD.clone()),
+        suspended: true, suspension_reason: .Some(HARD.clone()),
+    }
+    if version >= 4 {
+        s.synthesis_settings = model.SynthesisSettings {
+            base_url: "https://example.invalid/v1", model: "sm", credential_ref: .Some("sk"), prompt: HARD.clone(),
+        }
+        s.synthesis_provenance = [model.SynthesisProvenance {
+            folder_uri: "u", md_name: "$HARD.md", model: "sm", vtt_sha256: "v", md_sha256: "d",
+        }]
+        t.replace_vtt = false
+        t.synthesis = .Some(model.SynthesisWork {
+            phase: .SavePending, md_name: "$HARD.md", replace_md: true,
+            context: .Some(model.SynthesisContext {
+                base_url: "https://example.invalid/v1", credential_ref: "sk", model: "sm", prompt_template: HARD.clone(),
+                metadata: model.PromptMetadata { r#type: "Note", date: HARD.clone(), duree: "1 min" },
+                system_prompt: .Some(HARD.clone()), vtt_sha256: .Some("vh"),
+            }),
+            attempts: 2, next_attempt_at_millis: .Some(1_899_999_999_999), staged_sha256: .Some("st"),
+            suspension_reason: .None, promotion_started: true, previous_md_sha256: .Some("pm"),
+        })
+    }
+    if version >= 5 {
+        s.recording_subjects.insert("20261030160502", HARD.clone())
+        t.subject_attempted = true
+    }
+    if version >= 6 {
+        s.auto_process_after_recovery = true
+        s.automatic_processing_requests = [model.AutomaticProcessingRequest {
+            id: "r", recording_name: "n", folder_uri: "u", phase: .WaitingSettings, reason: .Some(HARD.clone()),
+        }]
+        t.submit_attempts = 3
+        t.next_attempt_at_millis = .Some(std.i64.MAX)
+    }
+    if version >= 7 {
+        s.drive_send_choice = .DocumentsOnly
+        s.drive_receipts = [model.DriveReceipt {
+            destination: model.DriveDestination { account: "a", folder_id: "f1" },
+            file_name: "$HARD.vtt", drive_file_id: "id", sha256: "abc",
+        }]
+    }
+    if version >= 8 {
+        s.box_status = .Some(model.BoxStatus {
+            battery_percent: 100, total_mb: 4_294_967_295, free_mb: 0, noise: 255, segment_duration: 3, backlight: 1,
+        })
+    }
+    if version >= 9 {
+        s.speaker_names = [model.SpeakerName { name: HARD.clone(), last_used_at: std.i64.MAX }]
+        t.glossary = HARD.clone()
+    }
+    if version >= 10 { s.drive_send_formats = [.Mp3, .Vtt, .Md] }
+    s.transcription_tasks = [t]
+    s
+}
+
+test "a file of every version, from the first one to that of 0.13.1, reads whole and writes back equal" {
+    for version in 1i32..=10 {
+        let s = decode_state(file(version))?
+        assert s == expected(version)
+        assert decode_state(encode_state(s)?)? == s
+    }
+}
+
+test "an unknown key, a null or an absent optional field is read as nothing" {
+    let plain = decode_state(file(10))?
+    let extra = file(10).replace("{\"version\": 10, ", "{\"version\": 10, \"autre\": [{\"x\": null}], ")
+    assert decode_state(extra)? == plain
+    let empty = decode_state(r#"{"version": 10, "deviceName": null, "chosenFolderId": null, "boxStatus": null,
+        "knownFolders": [{"id": "a", "name": "n"}]}"#)?
+    assert empty == model.LocalState { known_folders: [model.KnownFolder { id: "a", name: "n" }] }
+}
+
+test "a null version is not the 0.1.5 state, and a cut or empty file fails" {
+    assert (try decode_state(r#"{"version": null, "deviceAddress": "A"}"#)).is_err()
+    let whole = file(10)
+    for end in 0..whole.len() {
+        if whole.is_char_boundary(end) { assert (try decode_state(whole[0..end])).is_err() }
+    }
+}

@@ -1,0 +1,188 @@
+/// Proofs of the texts of the pipeline, the deletion and the durations.
+namespace app
+
+priv const PT_NAME: str = "20260101120000"
+
+priv fn pt_rec(mp3: bool, vtt: bool, md: bool, on_box: bool) -> model.Recording {
+    let files = model.PhoneFiles {}
+    if mp3 { files.mp3 = .Some(model.PhoneFile { file_name: "Note-$PT_NAME.mp3", size: 100 }) }
+    if vtt { files.vtt = .Some(model.PhoneFile { file_name: "Note-$PT_NAME.vtt", size: 100 }) }
+    if md { files.md = .Some(model.PhoneFile { file_name: "Note-$PT_NAME.md", size: 100 }) }
+    model.Recording { name: PT_NAME.clone(), r#type: .Note, size: 100, on_box, phone_files: move files, state: .OnBox }
+}
+
+priv fn pt_in(mp3: bool, vtt: bool, md: bool, on_box: bool) -> model.PipelineInput {
+    model.PipelineInput {
+        recording: pt_rec(mp3, vtt, md, on_box), local: model.LocalState {}, busy: model.Busy {}, drive: .None,
+        connected: true, synthesis_configured: true,
+    }
+}
+
+priv fn pt_badge(input: model.PipelineInput) -> str needs { model.Now } { records.calculate_pipeline(input).badge }
+
+priv fn pt_task(name: str, phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "id-$name", recording_name: name.clone(), mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "folder",
+        mp3_sha256: "hash", server_address: "url", encrypted_key_ref: "ref", language: "fr", model: "m", phase,
+    }
+}
+
+priv fn pt_step(input: model.PipelineInput, i: u64) -> str needs { model.Now } {
+    let step = records.calculate_pipeline(input).steps[i]
+    "${step.label}|${step.reason ?? ""}"
+}
+
+/// A file of the recording in Drive, without any receipt.
+priv fn pt_remote(move input: model.PipelineInput, ext: str) -> model.PipelineInput {
+    let name = "Note-$PT_NAME.$ext"
+    let file = model.DriveFile { id: "d", name: name.clone(), size: 100 }
+    let files: Map<str, i64> = Map.new()
+    files.insert(name.clone(), 100)
+    input.drive = .Some(model.DriveListing { files, entries: [file] })
+    move input
+}
+
+test "the phone step says each of its states in order" {
+    provide { model.Now.Memory } {
+        assert pt_step(pt_in(true, false, false, true), 0) == "Fait|"
+        let running = pt_in(false, false, false, true)
+        running.busy.recovering = .Some(PT_NAME.clone())
+        running.busy.recovering_percent = 40
+        running.local.errors.insert(PT_NAME.clone(), model.StepErrors { recover: .Some("coupure") })
+        assert pt_step(running, 0) == "40 %|"
+        running.busy.recovering = .None
+        assert pt_step(running, 0) == "Erreur|coupure"
+        assert pt_step(pt_remote(pt_in(false, false, false, true), "mp3"), 0) == "Absent|Copie distante non vérifiée."
+        assert pt_step(pt_in(false, false, false, true), 0) == "Sur le boîtier|"
+        assert pt_step(pt_in(false, false, false, false), 0) == "Absent|"
+    }
+}
+
+test "the VTT step runs, waits with its rank, fails with its motive or says what is missing" {
+    provide { model.Now.Memory } {
+        let input = pt_in(true, false, false, true)
+        input.local.transcription_tasks = [pt_task(PT_NAME, .Tracking)]
+        assert pt_step(input, 1) == "Transcription|"
+        input.local.transcription_tasks[0].progress = .Some(0.5)
+        assert pt_step(input, 1) == "50 %|"
+        input.local.transcription_tasks = [pt_task(PT_NAME, .CancelRequested)]
+        assert pt_step(input, 1) == "Annulation|"
+        input.local.transcription_tasks = [pt_task("20250101120000", .Tracking), pt_task(PT_NAME, .Tracking)]
+        assert pt_step(input, 1) == "En attente|2e dans la file. Aucun appel n'est parti."
+        let failed = pt_task(PT_NAME, .Failed)
+        input.local.transcription_tasks = [failed.clone()]
+        assert pt_step(input, 1) == "Erreur|Transcription impossible."
+        failed.error = .Some("échec")
+        input.local.transcription_tasks = [failed.clone()]
+        assert pt_step(input, 1) == "Erreur|échec"
+        failed.suspension_reason = .Some("suspendue")
+        input.local.transcription_tasks = [failed.clone()]
+        assert pt_step(input, 1) == "Erreur|suspendue"
+        let unsure = pt_task(PT_NAME, .UnknownSubmission)
+        unsure.suspended = true
+        input.local.transcription_tasks = [unsure]
+        assert pt_step(input, 1) == "Envoi incertain|La demande a peut-être été reçue. Vérifie le serveur, puis abandonne cet envoi pour pouvoir relancer."
+        let lost = pt_task(PT_NAME, .Tracking)
+        lost.suspended = true
+        lost.encrypted_key_ref = ""
+        input.local.transcription_tasks = [lost]
+        assert pt_step(input, 1) == "Contexte incomplet|Le contexte de transcription est incomplet. Abandonne cette tâche pour pouvoir relancer."
+        let waiting = pt_in(true, false, false, true)
+        waiting.local.automatic_processing_requests = [model.AutomaticProcessingRequest {
+            id: "i", recording_name: PT_NAME.clone(), folder_uri: "folder", phase: .WaitingSettings, reason: .Some("motif"),
+        }]
+        assert pt_step(waiting, 1) == "À configurer|motif"
+        assert pt_step(pt_in(true, true, false, true), 1) == "Fait|"
+        assert pt_step(pt_remote(pt_in(true, false, false, true), "vtt"), 1) == "Absent|Copie distante non vérifiée."
+        assert pt_step(pt_in(false, false, false, true), 1) == "Absent|"
+        assert pt_step(pt_in(true, false, false, true), 1) == "À faire|"
+    }
+}
+
+test "the MD and Drive steps say each of their states" {
+    provide { model.Now.Memory } {
+        let synth = pt_in(true, true, false, true)
+        let task = pt_task(PT_NAME, .Synthesizing)
+        synth.local.transcription_tasks = [task.clone()]
+        assert pt_step(synth, 2) == "Synthèse 1/3|"
+        task.synthesis = .Some(model.SynthesisWork {
+            phase: .Suspended, md_name: "a.md", replace_md: false, context: .None, attempts: 1,
+            next_attempt_at_millis: .None, staged_sha256: .None, suspension_reason: .Some("motif"),
+        })
+        task.suspended = true
+        synth.local.transcription_tasks = [task]
+        assert pt_step(synth, 2) == "Suspendue|Relance indisponible : contexte de synthèse incomplet."
+        let stale = pt_in(true, true, true, true)
+        stale.provenance = .Stale
+        assert pt_step(stale, 2) == "Ancien VTT|Cette synthèse utilise l'ancien VTT."
+        assert pt_step(pt_in(true, true, true, true), 2) == "Fait|"
+        assert pt_step(pt_in(false, false, false, true), 2) == "Absent|"
+        let bare = pt_in(true, true, false, true)
+        assert pt_step(bare, 2) == "À faire|"
+        bare.synthesis_configured = false
+        assert pt_step(bare, 2) == "À configurer|Configure la synthèse dans les réglages."
+        let drive = pt_in(true, false, false, true)
+        assert pt_step(drive, 3) == "Désactivé|"
+        drive.local.drive_enabled = true
+        assert pt_step(drive, 3) == "À faire|"
+        drive.local.errors.insert(PT_NAME.clone(), model.StepErrors { send: .Some("refus") })
+        assert pt_step(drive, 3) == "Erreur|refus"
+        drive.busy.sending = .Some(PT_NAME.clone())
+        assert pt_step(drive, 3) == "Envoi|"
+    }
+}
+
+test "the badge is the first true condition" {
+    provide { model.Now.Memory } {
+        let error = pt_in(true, false, false, true)
+        error.busy.recovering = .Some(PT_NAME.clone())
+        error.local.errors.insert(PT_NAME.clone(), model.StepErrors { send: .Some("x") })
+        assert pt_badge(error) == "Erreur"
+        assert pt_badge(pt_in(true, true, true, true)) == "MD"
+        assert pt_badge(pt_in(true, true, false, true)) == "VTT"
+        assert pt_badge(pt_in(true, false, false, true)) == "MP3"
+        assert pt_badge(pt_in(false, false, false, true)) == "Sur le boîtier"
+        assert pt_badge(pt_in(false, false, false, false)) == "Absent"
+    }
+}
+
+priv fn pt_plan(names: Vec<str>) -> model.UnifiedDeletionPlan {
+    model.UnifiedDeletionPlan {
+        mode: .Everywhere, targets: [model.DeletionTarget { name: n.clone(), box: true, phone: true, drive_files: [] } for n in names],
+        blocked_names: [], drive_skipped: false, box_address: .None, folder_uri: .None,
+    }
+}
+
+test "the deletion lines name the one target, count by level and add each warning in order" {
+    let one = pt_plan(["a"])
+    one.labels.insert("a", "Note · 09:30")
+    assert records.unified_deletion_body(one) == [
+        "Enregistrement : Note · 09:30.", "1 enregistrement sera effacé : 1 du boîtier, 1 du téléphone.",
+    ]
+    let all = pt_plan(["a", "b"])
+    all.mode = .FreeSpace
+    all.mp3_lost_names = ["a", "b"]
+    all.drive_skipped = true
+    all.drive_unreadable = true
+    all.phone_unreadable = true
+    all.blocked_names = ["c", "d"]
+    assert records.unified_deletion_body(all) == [
+        "2 enregistrements seront effacés : 2 du boîtier, 2 du téléphone.",
+        "Les copies Drive sont conservées.",
+        "Le MP3 de 2 enregistrements ne sera plus conservé nulle part.",
+        "Drive est désactivé : ses copies ne sont pas touchées.",
+        "Drive illisible : ses copies ne seront pas touchées.",
+        "Dossier du téléphone illisible : ses fichiers ne seront pas touchés.",
+        "Enregistrements occupés : c, d. Attends la fin de leur traitement.",
+    ]
+    all.mp3_lost_names = ["a"]
+    assert records.unified_deletion_body(all)[2] == "Le MP3 ne sera plus conservé nulle part."
+}
+
+test "the duration is the size over 4000, in seconds then rounded minutes" {
+    assert records.duration_seconds(239_999) == 59
+    assert records.format_duration(59) == "59 s"
+    assert records.format_duration(60) == "1 min"
+    assert records.format_duration(89) == "1 min"
+    assert records.format_duration(90) == "2 min"
+}

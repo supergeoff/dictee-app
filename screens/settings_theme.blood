@@ -1,0 +1,13 @@
+/// The appearance section of the settings: three equal segments.
+namespace screens
+
+priv const THEMES: [model.ThemeChoice; 3] = [.Light, .Dark, .System]
+
+fn appearance(mut v: ui.View<screens.Act>, k: screens.Kit, chosen: model.ThemeChoice) {
+    section(mut v, k, "appearance", "Apparence") { mut v =>
+        let names: [str; 3] = ["Clair", "Sombre", "Système"]
+        let selected: u64 = match chosen { .Light => 0, .Dark => 1, .System => 2 }
+        segments(mut v, k, "theme", names, .Some(selected), true,
+            { i => .Ask { msg: .SetTheme { theme: THEMES[i] } } })
+    }
+}

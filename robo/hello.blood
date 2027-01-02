@@ -1,0 +1,26 @@
+/// The first message of the application to its view, read by the page: when it starts, turns and is made again.
+namespace robo
+
+@export("Java_top_supergeoff_dictee_RoboHello_isReadAtStartAfterATurnAndARecreation")
+pub fn hello_read(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            put_property("robo.pages", "oui")?
+            put_property("robo.hellos", "")?
+            let (controller, _) = component("Activity", "MainActivity", "setup")?
+            hellos(1)
+            droid.Java.static_call("org/robolectric/RuntimeEnvironment.setQualifiers(Ljava/lang/String;)V", [.Text { s: "+land" }])?
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.configurationChange()Lorg/robolectric/android/controller/ActivityController;", [])?
+            hellos(2)
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.recreate()Lorg/robolectric/android/controller/ActivityController;", [])?
+            hellos(3)
+            put_property("robo.pages", "")?
+            passed("RoboHello.isReadAtStartAfterATurnAndARecreation")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn hellos(at_least: u64) needs { droid.Java, std.sys.Clock } {
+    until("premier message lu $at_least fois") { => try { hellos_read()?.len() >= at_least } catch { e => droid.died(e) } }
+}

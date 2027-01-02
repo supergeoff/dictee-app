@@ -1,0 +1,173 @@
+/// What the screens show, from the state and the volatile. Pure.
+namespace app
+
+pub struct Sources {
+    pub local: model.LocalState
+    pub live: app.Live = app.Live {}
+    pub phone: app.PhoneSnapshot = app.PhoneSnapshot {}
+    pub drive: Option<model.DriveListing> = .None
+    pub link: model.LinkStatus = .None
+    /// The last reading of the box that the current link published.
+    pub publication: Option<box.Publication> = .None
+    pub system_dark: bool = false
+    pub version: str = ""
+    /// What the flows of the screens show.
+    pub settings: screens.SettingsData = screens.SettingsData {}
+    pub search: Option<screens.BoxSearch> = .None
+    pub send_confirmations: u64 = 0u64
+    pub today: model.Date = model.Date { year: 1970, month: 1, day: 1 }
+}
+
+/// A box entry of unknown type: the engine writes one journal line per name.
+@derive(Eq)
+pub struct UnknownFlag {
+    pub name: str
+    pub flag: i32
+}
+
+pub struct Built {
+    pub model: screens.Model
+    pub unknown_flags: Vec<app.UnknownFlag>
+}
+
+/// Before the state is read: loading, or the failure of the loading.
+pub fn initial_model(error: Option<str>, system_dark: bool, version: str) -> screens.Model {
+    screens.Model { dark: system_dark, initialized: false, initialization_error: error.clone(), version: version.clone() }
+}
+
+priv fn current_transcription(tasks: [model.TranscriptionTask]) -> Option<(str, model.Progress)> {
+    let count: i32 = 0
+    let first: Option<model.TranscriptionTask> = .None
+    for t in tasks {
+        if t.phase.is_terminal() || t.suspended { continue }
+        count += 1
+        let earlier = if first is .Some(f) { t.recording_name < f.recording_name } else { true }
+        if earlier { first = .Some(t.clone()) }
+    }
+    let .Some(task) = first else { return .None }
+    let kind: model.ProgressKind = if task.phase is .Synthesizing { .Synthesis } else { .Transcription }
+    let percent: i32 = if kind == .Synthesis {
+        model.UNKNOWN_PERCENT
+    } else if task.progress is .Some(p) {
+        std.num.max(0, std.num.min(100, (p * 100.0).to_i32()))
+    } else {
+        model.UNKNOWN_PERCENT
+    }
+    .Some((task.recording_name.clone(), model.Progress { kind, index: 1, total: count, percent }))
+}
+
+/// The path after `:` in the id of a tree URI, or the URI itself when it is not one.
+pub fn display_path(tree_uri: str) -> str {
+    let marker = "/tree/"
+    let at = tree_uri.find(marker) ?? tree_uri.len()
+    if !tree_uri.starts_with("content://") || at == tree_uri.len() { return tree_uri.clone() }
+    let rest = tree_uri[at + marker.len()..tree_uri.len()]
+    let end = rest.find("/") ?? rest.len()
+    let id = percent_decoded(rest[0..end])
+    let colon = id.find(":") ?? id.len()
+    if colon == id.len() { id.clone() } else { id[colon + 1..id.len()].clone() }
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+priv fn percent_decoded(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if hex_digit(s.byte(i + 1)) is .Some(high) && hex_digit(s.byte(i + 2)) is .Some(low) {
+                out.push(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn build_model(s: app.Sources) -> app.Built needs { model.Now } {
+    let live = s.live.clone()
+    let projected = box.ui_publication(s.local, s.link, s.publication, s.publication,
+        live.message, live.message_publication)
+    let local = projected.local.clone()
+    let status_address: Option<str> = if projected.fresh && s.publication is .Some(p) {
+        .Some(p.reading.address.clone())
+    } else {
+        .None
+    }
+    let listing: Option<model.DriveListing> = if local.drive_enabled { s.drive.clone() } else { .None }
+    let transcription = current_transcription(local.transcription_tasks.view_of())
+    let transcribing: Option<str> = if transcription is .Some((name, _)) { .Some(name.clone()) } else { .None }
+    let percent: Option<i32> = if transcription is .Some((_, p)) && p.percent != model.UNKNOWN_PERCENT {
+        .Some(p.percent)
+    } else {
+        .None
+    }
+    let busy = model.Busy {
+        recovering: live.recovery_name.clone()
+        recovering_percent: if live.recovery is .Some(p) { p.percent } else { 0 }
+        sending: live.send_name.clone()
+        transcribing
+        transcribing_percent: percent
+    }
+    let unknown: Vec<app.UnknownFlag> = []
+    let recordings = records.merge_recordings(local.box_list.view_of(), s.phone.files.view_of(), listing.clone(),
+        local.errors.clone(), busy.clone(), { name, flag => unknown.push(app.UnknownFlag { name: name.clone(), flag }) })
+    let folder: Option<str> = if local.phone_tree_uri is .Some(uri) { .Some(display_path(uri)) } else { .None }
+    let shown = screens.Model {
+        dark: screens.resolve_dark(local.theme, s.system_dark)
+        local: local.clone()
+        recordings: move recordings
+        link: if local.device_address.is_none() { model.LinkStatus.None } else { s.link }
+        refreshing: live.refreshing || live.connecting_box_lists > 0
+        recovering: live.recovering
+        sending: live.sending
+        recovery: live.recovery
+        send: live.send
+        drive_send_request: live.drive_send_request.clone()
+        deletion_request: live.deletion_request.clone()
+        deleting: live.deleting
+        notice: live.notice.clone()
+        setting_box: live.setting_box
+        box_status_fresh: box.status_fresh(local.device_address, status_address, s.link)
+        transcription: if transcription is .Some((_, p)) { .Some(p) } else { .None }
+        phone_folder: folder
+        phone_folder_ok: s.phone.ok
+        phone_revision: s.phone.revision
+        document_hashes: s.phone.hashes_for(local.phone_tree_uri)
+        drive: move listing
+        busy: move busy
+        message: projected.message.clone()
+        version: s.version.clone()
+        search: s.search.clone()
+        send_confirmations: s.send_confirmations
+        settings: s.settings.clone()
+    }
+    let source = screens.ListSource {
+        recordings: shown.recordings.clone(), local: shown.local.clone(), busy: shown.busy.clone(),
+        drive: shown.drive.clone(), connected: shown.link == .Connected && !shown.recovering,
+        synthesis_configured: synthesis_configured(shown.local.synthesis_settings),
+        provenance: provenances(shown.recordings.view_of(), shown.local, shown.document_hashes),
+        document_hashes: shown.document_hashes.clone(), today: s.today,
+    }
+    shown.rows = screens.list_rows(source)
+    app.Built { model: move shown, unknown_flags: move unknown }
+}
+
+/// The journal line of an unknown flag; a negative flag is an absent one.
+pub fn unknown_flag_line(u: app.UnknownFlag) -> str {
+    let text = if u.flag < 0 {
+        "absent"
+    } else {
+        let low: Vec<u8> = [(u.flag & 255).to_u8()]
+        "${std.enc.hex_str(low)} inconnu"
+    }
+    "${u.name} : indicateur $text, type Note retenu"
+}

@@ -1,0 +1,65 @@
+/// The shared handles that every job works with.
+namespace app
+
+/// The handle of each new work goes here, with its `share` and `release`.
+pub linear struct Core {
+    pub repo: state.Repo
+    pub safety: state.RecoverySafety
+    pub automatic: state.AutomaticProcessing
+    pub publisher: box.Publisher
+    pub admission: box.Admission
+    pub deletion_guard: records.RecoveryDeletionGuard
+    pub refreshes: records.RefreshCoordinator
+    pub gate: records.ForegroundBoxGate
+    pub live: app.LiveCell
+    pub phone_lock: std.sync.Shared<std.sync.Mutex<u64>>
+    pub drive_lock: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+pub fn Core.new(move repo: state.Repo, move live: app.LiveCell) -> app.Core {
+    let safety = state.RecoverySafety.new(repo.share())
+    app.Core {
+        repo
+        safety: move safety
+        automatic: state.AutomaticProcessing.new()
+        publisher: box.Publisher.new()
+        admission: box.Admission.new()
+        deletion_guard: records.RecoveryDeletionGuard.new()
+        refreshes: records.RefreshCoordinator.new()
+        gate: records.ForegroundBoxGate.new()
+        live
+        phone_lock: std.sync.Shared.new_mutex<u64>(0)
+        drive_lock: std.sync.Shared.new_mutex<u64>(0)
+    }
+}
+
+pub fn Core.share(c: app.Core) -> app.Core {
+    app.Core {
+        repo: c.repo.share()
+        safety: c.safety.share()
+        automatic: c.automatic.share()
+        publisher: c.publisher.share()
+        admission: c.admission.share()
+        deletion_guard: c.deletion_guard.share()
+        refreshes: c.refreshes.share()
+        gate: c.gate.share()
+        live: c.live.share()
+        phone_lock: c.phone_lock.share()
+        drive_lock: c.drive_lock.share()
+    }
+}
+
+pub fn Core.release(move c: app.Core) {
+    let app.Core { repo, safety, automatic, publisher, admission, deletion_guard, refreshes, gate, live, phone_lock, drive_lock } = c
+    repo.release()
+    safety.release()
+    automatic.release()
+    publisher.release()
+    admission.release()
+    deletion_guard.release()
+    refreshes.release()
+    gate.release()
+    live.release()
+    std.sync.Shared.release_mutex(move phone_lock)
+    std.sync.Shared.release_mutex(move drive_lock)
+}

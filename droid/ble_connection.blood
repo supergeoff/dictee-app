@@ -1,0 +1,255 @@
+/// One link and one session at a time, shared between tasks. A job holds the gate from [BoxConnection.hold] to
+/// [BoxConnection.done]; the link stays open for the next one.
+namespace droid.ble
+
+/// Saves a reading of the box durably; true when it was accepted.
+pub shareable service ReadingStore {
+    fn save(reading: box.BoxReading) -> bool fails { model.Failed };
+}
+
+priv struct Open {
+    address: str
+    generation: u64
+    wire: std.sync.Shared<std.sync.Mutex<Wire>>
+}
+
+priv struct Slot { open: Option<Open> = .None }
+
+priv fn drop_open(move open: Option<Open>) {
+    if move open is .Some(o) {
+        let Open { wire, .. } = move o
+        std.sync.Shared.release_mutex(move wire)
+    }
+}
+
+priv fn Slot.release(move s: Slot) {
+    let Slot { open } = move s
+    drop_open(move open)
+}
+
+/// `share` it for another task, `release` each one.
+pub linear struct BoxConnection {
+    /// One token inside: held by the job in progress.
+    priv gate: std.sync.Shared<std.sync.Channel<u8>>
+    priv slot: std.sync.Shared<std.sync.Mutex<Slot>>
+    priv cell: std.sync.Shared<std.sync.Mutex<Cell>>
+    priv publisher: box.Publisher
+}
+
+/// The gate held by one job, with the link open.
+pub linear struct Hold {
+    priv wire: std.sync.Shared<std.sync.Mutex<Wire>>
+    pub generation: u64
+}
+
+/// The link for `provide { box.Link.Live(hold.wire()) }`.
+pub fn Hold.wire(h: Hold) -> std.sync.Shared<std.sync.Mutex<Wire>> { h.wire.share() }
+
+pub fn BoxConnection.new(move publisher: box.Publisher) -> BoxConnection {
+    BoxConnection {
+        gate: std.sync.Shared.new(std.sync.Channel<u8>.new(1)),
+        slot: std.sync.Shared.new_mutex<Slot>(Slot {}),
+        cell: std.sync.Shared.new_mutex<Cell>(Cell {}),
+        publisher: move publisher,
+    }
+}
+
+pub fn BoxConnection.share(c: BoxConnection) -> BoxConnection {
+    BoxConnection { gate: c.gate.share(), slot: c.slot.share(), cell: c.cell.share(), publisher: c.publisher.share() }
+}
+
+pub fn BoxConnection.release(move c: BoxConnection) {
+    let BoxConnection { gate, slot, cell, publisher } = c
+    std.sync.Shared.release_with(move gate) { move channel => channel.release() }
+    std.sync.Shared.release_mutex_with(move slot) { move s => s.release() }
+    std.sync.Shared.release_mutex(move cell)
+    publisher.release()
+}
+
+pub fn BoxConnection.status(c: BoxConnection) -> model.LinkStatus {
+    std.sync.Shared.with_mutex(c.cell, { mut s => s.status })
+}
+
+priv fn BoxConnection.set_status(c: BoxConnection, status: model.LinkStatus) needs { model.Bell } {
+    std.sync.Shared.with_mutex(c.cell, { mut s => s.status = status })
+    model.Bell.ring()
+}
+
+priv fn BoxConnection.enter(c: BoxConnection) fails { model.Failed } {
+    let taken = std.sync.Shared.with(c.gate, { g => g.send(1).is_ok() })
+    if !taken { fail model.Failed { why: .Cancelled, message: "" } }
+}
+
+priv fn BoxConnection.leave(c: BoxConnection) {
+    std.sync.Shared.with(c.gate, { g => { let _ = g.try_recv() } })
+}
+
+/// Forgets the current link and closes its GATT, even a cut one. The gate is held.
+priv fn BoxConnection.close_current(c: BoxConnection) needs { Radio, model.Log, model.Bell } {
+    let old = std.sync.Shared.with_mutex(c.slot, { mut s => std.mem.replace(mut s.open, .None) })
+    std.sync.Shared.with_mutex(c.cell, { mut s => s.current = 0 })
+    if old is .Some(open) { c.publisher.close(open.generation) }
+    c.set_status(.Offline)
+    let .Some(open) = move old else { return }
+    let Open { wire, .. } = move open
+    let error = std.sync.Shared.with_mutex(wire, { mut w => w.shut() })
+    std.sync.Shared.release_mutex(move wire)
+    if error is .Some(message) { model.Log.error(.Ble, "fermeture de la liaison : $message") }
+}
+
+/// The open link towards `address`, else a new one: connection, then handshake.
+priv fn BoxConnection.open(c: BoxConnection, address: str) -> Hold
+needs { Radio, ReadingStore, model.Log, model.Now, model.Bell } fails { model.Failed } {
+    let dropped = std.sync.Shared.with_mutex(c.cell, { mut s => s.dropped })
+    let reused: Option<Hold> = std.sync.Shared.with_mutex(c.slot, { mut s =>
+        if s.open is .Some(o) && o.address == address && o.generation != dropped {
+            Option<Hold>.Some(Hold { wire: o.wire.share(), generation: o.generation })
+        } else {
+            .None
+        }
+    })
+    if move reused is .Some(hold) { return hold }
+    c.close_current()
+    c.set_status(.Connecting)
+    let generation = c.publisher.open()
+    let wire = std.sync.Shared.new_mutex<Wire>(Wire {})
+    let watch = Watch.new(c.cell.share(), c.publisher.share(), generation)
+    let opened = try { std.sync.Shared.with_mutex(wire, { mut w => w.open(address, move watch)? }) }
+    if opened is .Err(e) {
+        let _ = std.sync.Shared.with_mutex(wire, { mut w => w.shut() })
+        std.sync.Shared.release_mutex(move wire)
+        c.publisher.close(generation)
+        fail e.clone()
+    }
+    let kept = wire.share()
+    let next = Open { address: address.clone(), generation, wire: move kept }
+    drop_open(std.sync.Shared.with_mutex(c.slot, { mut s => std.mem.replace(mut s.open, .Some(move next)) }))
+    std.sync.Shared.with_mutex(c.cell, { mut s => s.current = generation })
+    let hold = Hold { wire: move wire, generation }
+    let greeted = try {
+        provide { box.Link.Live(hold.wire()) } { box.handshake()? }
+    }
+    match move greeted {
+        .Err(e) => {
+            hold.release()
+            fail e.clone()
+        }
+        .Ok(status) => {
+            let cut = std.sync.Shared.with_mutex(c.cell, { mut s =>
+                let cut = s.dropped == generation
+                if !cut { s.status = .Connected }
+                cut
+            })
+            if cut {
+                hold.release()
+                fail model.Failed { why: .Session, message: "liaison Bluetooth coupée" }
+            }
+            model.Bell.ring()
+            if status is .Some(read) {
+                try {
+                    let _ = c.publisher.publish(generation, box.BoxReading { address: address.clone(), status: read }, { r => ReadingStore.save(r)? })?
+                } catch {
+                    model.Failed { why, message, detail } => {
+                        if why == .Cancelled {
+                            hold.release()
+                            fail model.Failed { why, message: message.clone(), detail: detail.clone() }
+                        }
+                        model.Log.error(.Fs, "enregistrement de l'état du boîtier : $message")
+                    }
+                }
+            }
+            hold
+        }
+    }
+}
+
+pub fn Hold.release(move h: Hold) {
+    let Hold { wire, .. } = h
+    std.sync.Shared.release_mutex(move wire)
+}
+
+/// Waits for the gate, then gives the link towards `address`. A failure closes the link and frees the gate.
+pub fn BoxConnection.hold(c: BoxConnection, address: str) -> Hold
+needs { Radio, ReadingStore, model.Log, model.Now, model.Bell } fails { model.Failed } {
+    c.enter()?
+    match move try c.open(address) {
+        .Ok(hold) => hold
+        .Err(e) => {
+            c.abandon(e)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn BoxConnection.abandon(c: BoxConnection, e: model.Failed) needs { Radio, model.Log, model.Bell } {
+    if e.why != .Cancelled { model.Log.error(.Ble, e.message) }
+    c.close_current()
+    c.leave()
+}
+
+/// Ends a job: its failure closes the link.
+pub fn BoxConnection.done(c: BoxConnection, move hold: Hold, failure: Option<model.Failed>)
+needs { Radio, model.Log, model.Bell } {
+    hold.release()
+    if failure is .Some(e) { c.abandon(e) } else { c.leave() }
+}
+
+pub fn BoxConnection.close(c: BoxConnection) needs { Radio, model.Log, model.Bell } fails { model.Failed } {
+    c.enter()?
+    defer c.leave()
+    c.close_current()
+}
+
+/// For the engine when a connection callback arrives while no job runs: the cut is journaled at once.
+pub fn BoxConnection.notice(c: BoxConnection) needs { Radio, model.Log, model.Bell } {
+    let free = std.sync.Shared.with(c.gate, { g => g.try_send(1).is_ok() })
+    if free {
+        std.sync.Shared.with_mutex(c.slot, { mut s =>
+            if s.open is .Some(o) { std.sync.Shared.with_mutex(o.wire, { mut w => w.pump() }) }
+        })
+        c.leave()
+    }
+    model.Bell.ring()
+}
+
+pub fn BoxConnection.list(c: BoxConnection, address: str) -> Vec<model.Entry>
+needs { Radio, ReadingStore, model.Log, model.Now, model.Bell } fails { model.Failed } {
+    let hold = c.hold(address)?
+    let result = try {
+        provide { box.Link.Live(hold.wire()) } { box.list_records()? }
+    }
+    match move result {
+        .Ok(entries) => {
+            c.done(move hold, .None)
+            entries
+        }
+        .Err(e) => {
+            c.done(move hold, .Some(e.clone()))
+            fail e.clone()
+        }
+    }
+}
+
+/// Writes the setting, reads the state back and publishes it, accepted or refused.
+pub fn BoxConnection.write_setting(c: BoxConnection, address: str, setting: model.BoxSetting) -> (model.BoxSettingResult, box.Publication)
+needs { Radio, ReadingStore, model.Log, model.Now, model.Bell } fails { model.Failed } {
+    let hold = c.hold(address)?
+    let result = try {
+        let written = provide { box.Link.Live(hold.wire()) } { box.write_setting(setting)? }
+        let generation = std.sync.Shared.with_mutex(c.cell, { mut s => s.current })
+        if generation == 0 { fail model.Failed { why: .Session, message: "liaison Bluetooth coupée" } }
+        let reading = box.BoxReading { address: address.clone(), status: written.status }
+        let publication = c.publisher.publish(generation, reading, { r => ReadingStore.save(r)? })?
+        (written, publication)
+    }
+    match move result {
+        .Ok(pair) => {
+            c.done(move hold, .None)
+            pair
+        }
+        .Err(e) => {
+            c.done(move hold, .Some(e.clone()))
+            fail e.clone()
+        }
+    }
+}

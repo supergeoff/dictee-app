@@ -1,0 +1,136 @@
+namespace records
+
+priv const RC_A: str = "20260101120000"
+priv const RC_B: str = "20260101153000"
+
+priv fn rc_mp3() -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xf3]
+    for i in 2..600 { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// A whole transfer of the 600 bytes.
+priv fn rc_transfer() -> Vec<box.Event> {
+    let announce: Vec<u8> = [0, 0, 0, 2, 88]
+    let out: Vec<box.Event> = [box.reply(box.CMD_FILE, announce)]
+    for e in box.file_audio(rc_mp3()) { out.push(e.clone()) }
+    out.push(box.reply(box.CMD_FILE, [2]))
+    out
+}
+
+priv fn rc_entry(name: str, flag: i32 = 0) -> model.Entry { model.Entry { name: name.clone(), size: 600, flag } }
+
+priv fn rc_note(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str) {
+    std.sync.Shared.with_mutex(seen, { mut v => v.push(line.clone()) })
+}
+
+/// Runs a recovery and lists the steps, the lock included.
+priv fn rc_run(entries: [model.Entry], refuse: str, mut steps: Vec<str>) -> Vec<model.RecoveryResult>
+needs { box.Link, model.Log, model.Folder, std.sys.Fs } fails { model.Failed } {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let done = try run_recovery(
+        entries, "folder", "/cache",
+        { name, p => rc_note(seen, "progress $name ${p.label()}") },
+        { _ =>
+            rc_note(seen, "result")
+            Result<(), model.Failed>.Ok(())
+        },
+        { e =>
+            rc_note(seen, "before ${e.name}")
+            if e.name == refuse { Result<(), model.Failed>.Err(model.Failed { why: .Guard, message: "refus" }) } else { .Ok(()) }
+        },
+        { _ =>
+            rc_note(seen, "validate")
+            Result<(), model.Failed>.Ok(())
+        },
+        { block => rc_locked(seen, block) },
+    )
+    for s in std.sync.Shared.with_mutex(seen, { mut v => v.clone() }) { steps.push(s.clone()) }
+    match move done {
+        .Ok(results) => results.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn rc_locked(
+    seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    block: () -> Result<model.RecoveryResult, model.Failed>,
+) -> Result<model.RecoveryResult, model.Failed> {
+    rc_note(seen, "lock")
+    let r = block()
+    rc_note(seen, "unlock")
+    r
+}
+
+test "oldest first, under the lock, into the folder, with the cache emptied" {
+    provide { box.Link.Memory, model.Now.Memory, model.Log.Memory, model.Folder.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cache/old")?
+        std.sys.write_text("/cache/old/x.part", "left")?
+        box.LinkFake.on(box.CMD_FILE, rc_transfer())
+        model.FolderFake.put_private("/cache/$RC_A.mp3", rc_mp3())
+        model.FolderFake.put_private("/cache/$RC_B.mp3", rc_mp3())
+        let steps: Vec<str> = []
+        let results = rc_run([rc_entry(RC_B, 1), rc_entry(RC_A)], "", mut steps)?
+        assert results == [
+            model.RecoveryResult.Ok { name: RC_A, file_name: "Call-$RC_A.mp3", size: 600 },
+            model.RecoveryResult.Ok { name: RC_B, file_name: "Note-$RC_B.mp3", size: 600 },
+        ]
+        assert steps[0..3] == ["lock", "before $RC_A", "progress $RC_A Récupération 1/2 · 0 %"]
+        assert steps[3] == "progress $RC_A Récupération 1/2 · 40 %"
+        let at = 3
+        while steps[at].starts_with("progress") { at += 1 }
+        assert steps[at - 1] == "progress $RC_A Récupération 1/2 · 100 %"
+        assert steps[at..at + 4] == ["validate", "unlock", "result", "lock"]
+        assert model.FolderFake.content("folder", "Call-$RC_A.mp3") == .Some(rc_mp3())
+        assert model.LogFake.lines().contains("FS Call-$RC_A.mp3 écrit dans le dossier du téléphone")
+        assert std.sys.Fs.list("/cache")?.is_empty()
+    }
+}
+
+test "a refusal lets the queue go on, a cut stops it" {
+    provide { box.Link.Memory, model.Now.Memory, model.Log.Memory, model.Folder.Memory, std.sys.MemFs } {
+        box.LinkFake.on(box.CMD_FILE, [box.reply(box.CMD_FILE, [1])])
+        box.LinkFake.on(box.CMD_FILE, [box.cut()])
+        let steps: Vec<str> = []
+        let results = rc_run([rc_entry(RC_A), rc_entry(RC_B), rc_entry("20260102000000")], "", mut steps)?
+        assert results.len() == 2
+        assert results[0] is .Failed { stops_queue, .. } && !stops_queue
+        assert results[1] is .Failed { stops_queue, .. } && stops_queue
+    }
+}
+
+test "a failed write keeps the cause for the journal, stops the queue and empties the cache" {
+    provide { box.Link.Memory, model.Now.Memory, model.Log.Memory, model.Folder.Memory, std.sys.MemFs } {
+        box.LinkFake.on(box.CMD_FILE, rc_transfer())
+        model.FolderFake.fail_next("write", model.Failed { why: .Phone, message: "Dossier inaccessible.", detail: "Dossier inaccessible. (cause : IOException : illisible)" })
+        let steps: Vec<str> = []
+        let results = rc_run([rc_entry(RC_A), rc_entry(RC_B)], "", mut steps)?
+        assert results == [model.RecoveryResult.Failed { name: RC_A, reason: "Dossier inaccessible.", stops_queue: true }]
+        assert model.LogFake.lines().contains("FS erreur : Dossier inaccessible. (cause : IOException : illisible)")
+        assert std.sys.Fs.list("/cache")?.is_empty()
+    }
+}
+
+test "an unknown or missing flag gives a note and a journal line" {
+    provide { box.Link.Memory, model.Now.Memory, model.Log.Memory, model.Folder.Memory, std.sys.MemFs } {
+        box.LinkFake.on(box.CMD_FILE, rc_transfer())
+        model.FolderFake.put_private("/cache/$RC_A.mp3", rc_mp3())
+        model.FolderFake.put_private("/cache/$RC_B.mp3", rc_mp3())
+        let steps: Vec<str> = []
+        let results = rc_run([rc_entry(RC_A, 7), rc_entry(RC_B, -1)], "", mut steps)?
+        assert results[0] is .Ok { file_name, .. } && file_name == "Note-$RC_A.mp3"
+        assert model.LogFake.lines().contains("FS $RC_A : indicateur 07 inconnu, type Note retenu")
+        assert model.LogFake.lines().contains("FS $RC_B : indicateur absent, type Note retenu")
+    }
+}
+
+test "a failure of the preparation is not a result: it interrupts the recovery" {
+    provide { box.Link.Memory, model.Now.Memory, model.Log.Memory, model.Folder.Memory, std.sys.MemFs } {
+        let steps: Vec<str> = []
+        let done = try rc_run([rc_entry(RC_A), rc_entry(RC_B)], RC_A, mut steps)
+        assert done is .Err(e) && e.message == "refus"
+        assert steps == ["lock", "before $RC_A", "unlock"]
+        assert box.LinkFake.written().is_empty()
+    }
+}

@@ -1,0 +1,93 @@
+/// Constants that no other test holds.
+namespace screens
+
+test "each weight binds its own value of the axis, and a style takes the face of its weight" {
+    let bound = bound_fonts()
+    let wanted: [(u8, str, u16); 5] = [(0u8, FONT_ASSET, 400u16), (1u8, FONT_ASSET, 500u16), (2u8, FONT_ASSET, 600u16),
+        (16u8, FONT_ASSET, 700u16), (MONO_FACE, MONO_ASSET, 400u16)]
+    assert bound.len() == 5u64
+    for i in 0..5u64 {
+        let (face, path, weight) = wanted[i]
+        assert bound[i].face == face && bound[i].path == path && bound[i].weight == weight
+    }
+    let k = screens.Kit.new(false)
+    for s in [BODY, CAPTION, CONTROL, TITLE_MODAL] { assert weight_of(bound, k.font(s).face) == .Some(s.weight) }
+}
+
+priv fn weight_of(bound: Vec<screens.Bound>, face: u8) -> Option<u16> { bound.find({ b => b.face == face }).map({ move b => b.weight }) }
+
+test "the first launch keeps 8 dp between its title and its text" {
+    provide { ui.WindowHost } {
+        let s = tall(screens.Model { dark: false })
+        let title = nodes_of(s, "Associe ton enregistreur")[0u64]
+        let text = nodes_of(s, "L'app récupère les enregistrements de ton MECHEN par Bluetooth. Tu n'auras à l'associer qu'une fois.")[0u64]
+        assert near(text.y - (title.y + title.h), 8.0)
+    }
+}
+
+test "a long term of the glossary makes a bubble of 320 dp at most" {
+    provide { ui.WindowHost } {
+        let m = configured()
+        let long = "anticonstitutionnellement ".repeat(12u64)
+        m.local.transcription_settings.glossary = long.clone()
+        let s = screens.Screen.new()
+        started(mut s, 800, 2600)
+        s.show(move m)
+        let _ = frame(mut s, 1_000_000_000u64)
+        click(mut s, "Réglages", 2_000_000_000u64)
+        click(mut s, "Transcription", 3_000_000_000u64)
+        let text = nodes_of(s, long)[0u64]
+        let remove = nodes_of(s, "Retirer $long")[0u64]
+        // The text has 12 dp before it, the remove target ends the bubble.
+        assert near(remove.x + remove.w - (text.x - 12.0), 320.0)
+    }
+}
+
+test "a speaker who talks twice has one pill" {
+    provide { ui.WindowHost } {
+        let view = spoken()
+        view.transcript = .Read { cues: [cue(0, "Un.", "Alix"), cue(1000, "Deux.", "Alix"), cue(2000, "Trois.", "Sacha"),
+            cue(3000, "Quatre.", "Alix")], speakers: [], first_cue_ms: [] }
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Transcription", T)
+        assert nodes_of(s, "Alix ✎").len() == 1u64 && nodes_of(s, "Sacha ✎").len() == 1u64
+    }
+}
+
+test "the boxes found rise to the status bar, under the handle of 48 dp" {
+    provide { ui.WindowHost } {
+        let boxes = [screens.FoundBox { address: "AA:$i", name: "MECHEN $i" } for i in 10..50]
+        let s = tall(searching(screens.BoxSearch { phase: .Done, boxes }))
+        assert near(nodes_of(s, "Recherche du boîtier")[0u64].y, 24.0 + 48.0)
+
+        // Without system bars, the title stands 48 dp from the top.
+        edges_bare(mut s, 2_000_000_000u64)
+        settle(mut s, 3_000_000_000u64)
+        assert near(nodes_of(s, "Recherche du boîtier")[0u64].y, 48.0)
+    }
+}
+
+test "terms and speakers keep 8 dp between neighbours and between lines" {
+    provide { ui.WindowHost } {
+        let m = configured()
+        let (a, b) = ("alpha ".repeat(5u64), "bravo ".repeat(5u64))
+        m.local.transcription_settings.glossary = "$a\n$b"
+        let s = on_page(move m, ["Transcription"])
+        let first = nodes_of(s, "Retirer $a")[0u64]
+        let second = nodes_of(s, "Retirer $b")[0u64]
+        assert near(second.y - (first.y + first.h), 8.0)
+
+        let s = open_sheet(sheet_model(), spoken())
+        press(mut s, "Transcription", T)
+        let one = nodes_of(s, "Alix ✎")[0u64]
+        let two = nodes_of(s, "Speaker 2 ✎")[0u64]
+        assert near(two.x - (one.x + one.w), 8.0)
+    }
+}
+
+/// The phone says that no bar covers the window.
+priv fn edges_bare(mut s: screens.Screen, t: u64) needs { ui.WindowHost } {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..16u64 { data.push_u32_le(0u32) }
+    let _ = s.event(0u64, ui.engine.HostEvent { kind: ui.android.EV_EDGES, mods: 0u32, a: 1000, b: 0, t_ns: t }, data.view_of())
+}

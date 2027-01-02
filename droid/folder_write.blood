@@ -1,0 +1,170 @@
+/// How a file is written into the folder of the phone: provisional copy, then promotion.
+namespace droid
+
+priv const PART: str = ".part"
+priv const OLD: str = ".old"
+priv const PART_MIME: str = "application/octet-stream"
+/// `Document.FLAG_SUPPORTS_RENAME`.
+priv const CAN_RENAME: i32 = 64
+priv const NO_RENAME: str = "Le dossier du téléphone ne permet pas de renommer les fichiers. Choisis un autre dossier dans Réglages."
+
+/// Writes `<name>.part`, which the list ignores. Nothing of the old file is touched yet.
+priv fn prepare_part(folder: str, name: str, content: model.Content) -> str needs { Java } fails { Thrown, model.Failed } {
+    clear_leftovers(folder, name)?
+    let part_name: str = "$name$PART"
+    let made = Java.static_call("$CONTRACT.createDocument(L$RESOLVER;L$URI;Ljava/lang/String;Ljava/lang/String;)L$URI;",
+        [.Obj { o: resolver()? }, .Obj { o: root_uri(folder)? }, .Text { s: PART_MIME.clone() }, .Text { s: part_name.clone() }])?.as_obj()
+    if made.is_null() { fail not_found(part_name) }
+    let part = uri_text(made)?
+    errdefer { undo(.Some(part.clone()), .None, name) }
+    check_rename(part)?
+    copy(content, part)?
+    part
+}
+
+priv fn check_rename(part: str) needs { Java } fails { Thrown, model.Failed } {
+    let rows = query(parse_uri(part)?, ["flags"])?
+    let flags: Option<i32> = if rows.is_null() { .None } else {
+        defer close_quietly(rows)
+        if next(rows, "moveToFirst")? { .Some(int(rows, "$CURSOR.getInt(I)I", [.Int { v: 0 }])?) } else { .None }
+    }
+    let .Some(bits) = flags else { fail not_found(part) }
+    if (bits & CAN_RENAME) == 0 { fail phone(NO_RENAME, .None, .None) }
+}
+
+priv fn copy(content: model.Content, target: str) needs { Java } fails { Thrown, model.Failed } {
+    let out = obj(resolver()?, "$RESOLVER.openOutputStream(L$URI;Ljava/lang/String;)Ljava/io/OutputStream;",
+        [.Obj { o: parse_uri(target)? }, .Text { s: "wt" }])?
+    if out.is_null() { fail not_found(target) }
+    let failed: Option<Thrown> = try {
+        match content {
+            .Bytes { bytes } => unit(out, "java/io/OutputStream.write([B)V", [.Bytes { b: bytes.clone() }])?
+            .Private { path } => {
+                let from = Java.make("java/io/FileInputStream(Ljava/lang/String;)", [.Text { s: path.clone() }])?
+                defer close_input(from)
+                let buffer = byte_array(8192)?
+                loop {
+                    Java.enter()
+                    defer Java.leave()
+                    let n = int(from, "java/io/InputStream.read([B)I", [.Obj { o: buffer }])?
+                    if n < 0 { break }
+                    unit(out, "java/io/OutputStream.write([BII)V", [.Obj { o: buffer }, .Int { v: 0 }, .Int { v: n }])?
+                }
+            }
+        }
+        .None
+    } catch { e => .Some(e.clone()) }
+    if move failed is .Some(e) {
+        try { unit(out, "java/io/OutputStream.close()V", [])? } catch { late => logged(late) }
+        fail e
+    }
+    unit(out, "java/io/OutputStream.close()V", [])?
+}
+priv fn close_input(stream: Obj) needs { Java } {
+    try { unit(stream, "java/io/InputStream.close()V", [])? } catch { e => logged(e) }
+}
+
+/// Handles what an earlier try left: the `.part` goes, and so does the `.old` when the final file is there.
+/// An `.old` alone takes its name back.
+priv fn clear_leftovers(folder: str, name: str) needs { Java } fails { Thrown, model.Failed } {
+    let all = children(folder)?
+    let has_final = false
+    for c in all { if c.name == name { has_final = true } }
+    for c in all {
+        if c.name == "$name$PART" || (has_final && c.name == "$name$OLD") {
+            if !delete_document(document_uri(folder, c.id)?)? { fail cannot_delete(c.name) }
+        }
+    }
+    if has_final { return }
+    for c in all {
+        if c.name != "$name$OLD" { continue }
+        let message: str = "Le dossier du téléphone ne permet pas de rendre son nom à « ${c.name} ». Renomme-le à la main."
+        let renamed: Result<Option<str>, Thrown> = try { .Ok(rename_document(document_uri(folder, c.id)?, name)?) } catch {
+            e => .Err(e.clone())
+        }
+        match renamed {
+            .Ok(.Some(_)) => {}
+            .Ok(.None) => fail phone(message, .None, .None)
+            .Err(e) => fail phone(message, .Some(e.class.clone()), e.message)
+        }
+        break
+    }
+}
+
+priv fn require_absent(folder: str, name: str) needs { Java } fails { Thrown, model.Failed } {
+    if find(folder, name)?.is_some() {
+        fail phone("Le fichier « $name » existe déjà dans le dossier du téléphone.", .None, .None)
+    }
+}
+
+/// The old document becomes `<name>.old`. Nothing when there is none.
+priv fn move_aside(folder: str, name: str) -> Option<str> needs { Java } fails { Thrown, model.Failed } {
+    let .Some(old) = find(folder, name)? else { return .None }
+    let old_name: str = "$name$OLD"
+    let .Some(uri) = rename_document(document_uri(folder, old.id)?, old_name)? else { fail not_found(old_name) }
+    .Some(uri.clone())
+}
+
+/// Gives the old document its name back and deletes the `.part`. Each step is tried, none fails.
+priv fn undo(part: Option<str>, aside: Option<str>, name: str) needs { Java } {
+    if aside is .Some(old) {
+        try { let _ = rename_document(old, name)? } catch { e => logged(e) }
+    }
+    if part is .Some(p) { delete_quietly(.Some(p.clone())) }
+}
+priv fn delete_quietly(uri: Option<str>) needs { Java } {
+    if uri is .Some(u) {
+        try { let _ = delete_document(u)? } catch { e => logged(e) }
+    }
+}
+
+/// Puts the `.part` in place, then makes sure of the name the provider gave it.
+priv fn promote_part(folder: str, name: str, part: str, replace: bool) needs { Java } fails { model.Failed } {
+    let aside: Option<str> = .None
+    let promoted: Option<str> = .None
+    let failed: Option<model.Failed> = try {
+        if !replace { require_absent(folder, name)? }
+        if replace { aside = move_aside(folder, name)? }
+        if !replace { require_absent(folder, name)? }
+        promoted = rename_document(part, name)?
+        if promoted.is_none() { fail not_found(name) }
+        .None
+    } catch {
+        model.Failed { why, message, detail } => .Some(model.Failed { why, message: message.clone(), detail: detail.clone() })
+        Thrown { class, message } => .Some(inaccessible(class, message))
+    }
+    if move failed is .Some(e) {
+        undo(.Some(part.clone()), aside, name)
+        fail e
+    }
+    let .Some(new_uri) = promoted else { return }
+    let read: Result<str, model.Failed> = try { .Ok(display_name(new_uri)?) } catch {
+        model.Failed { why, message, detail } => .Err(model.Failed { why, message: message.clone(), detail: detail.clone() })
+        Thrown { class, message } => .Err(inaccessible(class, message))
+    }
+    match move read {
+        .Err(e) => {
+            delete_quietly(aside)
+            fail e
+        }
+        .Ok(actual) => {
+            if actual != name {
+                undo(.None, aside, name)
+                fail phone("Le dossier du téléphone a nommé le fichier « $actual » au lieu de « $name ».", .None, .None)
+            }
+            delete_quietly(aside)
+        }
+    }
+}
+
+priv fn display_name(uri: str) -> str needs { Java } fails { Thrown, model.Failed } {
+    let rows = query(parse_uri(uri)?, ["_display_name"])?
+    if rows.is_null() { fail not_found(uri) }
+    defer close_quietly(rows)
+    if next(rows, "moveToFirst")? {
+        if column(rows, 0)? is .Some(found) {
+            if !found.is_empty() { return found.clone() }
+        }
+    }
+    fail not_found(uri)
+}

@@ -1,0 +1,18 @@
+/// Text of a disk error, for the journal and the screen.
+namespace model
+
+/// `what` is the file or the operation that failed.
+pub fn io_message(what: str, kind: std.sys.IoKind) -> str {
+    let why: str = match kind {
+        .NotFound => "fichier introuvable"
+        .NotPermitted | .Denied => "accès refusé"
+        .Exists => "le fichier existe déjà"
+        .NotDir => "ce n'est pas un dossier"
+        .IsDir => "c'est un dossier"
+        .Other(28) => "espace insuffisant"
+        .Other(30) => "stockage en lecture seule"
+        .Other(code) => "erreur $code"
+        _ => "erreur d'entrée-sortie"
+    }
+    "$what : $why"
+}

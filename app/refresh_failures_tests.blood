@@ -1,0 +1,75 @@
+/// What a refresh does with the readings that fail: each one keeps its failure, and the two others go on.
+namespace app
+
+priv fn rf_core() -> app.Core
+needs { state.Disk, state.DiskFake, model.FolderFake, CloudFake, BoxFake } {
+    let local = pr_drive(ck_state())
+    local.chosen_folder_id = .Some("F1")
+    local.box_list = []
+    let core = ck_core(local)
+    core.live.with({ mut v => v.drive = .Some(pr_listing()) })
+    model.FolderFake.put("folder", "Call-$CK_A.mp3", ck_mp3())
+    CloudFake.drive_files([model.DriveFile { id: "a", name: "a.vtt", size: 1 }])
+    BoxFake.entries([ck_entry(CK_B)])
+    core
+}
+
+/// Which of the folder, Drive and the box were read.
+priv fn rf_read(core: app.Core) -> (bool, bool, bool) {
+    let (phone, drive) = core.live.with({ mut v => (v.phone.ok && v.phone.files.len() == 1, v.drive is .Some(d) && d.entries.len() == 1) })
+    (phone, drive, core.repo.get().box_list == [ck_entry(CK_B)])
+}
+
+test "a reading that fails, or that Google cancels, stops none of the two others" {
+    for (failing, read, line) in [
+        ("none", (true, true, true), ""),
+        ("phone", (false, true, true), "FS erreur : Dossier du téléphone inaccessible"),
+        ("box", (true, true, false), ""),
+        ("consent fails", (true, false, true), "DRIVE erreur : accord Google : délai dépassé"),
+        ("consent cancelled", (true, false, true), ""),
+        ("list fails", (true, false, true), "DRIVE erreur : lecture du dossier Drive : coupé"),
+        ("list cancelled", (true, false, true), ""),
+    ] {
+        provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        provide { state.Disk.Memory, model.Bell.Memory, model.Folder.Memory, model.Now.Walking, model.Ids.Memory, model.Keys.Memory, FlScript.Memory } {
+        provide { state.Journal.Live("/journal"), box.Link.Memory, BoxHost.Memory, Cloud.Scripted, Phone.Memory, Processing.Memory, net.Http.Memory } {
+            let core = rf_core()
+            match failing {
+                "phone" => PhoneFake.lose_access()
+                "box" => BoxFake.out_of_range(true)
+                "consent fails" => FlScript.say("cloud", "fail")
+                "consent cancelled" => FlScript.say("cloud", "cancel")
+                "list fails" => FlScript.say("list F1", "fail")
+                "list cancelled" => FlScript.say("list F1", "cancel")
+                _ => ()
+            }
+            run_core_job(core, .Refresh)
+            assert rf_read(core) == read
+            let log = pr_log()
+            if line.is_empty() { assert !log.contains("erreur") } else { assert log.contains(line) }
+            assert log.split("erreur").len() == (if line.is_empty() { 1 } else { 2 })
+            assert ck_live(core).message.is_none() && !ck_live(core).refreshing
+            core.release()
+        }
+        }
+        }
+    }
+}
+
+test "what Google cancels ends the action without a message nor a line" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = rf_core()
+        FlScript.say("authorize", "cancel")
+        assert (try authorize_or_ask(core, .EnableDrive)) is .Err(e) && e.why == .Cancelled
+        assert core.live.with({ mut v => v.after_google.is_none() })
+        FlScript.say("email", "cancel")
+        assert (try read_account(core)) is .Err(_)
+        assert !core.live.with({ mut v => v.account_failure_noted })
+        // The account stays: the revocation did not end.
+        FlScript.say("revoke", "cancel")
+        assert (try disconnect_google(core)) is .Err(_)
+        assert core.repo.get().drive_enabled && core.repo.get().drive_account.is_some()
+        assert ck_live(core).message.is_none() && pr_log().is_empty()
+        core.release()
+    }
+}

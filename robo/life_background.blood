@@ -1,0 +1,262 @@
+/// The background life over Robolectric: the periodic jobs, the notifications and the service.
+namespace robo
+
+priv const MANAGER: str = "android/app/NotificationManager"
+priv const NOTIFICATION: str = "android/app/Notification"
+priv const SCHEDULER: str = "android/app/job/JobScheduler"
+priv const JOB_INFO: str = "android/app/job/JobInfo"
+priv const SHADOWS: str = "org/robolectric/Shadows.shadowOf"
+priv const SHADOW_SERVICE: str = "org/robolectric/shadows/ShadowService"
+priv const SHADOW_JOB: str = "org/robolectric/shadows/ShadowJobService"
+
+priv fn pending_jobs() -> Vec<droid.Obj> needs { droid.Java } fails { droid.Thrown } {
+    let jobs = droid.obj(droid.system_service("jobscheduler")?, "$SCHEDULER.getAllPendingJobs()Ljava/util/List;", [])?
+    let found: Vec<droid.Obj> = []
+    for i in 0..droid.int(jobs, "java/util/List.size()I", [])? {
+        found.push(droid.obj(jobs, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: i }])?)
+    }
+    found
+}
+
+fn active_notices() -> Vec<droid.Obj> needs { droid.Java } fails { droid.Thrown } {
+    let array = droid.obj(droid.system_service("notification")?,
+        "$MANAGER.getActiveNotifications()[Landroid/service/notification/StatusBarNotification;", [])?
+    droid.Java.items(array)
+}
+
+fn notice_of(shown: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(shown, "android/service/notification/StatusBarNotification.getNotification()L$NOTIFICATION;", [])?
+}
+
+fn extra(notice: droid.Obj, key: str) -> str needs { droid.Java } fails { droid.Thrown } {
+    let extras = droid.Java.field(notice, "$NOTIFICATION.extras:Landroid/os/Bundle;")?.as_obj()
+    let value = droid.obj(extras, "android/os/BaseBundle.get(Ljava/lang/String;)Ljava/lang/Object;", [.Text { s: key.clone() }])?
+    droid.text(value, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? ""
+}
+
+priv fn flags_of(notice: droid.Obj) -> i32 needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.field(notice, "$NOTIFICATION.flags:I")?.as_int()
+}
+
+priv fn importance(channel: str) -> i32 needs { droid.Java } fails { droid.Thrown } {
+    let found = droid.obj(droid.system_service("notification")?,
+        "$MANAGER.getNotificationChannel(Ljava/lang/String;)Landroid/app/NotificationChannel;", [.Text { s: channel.clone() }])?
+    droid.int(found, "android/app/NotificationChannel.getImportance()I", [])?
+}
+
+fn grant(permission: str) needs { droid.Java } fails { droid.Thrown } {
+    let shadow = droid.Java.static_call("$SHADOWS(Landroid/app/Application;)Lorg/robolectric/shadows/ShadowApplication;",
+        [.Obj { o: droid.Java.app() }])?.as_obj()
+    let names = droid.Java.new_array("java/lang/String", [droid.string(permission)?])?
+    droid.unit(shadow, "org/robolectric/shadows/ShadowApplication.grantPermissions([Ljava/lang/String;)V", [.Obj { o: names }])?
+}
+
+priv fn ended_as(title: str) -> model.ProcessingResultNotice {
+    model.ProcessingResultNotice { task_id: "tache", title: title.clone(), text: "Note — motif" }
+}
+
+@export("Java_top_supergeoff_dictee_RoboBackground_resultIsNotified")
+pub fn background_result(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            // Without the permission of Android 13 nothing is shown, not even the channel.
+            droid.result_notice("tache", "Traitement terminé", "x")?
+            assert active_notices()?.is_empty()
+            grant("android.permission.POST_NOTIFICATIONS")?
+            app.post(engine, .Notice { notice: ended_as("Traitement interrompu") })
+            until("notification") { => try { !active_notices()?.is_empty() } catch { e => droid.died(e) } }
+            app.post(engine, .Notice { notice: ended_as("Traitement terminé") })
+            until("remplacement") { => try {
+                let shown = active_notices()?
+                shown.len() == 1 && extra(notice_of(shown[0])?, "android.title")? == "Traitement terminé"
+            } catch { e => droid.died(e) } }
+            let channel = droid.obj(droid.system_service("notification")?,
+                "$MANAGER.getNotificationChannel(Ljava/lang/String;)Landroid/app/NotificationChannel;", [.Text { s: "processing-results" }])?
+            assert droid.text(droid.obj(channel, "android/app/NotificationChannel.getName()Ljava/lang/CharSequence;", [])?,
+                "java/lang/Object.toString()Ljava/lang/String;", [])? == .Some("Résultats des traitements")
+            let shown = active_notices()?[0]
+            assert droid.text(shown, "android/service/notification/StatusBarNotification.getTag()Ljava/lang/String;", [])? == .Some("tache")
+            assert droid.int(shown, "android/service/notification/StatusBarNotification.getId()I", [])? == 0
+            let notice = notice_of(shown)?
+            assert extra(notice, "android.text")? == "Note — motif"
+            assert extra(notice, "android.bigText")? == "Note — motif"
+            assert droid.text(notice, "$NOTIFICATION.getChannelId()Ljava/lang/String;", [])? == .Some("processing-results")
+            // IMPORTANCE_DEFAULT, FLAG_AUTO_CANCEL, and nothing opens on a touch.
+            assert importance("processing-results")? == 3
+            assert flags_of(notice)? & 16 != 0
+            assert droid.Java.field(notice, "$NOTIFICATION.contentIntent:Landroid/app/PendingIntent;")?.as_obj().is_null()
+            passed("RoboBackground.resultIsNotified")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboBackground_serviceNotification")
+pub fn background_service(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (controller, service) = component("Service", "WorkService", "create")?
+            let seen = droid.Java.static_call("$SHADOWS(Landroid/app/Service;)L$SHADOW_SERVICE;", [.Obj { o: service }])?.as_obj()
+            // FOREGROUND_SERVICE_TYPE_DATA_SYNC alone without the Bluetooth permission.
+            assert droid.int(seen, "$SHADOW_SERVICE.getForegroundServiceType()I", [])? == 1
+            assert droid.int(seen, "$SHADOW_SERVICE.getLastForegroundNotificationId()I", [])? == 1
+            let notice = droid.obj(seen, "$SHADOW_SERVICE.getLastForegroundNotification()L$NOTIFICATION;", [])?
+            assert extra(notice, "android.title")? == "DICTÉE"
+            assert extra(notice, "android.text")? == "Préparation…"
+            assert importance("work")? == 2
+            // FLAG_ONGOING_EVENT and FLAG_ONLY_ALERT_ONCE.
+            assert flags_of(notice)? & 10 == 10
+            let open = droid.Java.field(notice, "$NOTIFICATION.contentIntent:Landroid/app/PendingIntent;")?.as_obj()
+            let shadow = droid.Java.static_call("$SHADOWS(Landroid/app/PendingIntent;)Lorg/robolectric/shadows/ShadowPendingIntent;",
+                [.Obj { o: open }])?.as_obj()
+            assert droid.bool(shadow, "org/robolectric/shadows/ShadowPendingIntent.isImmutable()Z", [])?
+            let intent = droid.obj(shadow, "org/robolectric/shadows/ShadowPendingIntent.getSavedIntent()Landroid/content/Intent;", [])?
+            assert droid.int(intent, "android/content/Intent.getFlags()I", [])? == 0x30000000
+            let target = droid.obj(intent, "android/content/Intent.getComponent()Landroid/content/ComponentName;", [])?
+            assert droid.text(target, "android/content/ComponentName.getClassName()Ljava/lang/String;", [])?
+                == .Some("top.supergeoff.dictee.MainActivity")
+            app.chore(engine, .ServiceText { text: "Envoi 1/2" })
+            until("avancement") { => try {
+                let shown = active_notices()?
+                shown.len() == 1 && extra(notice_of(shown[0])?, "android.text")? == "Envoi 1/2"
+            } catch { e => droid.died(e) } }
+            // Android 15 gives no more time: the service stops at once.
+            droid.unit(service, "android/app/Service.onTimeout(II)V", [.Int { v: 1 }, .Int { v: 1 }])?
+            assert droid.bool(seen, "$SHADOW_SERVICE.isForegroundStopped()Z", [])?
+            assert droid.bool(seen, "$SHADOW_SERVICE.isStoppedBySelf()Z", [])?
+            // Another work may still progress before the destruction: its text brings no notification back.
+            app.chore(engine, .ServiceText { text: "Envoi 2/2" })
+            app.chore(engine, .Toast { message: "après" })
+            until("toast") { => try {
+                droid.Java.static_call("org/robolectric/shadows/ShadowToast.getTextOfLatestToast()Ljava/lang/String;", [])?.as_obj() != droid.NULL
+            } catch { e => droid.died(e) } }
+            for shown in active_notices()? { assert extra(notice_of(shown)?, "android.text")? != "Envoi 2/2" }
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ServiceController.destroy()Lorg/robolectric/android/controller/ServiceController;", [])?
+            passed("RoboBackground.serviceNotification")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboBackground_oneJobPerTask")
+pub fn background_schedule(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+                let class = "top/supergeoff/dictee/ResumeJob"
+                assert droid.job_schedule(class, app.job_number("abc"), "abc")?
+                assert droid.job_schedule(class, app.job_number("abc"), "abc")?
+                let jobs = pending_jobs()?
+                assert jobs.len() == 1
+                assert droid.long(jobs[0], "$JOB_INFO.getIntervalMillis()J", [])? == 900000
+                assert droid.bool(jobs[0], "$JOB_INFO.isPersisted()Z", [])?
+                // NETWORK_TYPE_ANY.
+                assert droid.int(jobs[0], "$JOB_INFO.getNetworkType()I", [])? == 1
+                let extras = droid.obj(jobs[0], "$JOB_INFO.getExtras()Landroid/os/PersistableBundle;", [])?
+                assert droid.text(extras, "android/os/BaseBundle.getString(Ljava/lang/String;)Ljava/lang/String;",
+                    [.Text { s: "localId" }])? == .Some("abc")
+                // What WorkManager had scheduled before the update goes away, ours stays.
+                let old = droid.Java.make("android/content/ComponentName(Ljava/lang/String;Ljava/lang/String;)",
+                    [.Text { s: "top.supergeoff.dictee" }, .Text { s: "androidx.work.impl.background.systemjob.SystemJobService" }])?
+                let builder = droid.Java.make("$JOB_INFO$$Builder(ILandroid/content/ComponentName;)", [.Int { v: 0 }, .Obj { o: old }])?
+                let _ = droid.obj(builder, "$JOB_INFO$$Builder.setMinimumLatency(J)L$JOB_INFO$$Builder;", [.Long { v: 1000 }])?
+                let info = droid.obj(builder, "$JOB_INFO$$Builder.build()L$JOB_INFO;", [])?
+                let _ = droid.int(droid.system_service("jobscheduler")?, "$SCHEDULER.schedule(L$JOB_INFO;)I", [.Obj { o: info }])?
+                assert pending_jobs()?.len() == 2
+                droid.cancel_work_manager_jobs()?
+                assert pending_jobs()?.len() == 1
+                droid.job_cancel(app.job_number("abc"))?
+                assert pending_jobs()?.is_empty()
+            // More tasks than the 150 jobs that Android takes for one app; Robolectric itself sets no such limit.
+            provide { work.Schedule.Live } {
+                for i in 0..151 { work.Schedule.enqueue("tache-$i") catch { e => {
+                    droid.log_error(e.message)
+                    assert false
+                } } }
+            }
+            assert pending_jobs()?.len() >= 100
+            passed("RoboBackground.oneJobPerTask")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn parameters(number: i32, local_id: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let params = droid.Java.static_call("org/robolectric/shadow/api/Shadow.newInstanceOf(Ljava/lang/Class;)Ljava/lang/Object;",
+        [.Obj { o: droid.Java.class("android/app/job/JobParameters")? }])?.as_obj()
+    let extras = droid.Java.make("android/os/PersistableBundle()", [])?
+    droid.unit(extras, "android/os/BaseBundle.putString(Ljava/lang/String;Ljava/lang/String;)V",
+        [.Text { s: "localId" }, .Text { s: local_id.clone() }])?
+    let boxed = droid.Java.static_call("java/lang/Integer.valueOf(I)Ljava/lang/Integer;", [.Int { v: number }])?.as_obj()
+    let set = "org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V"
+    let _ = droid.Java.static_call(set, [.Obj { o: params }, .Text { s: "jobId" }, .Obj { o: boxed }])?
+    let _ = droid.Java.static_call(set, [.Obj { o: params }, .Text { s: "extras" }, .Obj { o: extras }])?
+    params
+}
+
+/// Runs the job of a task, without any activity, and says whether it asked to be run again.
+fn run_of(local_id: str) -> bool needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let (_, service) = component("Service", "ResumeJob", "create")?
+    let params = parameters(app.job_number(local_id), local_id)?
+    assert droid.bool(service, "android/app/job/JobService.onStartJob(Landroid/app/job/JobParameters;)Z", [.Obj { o: params }])?
+    let seen = droid.Java.static_call("$SHADOWS(Landroid/app/job/JobService;)L$SHADOW_JOB;", [.Obj { o: service }])?.as_obj()
+    let kept = droid.Java.keep(seen)
+    until("fin du travail") { => try { droid.bool(kept, "$SHADOW_JOB.getIsJobFinished()Z", [])? } catch { e => droid.died(e) } }
+    droid.bool(kept, "$SHADOW_JOB.getIsRescheduleNeeded()Z", [])?
+}
+
+@export("Java_top_supergeoff_dictee_RoboBackground_jobRunsWithoutActivity")
+pub fn background_job(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            // A task that is not there is tried again, and counted.
+            assert run_of("parti")?
+            assert droid.job_attempts("parti")? == 1
+            droid.keep_job_attempts("parti", 12)?
+            assert !run_of("parti")?
+            assert droid.job_attempts("parti")? == 0
+            // Without a task it fails for good.
+            assert !run_of("")?
+            // It never starts the service.
+            let shadow = droid.Java.static_call("$SHADOWS(Landroid/app/Application;)Lorg/robolectric/shadows/ShadowApplication;",
+                [.Obj { o: droid.Java.app() }])?.as_obj()
+            assert droid.obj(shadow, "org/robolectric/shadows/ShadowApplication.getNextStartedService()Landroid/content/Intent;", [])?.is_null()
+            // Android interrupts a run: it is to be run again.
+            let (_, service) = component("Service", "ResumeJob", "create")?
+            let params = parameters(5, "parti")?
+            assert droid.bool(service, "android/app/job/JobService.onStopJob(Landroid/app/job/JobParameters;)Z", [.Obj { o: params }])?
+            // Unreadable parameters leave the run as WorkManager did: nothing to do, nothing to try again.
+            let extras = droid.obj(params, "android/app/job/JobParameters.getExtras()Landroid/os/PersistableBundle;", [])?
+            let _ = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V",
+                [.Obj { o: extras }, .Text { s: "mMap" }, .MaybeText { s: .None }])?
+            for step in ["Start", "Stop"] {
+                assert !droid.bool(service, "android/app/job/JobService.on${step}Job(Landroid/app/job/JobParameters;)Z", [.Obj { o: params }])?
+            }
+            passed("RoboBackground.jobRunsWithoutActivity")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The manifest keeps the activity through a rotation or a change of theme, and names the app.
+@export("Java_top_supergeoff_dictee_RoboBackground_manifest")
+pub fn background_manifest(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let manager = droid.obj(droid.Java.app(), "android/content/Context.getPackageManager()Landroid/content/pm/PackageManager;", [])?
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            let name = droid.obj(activity, "android/app/Activity.getComponentName()Landroid/content/ComponentName;", [])?
+            let info = droid.obj(manager, "android/content/pm/PackageManager.getActivityInfo(Landroid/content/ComponentName;I)Landroid/content/pm/ActivityInfo;",
+                [.Obj { o: name }, .Int { v: 0 }])?
+            // LOCALE, KEYBOARD, KEYBOARD_HIDDEN, NAVIGATION, ORIENTATION, SCREEN_LAYOUT, UI_MODE, SCREEN_SIZE,
+            // SMALLEST_SCREEN_SIZE, LAYOUT_DIRECTION and FONT_SCALE.
+            let kept = droid.Java.field(info, "android/content/pm/ActivityInfo.configChanges:I")?.as_int()
+            let wanted = 0x4 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x40000000
+            assert kept & wanted == wanted
+            let label = droid.obj(info, "android/content/pm/ComponentInfo.loadLabel(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;",
+                [.Obj { o: manager }])?
+            assert droid.text(label, "java/lang/Object.toString()Ljava/lang/String;", [])? == .Some("DICTÉE")
+            passed("RoboBackground.manifest")?
+        } catch { e => droid.died(e) } }
+    } }
+}

@@ -1,0 +1,33 @@
+/// The search of boxes, and those already connected to the phone.
+namespace droid.ble
+
+pub struct BoxSearch { priv search: Search = Search {} }
+
+/// None when Bluetooth is off, without a scanner or without the permission.
+pub fn BoxSearch.start() -> Option<BoxSearch> needs { Radio } {
+    if Radio.scan_start() { .Some(BoxSearch {}) } else { .None }
+}
+
+/// The next box not yet told, within the delay.
+pub fn BoxSearch.next(mut s: BoxSearch, timeout_ms: i64) -> Option<Found>
+needs { Radio, model.Now } fails { model.Failed } {
+    let deadline = model.Now.nanos() + timeout_ms.to_u64() * 1_000_000
+    loop {
+        let now = model.Now.nanos()
+        if now >= deadline { return .None }
+        match move Radio.scan_wait(((deadline - now + 999_999) / 1_000_000).to_i64()) {
+            .TimedOut => { return .None }
+            .Cancelled => { fail model.Failed { why: .Cancelled, message: "" } }
+            .Got { heard } => {
+                if s.search.take(heard) is .Some(found) { return .Some(found.clone()) }
+            }
+        }
+    }
+}
+
+/// Distinct devices seen, for the diagnosis.
+pub fn BoxSearch.seen_count(s: BoxSearch) -> u64 { s.search.seen_count() }
+
+pub fn BoxSearch.stop(s: BoxSearch) needs { Radio } { Radio.scan_stop() }
+
+pub fn connected_boxes() -> Vec<Found> needs { Radio } { connected_only(Radio.connected()) }

@@ -1,0 +1,37 @@
+/// Takes up each validated processing request, one independently of the others.
+namespace state
+
+pub linear struct AutomaticProcessing {
+    priv running: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+pub fn AutomaticProcessing.new() -> AutomaticProcessing {
+    AutomaticProcessing { running: std.sync.Shared.new_mutex<u64>(0) }
+}
+
+pub fn AutomaticProcessing.share(a: AutomaticProcessing) -> AutomaticProcessing {
+    AutomaticProcessing { running: a.running.share() }
+}
+
+pub fn AutomaticProcessing.release(move a: AutomaticProcessing) {
+    let AutomaticProcessing { running } = a
+    std.sync.Shared.release_mutex(move running)
+}
+
+/// The ids of the requests to take up: every one whose recovery is over, waiting ones included.
+pub fn automatic_pending(s: model.LocalState) -> Vec<str> {
+    [r.id.clone() for r in s.automatic_processing_requests if r.phase != .Recovering]
+}
+
+/// One reconciliation at a time. A request that fails is journalised and the next one goes on.
+pub fn AutomaticProcessing.reconcile(a: AutomaticProcessing, repo: Repo, start: str -> Result<(), model.Failed>)
+needs { model.Log } fails { model.Failed } {
+    std.sync.Shared.with_mutex(a.running, { mut _n =>
+        for id in automatic_pending(repo.get()) {
+            if start(id) is .Err(failure) {
+                if failure.why == .Cancelled { fail failure.clone() }
+                model.Log.error(.App, "Programmation automatique impossible : ${failure.message}")
+            }
+        }
+    })
+}

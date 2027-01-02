@@ -1,0 +1,279 @@
+namespace droid.ble
+
+/// Opens `w` on the fake box; the message of the failure, or an empty text.
+priv fn open_wire(mut w: Wire) -> str needs { Radio, model.Log, model.Now } {
+    let cell = std.sync.Shared.new_mutex<Cell>(Cell {})
+    let publisher = box.Publisher.new()
+    let watch = Watch.new(move cell.share(), move publisher.share(), publisher.open())
+    let message: str = try { w.open(ADDRESS, move watch)?; "" } catch { model.Failed { message, .. } => message.clone() }
+    std.sync.Shared.release_mutex(move cell)
+    publisher.release()
+    message
+}
+
+priv fn has_part(part: str) -> bool needs { model.LogFake } {
+    for line in model.LogFake.lines() {
+        if line.contains(part) { return true }
+    }
+    false
+}
+
+test "opening checks the adapter, connects, asks the MTU, discovers and subscribes in order" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        assert RadioFake.calls() == ["connect", "mtu", "discover", "subscribe 12", "subscribe 13"]
+        assert has_part("connexion à $ADDRESS")
+        assert has_part("MTU 247 (statut 0)")
+        assert has_part("caractéristique $COMMAND_UUID handle 0x000c propriétés 0x10 rôle COMMAND")
+        assert has_part("caractéristique 00001800-0000-1000-8000-00805f9b34fb handle 0x0001 propriétés 0x02 rôle -")
+        assert has_part("notifications activées sur $COMMAND_UUID (handle 0x000c, statut 0)")
+        assert w.writer == .Some(1)
+        let _ = w.shut()
+    }
+}
+
+test "without adapter or with Bluetooth off nothing is connected" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.adapter_is(.Absent)
+        let w = Wire {}
+        assert open_wire(mut w) == "Bluetooth indisponible"
+        RadioFake.adapter_is(.Off)
+        assert open_wire(mut w) == "Bluetooth désactivé"
+        assert RadioFake.calls().is_empty()
+        assert !has_part("connexion")
+    }
+}
+
+test "no GATT, fifteen silent seconds or a disconnection mean an unreachable box" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.refuse("connect")
+        let w = Wire {}
+        assert open_wire(mut w) == "boîtier injoignable"
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.silence("connect")
+        // A connection with an error status is ignored until the delay.
+        RadioFake.later(say(.Connection { status: 133, state: 2 }))
+        let before = model.Now.ms()
+        let w = Wire {}
+        assert open_wire(mut w) == "boîtier injoignable"
+        assert model.Now.ms() - before == 15_000
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.silence("connect")
+        RadioFake.later(drop_link(133))
+        let w = Wire {}
+        assert open_wire(mut w) == "boîtier injoignable"
+        assert has_part("liaison Bluetooth coupée (statut 133)")
+        let _ = w.shut()
+    }
+}
+
+test "a failed MTU request is journaled and changes nothing" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.refuse("mtu")
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        assert has_part("MTU non négocié : demande de MTU impossible")
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.silence("mtu")
+        let before = model.Now.ms()
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        assert model.Now.ms() - before == 5_000
+        assert has_part("MTU non négocié : demande de MTU : pas de réponse")
+        let _ = w.shut()
+    }
+}
+
+test "discovery has ten seconds and a status" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.silence("discover")
+        let before = model.Now.ms()
+        let w = Wire {}
+        assert open_wire(mut w) == "découverte des services : pas de réponse"
+        assert model.Now.ms() - before == 10_000
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.discovery_status(129)
+        let w = Wire {}
+        assert open_wire(mut w) == "découverte des services refusée (129)"
+        let _ = w.shut()
+    }
+}
+
+test "the writer and the command characteristics are both needed" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.table([Characteristic { uuid: COMMAND_UUID.clone(), handle: 12, properties: 0x10 }])
+        let w = Wire {}
+        assert open_wire(mut w) == "caractéristiques du boîtier introuvables"
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.table([
+            Characteristic { uuid: WRITE_UUID.clone(), handle: 11, properties: 0x04 },
+            Characteristic { uuid: AUDIO_UUID.clone(), handle: 13, properties: 0x10 },
+        ])
+        let w = Wire {}
+        assert open_wire(mut w) == "caractéristiques du boîtier introuvables"
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        // The first writer is kept; a receiver without NOTIFY is not activated.
+        RadioFake.table([
+            Characteristic { uuid: WRITE_UUID.clone(), handle: 11, properties: 0x04 },
+            Characteristic { uuid: "other-e8a1", handle: 14, properties: 0x04 },
+            Characteristic { uuid: COMMAND_UUID.clone(), handle: 12, properties: 0x02 },
+        ])
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        assert w.writer == .Some(0)
+        assert RadioFake.calls() == ["connect", "mtu", "discover"]
+        let _ = w.shut()
+    }
+}
+
+test "a missing descriptor is passed over, a refused write is not" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.without_descriptor()
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        assert !has_part("notifications activées")
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.refuse("subscribe 12")
+        let w = Wire {}
+        assert open_wire(mut w) == "activation des notifications de $COMMAND_UUID impossible"
+        let _ = w.shut()
+    }
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        RadioFake.silence("subscribe 13")
+        let w = Wire {}
+        assert open_wire(mut w) == "activation des notifications de $AUDIO_UUID : pas de réponse"
+        let _ = w.shut()
+    }
+}
+
+/// The message of a write of `0x01`.
+priv fn send_one(mut w: Wire) -> str needs { Radio, model.Log, model.Now } {
+    try { w.send(box.device_frame(1, []))?; "" } catch { model.Failed { message, .. } => message.clone() }
+}
+
+test "a frame is written, its callback awaited and its status ignored" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        let w = Wire {}
+        assert send_one(mut w) == "caractéristique d'écriture absente"
+        assert open_wire(mut w) == ""
+        assert send_one(mut w) == ""
+        RadioFake.silence("write 01")
+        RadioFake.later(say(.Written { status: 0 }))
+        // The stale callback is consumed before the new operation starts.
+        assert send_one(mut w) == "écriture d'une commande : pas de réponse"
+        RadioFake.refuse("write 01")
+        assert send_one(mut w) == "écriture d'une commande impossible"
+        let _ = w.shut()
+        assert send_one(mut w) == "liaison fermée"
+    }
+}
+
+test "a cut during an operation names it" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        RadioFake.silence("write 01")
+        RadioFake.later(Later { delay_ms: 100, event: .Some(.Connection { status: 8, state: 0 }) })
+        assert send_one(mut w) == "liaison Bluetooth coupée pendant : écriture d'une commande"
+        assert has_part("liaison Bluetooth coupée (statut 8)")
+        let _ = w.shut()
+    }
+}
+
+priv fn next_of(mut w: Wire, timeout_ms: i64) -> box.Next needs { Radio, model.Log, model.Now } {
+    try { w.receive(timeout_ms)? } catch { model.Failed { .. } => .Closed }
+}
+
+priv fn got(channel: box.Channel, move bytes: Vec<u8>, source: str) -> box.Next {
+    .Got(box.Notification { channel, bytes: move bytes, source: source.clone() })
+}
+
+test "notifications keep their order, unknown ones are dropped, and all come before the cut" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        RadioFake.later(notify(COMMAND_UUID, [1]))
+        RadioFake.later(notify(WRITE_UUID, [9]))
+        RadioFake.later(notify(AUDIO_UUID, [2]))
+        RadioFake.later(drop_link(19))
+        RadioFake.later(notify(COMMAND_UUID, [3]))
+        assert next_of(mut w, 1_000) == got(.Command, [1], "0011203a")
+        assert next_of(mut w, 1_000) == got(.FileAudio, [2], "0011204a")
+        assert next_of(mut w, 1_000) == box.Next.Closed
+        assert next_of(mut w, 1_000) == box.Next.Closed
+        let _ = w.shut()
+    }
+}
+
+test "next waits for its delay, and a cancellation closes the link" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        let before = model.Now.ms()
+        assert next_of(mut w, 700) == box.Next.TimedOut
+        assert model.Now.ms() - before == 700
+        RadioFake.later(Later { delay_ms: 1 })
+        let why: model.Why = try { let _ = w.receive(700)?; .Other } catch { model.Failed { why, .. } => why }
+        assert why == .Cancelled
+        assert RadioFake.calls().contains("close")
+    }
+}
+
+test "closing closes the GATT once and reports the watch" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        RadioFake.close_fails("boum")
+        assert w.shut() == .Some("boum")
+        assert w.shut() == .None
+        let closes: u64 = 0
+        for call in RadioFake.calls() {
+            if call == "close" { closes += 1 }
+        }
+        assert closes == 1
+    }
+}
+
+test "a watch ends its publication and drops the status of the current link only" {
+    let cell = std.sync.Shared.new_mutex<Cell>(Cell { status: .Connected, current: 2 })
+    let publisher = box.Publisher.new()
+    let _ = publisher.open()
+    let old = Watch.new(move cell.share(), move publisher.share(), 1)
+    let now = Watch.new(move cell.share(), move publisher.share(), 2)
+    old.report()
+    assert std.sync.Shared.with_mutex(cell, { mut c => c.status }) == .Connected
+    now.report()
+    now.report()
+    assert std.sync.Shared.with_mutex(cell, { mut c => c.status }) == .Offline
+    old.release()
+    now.release()
+    std.sync.Shared.release_mutex(move cell)
+    publisher.release()
+}
+
+test "a long backlog of notifications is read in order without copying it again each time" {
+    provide { model.Log.Memory, model.Now.Memory, Radio.Memory } {
+        let w = Wire {}
+        assert open_wire(mut w) == ""
+        for i in 0u64..3_000 { w.queue.push(box.Notification { channel: .FileAudio, bytes: Vec.filled(244, (i % 251).to_u8()), source: "0011204a" }) }
+        let before = std.perf.heap_allocs()
+        for i in 0u64..3_000 { assert next_of(mut w, 0) is .Got(n) && n.bytes[243] == (i % 251).to_u8() }
+        assert std.perf.heap_allocs() - before < 60_000
+        let _ = w.shut()
+    }
+}

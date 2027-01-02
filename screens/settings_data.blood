@@ -1,0 +1,77 @@
+/// What the settings pages receive from the engine and what they ask of it.
+namespace screens
+
+@derive(Eq)
+pub struct SettingsData {
+    /// Known folder id to whether it answers; None until the answer [AppState.folderAccess].
+    pub folder_access: Option<Map<str, bool>> = .None
+    /// The end of the last save of the transcription settings.
+    pub transcription_done: Option<screens.TranscriptionDone> = .None
+    /// The end of the last save, test or prompt save of the synthesis settings.
+    pub synthesis_done: Option<screens.SynthesisDone> = .None
+    /// The journal lines of the last eight hours; None until the first read succeeds.
+    pub journal: Option<Vec<model.JournalLine>> = .None
+    pub journal_unreadable: bool = false
+    /// The date of the phone when the journal was opened.
+    pub today: model.Date = model.Date { year: 1970, month: 1, day: 1 }
+}
+
+/// A key being sent to the engine. It derives nothing that could print it.
+@derive(Eq)
+pub struct Secret { pub text: str }
+
+@derive(Eq, Copy)
+pub enum TranscriptionOutcome { Saved, Interrupted, InvalidAddress, Failed }
+
+@derive(Eq, Copy)
+pub struct TranscriptionDone {
+    pub request: u64
+    pub outcome: screens.TranscriptionOutcome
+}
+
+@derive(Eq, Copy)
+pub enum SynthesisOutcome {
+    Done,
+    Interrupted,
+    /// The kind of the client error, a timeout of 30 s being transient; None for another error.
+    Failed { kind: Option<model.SynthesisFailureKind> },
+}
+
+@derive(Eq, Copy)
+pub struct SynthesisDone {
+    pub request: u64
+    pub outcome: screens.SynthesisOutcome
+}
+
+@derive(Eq)
+pub enum SettingsAsk {
+    SetBoxSetting { setting: model.BoxSetting },
+    ChoosePhoneFolder,
+    SetDriveEnabled { on: bool },
+    SetDriveSendFormat { kind: model.FileKind, enabled: bool },
+    DisconnectGoogle,
+    /// The folder page opened: check the known folders, again when they change, until it is left.
+    OpenDriveFolders,
+    LeaveDriveFolders,
+    ChooseFolder { id: str },
+    UseDefaultFolder,
+    ForgetFolder { id: str },
+    CreateFolder { name: str },
+    OpenPicker,
+    SetAutoProcess { enabled: bool },
+    RenameSpeaker { old: str, new: str },
+    RemoveSpeaker { name: str },
+    /// `settings.credential_ref` is None: the engine keeps or replaces the stored one.
+    SaveTranscription { request: u64, settings: model.TranscriptionSettings, secret: screens.Secret },
+    SaveSynthesis { request: u64, base_url: str, model_name: str, secret: screens.Secret },
+    /// With the timeout of 30 s; an empty secret means the stored key.
+    TestSynthesis { request: u64, base_url: str, model_name: str, prompt: str, secret: screens.Secret },
+    SavePrompt { request: u64, prompt: str },
+    /// The journal opened: set `today`, read the lines, again after each write, until it is left.
+    OpenJournal,
+    LeaveJournal,
+    ClearJournal,
+    /// Clipboard labelled "Journal", then the toast "Journal copié" or "Copie impossible".
+    CopyJournal { text: str },
+    ExportJournal,
+}

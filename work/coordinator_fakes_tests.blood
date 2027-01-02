@@ -1,0 +1,117 @@
+/// Scripted servers for the tests of the queue: each call takes the next word of its list.
+namespace work
+
+pub const QUEUE_VTT: str = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v SPEAKER_00>salut\n"
+
+pub shareable service Script {
+    fn say(call: str, word: str);
+    fn take(call: str) -> str;
+    fn record(line: str);
+    fn seen() -> Vec<str>;
+    /// The slow call is in flight.
+    fn reached();
+    fn await_reached() -> bool;
+}
+
+pub struct Lines {
+    said: Map<str, Vec<str>> = Map.new()
+    seen: Vec<str> = []
+}
+
+pub layer Script.Fake: Script {
+    let held: std.sync.Shared<std.sync.Mutex<Lines>> = std.sync.Shared.new_mutex<Lines>(Lines {})
+
+    let flight: std.sync.Shared<std.sync.Latch> = std.sync.Shared.new<std.sync.Latch>(std.sync.Latch.new(1))
+
+    fn reached() {
+        std.sync.Shared.with(flight, { l => l.count_down() })
+    }
+    fn await_reached() -> bool {
+        std.sync.Shared.with(flight, { l => l.wait_timeout(std.time.Duration { ns: 10_000_000_000 }) })
+    }
+    fn say(call: str, word: str) {
+        std.sync.Shared.with_mutex(held, { mut l =>
+            let words = l.said.get_cloned(call) ?? Vec.new()
+            words.push(word.clone())
+            l.said.insert(call.clone(), words)
+        })
+    }
+    fn take(call: str) -> str {
+        std.sync.Shared.with_mutex(held, { mut l =>
+            l.seen.push(call.clone())
+            let words = l.said.get_cloned(call) ?? Vec.new()
+            if words.is_empty() { return "" }
+            let rest: Vec<str> = []
+            for i in 1..words.len() { rest.push(words[i].clone()) }
+            l.said.insert(call.clone(), rest)
+            words[0].clone()
+        })
+    }
+    fn record(line: str) {
+        std.sync.Shared.with_mutex(held, { mut l => l.seen.push(line.clone()) })
+    }
+    fn seen() -> Vec<str> {
+        std.sync.Shared.with_mutex(held, { mut l => l.seen.clone() })
+    }
+}
+
+priv fn refused_with(why: model.Why) -> model.Failed { model.Failed { why, message: "refus" } }
+
+priv fn server(word: str) -> ServerTask fails { model.Failed } {
+    if word == "404" { fail refused_with(.Http { code: 404 }) }
+    if word == "503" { fail refused_with(.Http { code: 503 }) }
+    if word == "network" || word.is_empty() { fail refused_with(.Network) }
+    let status: ServerStatus = if word == "queued" { .Queued } else if word == "cancelled" { .Cancelled } else { .Completed }
+    let output: Option<Vec<u8>> = .None
+    if word == "completed" { output = .Some(std.bytes.of_str(QUEUE_VTT)) }
+    if word == "bad" { output = .Some(std.bytes.of_str("pas un vtt")) }
+    ServerTask { id: "srv-1", status, progress: .None, output }
+}
+
+pub layer Stt.Scripted: Stt needs { Script } {
+    fn submit(task: model.TranscriptionTask) -> SubmitResult fails { model.Failed } {
+        let word = Script.take("submit")
+        if word == "direct" { return SubmitResult.DirectVtt { bytes: std.bytes.of_str(QUEUE_VTT) } }
+        if word == "unsupported" { return SubmitResult.BackgroundUnsupported }
+        SubmitResult.Accepted { task: server(word)? }
+    }
+    fn get(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } { server(Script.take("get"))? }
+    fn cancel(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } { server(Script.take("stop"))? }
+    fn r#test(settings: model.TranscriptionSettings) fails { model.Failed } {}
+}
+
+priv fn llm_word(word: str) fails { model.Failed } {
+    if word == "transient" || word.is_empty() { fail refused_with(.Synthesis { kind: .Transient }) }
+    if word == "credential" { fail refused_with(.Synthesis { kind: .Credential }) }
+    if word == "permanent" { fail refused_with(.Synthesis { kind: .Permanent }) }
+}
+
+pub layer Llm.Scripted: Llm needs { Script, std.tasks.Tasks } {
+    fn complete(context: model.SynthesisContext, vtt: [u8]) -> Vec<u8> fails { model.Failed } {
+        let word = Script.take("complete")
+        if word == "slow" {
+            Script.reached()
+            std.tasks.sleep(std.time.Duration { ns: 20_000_000_000 }) catch {
+                std.tasks.Cancelled { .. } => fail model.Failed { why: .Cancelled, message: "" }
+            }
+        }
+        llm_word(word)?
+        std.bytes.of_str("# md\n")
+    }
+    fn subject(context: model.SynthesisContext, vtt: [u8]) -> Option<str> fails { model.Failed } {
+        let _ = Script.take("subject")
+        .Some("Sujet")
+    }
+    fn r#test(settings: model.SynthesisSettings, secret: str) fails { model.Failed } {}
+}
+
+pub layer Schedule.Scripted: Schedule needs { Script } {
+    fn enqueue(local_id: str) fails { model.Failed } { Script.record("enqueue $local_id") }
+    fn cancel(local_id: str) fails { model.Failed } { Script.record("unschedule $local_id") }
+}
+
+pub layer Told.Scripted: Told needs { Script } {
+    fn files_promoted(folder_uri: str) fails { model.Failed } { Script.record("promoted") }
+    fn result(notice: model.ProcessingResultNotice) { Script.record("result") }
+    fn launch() { Script.record("launch") }
+}

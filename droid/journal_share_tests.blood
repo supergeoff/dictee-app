@@ -1,0 +1,6 @@
+namespace droid
+
+test "the export is named after the day" {
+    assert export_name("2026-12-30") == "dictee-journal-2026-12-30.txt"
+    assert shared_part("/export/${export_name("2026-12-30")}") == .Some("dictee-journal-2026-12-30.txt")
+}

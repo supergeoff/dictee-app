@@ -1,0 +1,113 @@
+namespace records
+
+priv fn dg_busy(guard: RecoveryDeletionGuard, names: [str]) -> Vec<str> fails { model.Failed } {
+    guard.with_deletion(names, { busy => busy.clone() })?
+}
+
+test "processing is refused on a name being deleted, and closing twice is harmless" {
+    let guard = RecoveryDeletionGuard.new()
+    defer guard.release()
+    guard.with_deletion(["a"], { _ =>
+        assert guard.admit_processing(.Some(["a", "b"])).is_none()
+        assert guard.admit_processing(.None).is_none()
+        assert guard.admit_processing(.Some(["b"])).is_some()
+    })?
+    assert dg_busy(guard, ["b", "c"])? == ["b"]
+    let first = guard.admit_processing(.None) ?? 0
+    let second = guard.admit_processing(.Some(["c", "c"])) ?? 0
+    assert dg_busy(guard, ["a", "c"])? == ["c", "a"]
+    guard.close(first)
+    guard.close(first)
+    assert dg_busy(guard, ["a", "c"])? == ["c"]
+    guard.close(second)
+    assert dg_busy(guard, ["a", "c"])?.is_empty()
+}
+
+test "a send is refused on a name being deleted and counted until closed" {
+    let guard = RecoveryDeletionGuard.new()
+    defer guard.release()
+    let send = guard.admit_send(["a"]) ?? 0
+    assert dg_busy(guard, ["a", "b"])? == ["a"]
+    guard.close(send)
+    guard.with_deletion(["a"], { busy =>
+        assert busy.is_empty()
+        assert guard.admit_send(["a"]).is_none()
+        assert guard.admit_send(["b"]).is_some()
+    })?
+}
+
+test "a token is current until a deletion touches its name" {
+    let guard = RecoveryDeletionGuard.new()
+    defer guard.release()
+    let token = guard.capture(["a", "b"]) ?? Map.new()
+    assert guard.is_current(token, "a") && !guard.is_current(token, "c")
+    guard.with_deletion(["a"], { _ =>
+        assert guard.capture(["a"]).is_none()
+        assert guard.capture(["b"]).is_some()
+        assert !guard.is_current(token, "a") && guard.is_current(token, "b")
+    })?
+    assert !guard.is_current(token, "a") && guard.is_current(token, "b")
+    assert (guard.capture(["a"]) ?? Map.new()).get_cloned("a") == .Some(1)
+}
+
+test "one deletion at a time, and a failing one releases the reservation" {
+    let guard = RecoveryDeletionGuard.new()
+    defer guard.release()
+    guard.with_deletion(["a"], { _ =>
+        let second = try dg_busy(guard, ["b"])
+        assert second is .Err(e) && e.message == "Check failed."
+    })?
+    let done = try guard.with_deletion<()>(["a"], { _ => fail model.Failed { why: .Other, message: "boum" } })
+    assert done.is_err()
+    assert guard.admit_send(["a"]).is_some()
+}
+
+// The deletion waits on another thread while the main one asks for admissions.
+priv fn dg_two_threads(guard: RecoveryDeletionGuard) needs { std.tasks.Tasks } {
+    let reserved = std.sync.Atomic.new(0u64)
+    let asked = std.sync.Atomic.new(0u64)
+    let handles = std.sync.Channel<RecoveryDeletionGuard>.new(1)
+    scope {
+        match move handles.send(guard.share()) {
+            .Ok(_) => {}
+            .Err(lost) => match move lost {
+                .Full { item } => item.release()
+                .Closed { item } => item.release()
+            }
+        }
+        let deletion = fork { dg_hold(handles, reserved, asked) }
+        while reserved.load(std.sync.Ordering.SeqCst) == 0 { dg_nap(1_000_000) }
+        let send = guard.admit_send(["a"])
+        let other = guard.admit_send(["b"])
+        asked.store(1, std.sync.Ordering.SeqCst)
+        std.tasks.Task.join_ok(move deletion)
+        assert send.is_none() && other.is_some()
+    }
+    std.sync.Channel.close_drain(move handles, { move g => g.release() })
+}
+
+priv fn dg_hold(handles: std.sync.Channel<RecoveryDeletionGuard>, reserved: std.sync.Atomic<u64>, asked: std.sync.Atomic<u64>)
+needs { std.tasks.Tasks } {
+    let .Ok(guard) = handles.try_recv() else { return }
+    let _done = try {
+        guard.with_deletion<()>(["a"], { _ =>
+            reserved.store(1, std.sync.Ordering.SeqCst)
+            while asked.load(std.sync.Ordering.SeqCst) == 0 { dg_nap(1_000_000) }
+        })?
+    }
+    guard.release()
+}
+
+test "a reservation holds against another thread" {
+    provide { std.tasks.PoolTasks } {
+        let guard = RecoveryDeletionGuard.new()
+        defer guard.release()
+        dg_two_threads(guard)
+        assert guard.admit_send(["a"]).is_some()
+    }
+}
+
+// A real wait: `fiber_sleep` returns at once in a native build.
+priv fn dg_nap(ns: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.Duration { ns })
+}

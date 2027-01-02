@@ -1,0 +1,232 @@
+/// The steps of the journey, against the device named by `DICTEE_SERIAL`.
+namespace tools
+
+priv const APP_ID: str = "top.supergeoff.dictee"
+priv const APP_FILES: str = "/data/data/top.supergeoff.dictee/files"
+priv const PHONE_DIR: str = "/sdcard/Download/Dictee"
+
+/// Why a run stopped.
+pub struct Broken { pub why: str }
+
+priv struct Run {
+    serial: str
+    steps: u64 = 0
+    /// Where each step leaves a picture, when asked to.
+    pictures: str = ""
+}
+
+priv fn adb(r: Run, args: Vec<str>) -> str needs { std.sys.Process } fails { Broken } {
+    let c = std.sys.command("adb")
+    let all: Vec<str> = ["-s", r.serial.clone()]
+    for a in args { all.push(a.clone()) }
+    c.args = all
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError {} => fail Broken { why: "adb ne se lance pas" } }
+    if out.status != .Code(0) { fail Broken { why: "adb ${args[0]} ${args[args.len() - 1]} : ${out.stderr} ${out.stdout}" } }
+    out.stdout
+}
+
+priv fn shell(r: Run, line: str) -> str needs { std.sys.Process } fails { Broken } { adb(r, ["shell", line.clone()])? }
+
+priv fn screen(r: Run) -> Vec<Seen> needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    std.sys.Clock.sleep(std.time.millis(1200))
+    // The previous dump is removed first, so a failed one is never read again.
+    let _ = shell(r, "rm -f /sdcard/dictee-ui.xml; uiautomator dump /sdcard/dictee-ui.xml 2>&1 | grep 'idle state' >> /data/local/tmp/idle.log; true")?
+    seen(shell(r, "cat /sdcard/dictee-ui.xml 2>/dev/null; true")?)
+}
+
+/// The first node that says `label`, waiting for it.
+priv fn find(r: Run, label: str) -> Seen needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for _ in 0..8 {
+        for n in screen(r)? {
+            if n.text == label || n.desc == label { return n.clone() }
+        }
+    }
+    fail Broken { why: "« $label » n'apparaît pas" }
+}
+
+priv fn tap(r: Run, label: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let n = find(r, label)?
+    let _ = shell(r, "input tap ${n.x} ${n.y}")?
+}
+
+priv fn back(r: Run) needs { std.sys.Process } fails { Broken } { let _ = shell(r, "input keyevent BACK")? }
+
+/// Two dumps in a row that say the same. A dump that `uiautomator` did not write says nothing, and proves nothing.
+pub fn still(last: [Seen], next: [Seen]) -> bool {
+    if next.len() == 0 || next.len() != last.len() { return false }
+    for i in 0..next.len() {
+        if next[i] != last[i] { return false }
+    }
+    true
+}
+
+priv fn settled(r: Run) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let last = screen(r)?
+    for _ in 0..5 {
+        let next = screen(r)?
+        if still(last.view_of(), next.view_of()) { return }
+        last = next
+    }
+    fail Broken { why: "l'écran ne se stabilise pas" }
+}
+
+/// A step reached: its page is still, then named, with a picture when asked to.
+priv fn snap(mut r: Run, name: str) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    settled(r)?
+    r.steps += 1
+    if !r.pictures.is_empty() {
+        // Let a transition or a first load end before the picture.
+        std.sys.Clock.sleep(std.time.millis(1500))
+        let _ = shell(r, "screencap -p /sdcard/dictee.png")?
+        let _ = adb(r, ["pull", "/sdcard/dictee.png", "${r.pictures}/${r.steps}.png"])?
+    }
+    std.sys.Stdio.eprintln("étape $name")
+}
+
+/// The effect of a step: `state.json` holds `wanted`.
+priv fn stored(r: Run, wanted: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for _ in 0..10 {
+        if shell(r, "cat $APP_FILES/state.json 2>/dev/null || true")?.contains(wanted) { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail Broken { why: "state.json ne contient pas $wanted" }
+}
+
+priv fn launch(r: Run) needs { std.sys.Process } fails { Broken } {
+    let _ = shell(r, "am start -W -n $APP_ID/.MainActivity")?
+}
+
+/// Whether the listing of the phone folder holds the transcript and the synthesis of `name`.
+pub fn documented(list: str, name: str) -> bool {
+    let vtt = false
+    let md = false
+    for line in list.split("\n") {
+        if line.trim() == "$name.vtt" { vtt = true }
+        if line.trim() == "$name.md" { md = true }
+    }
+    vtt && md
+}
+
+/// Whether the listing holds no file of `name` and still holds `kept`: an empty or unread listing proves nothing.
+pub fn deleted(list: str, name: str, kept: str) -> bool {
+    let other = false
+    for line in list.split("\n") {
+        if line.trim().starts_with("$name.") { return false }
+        if line.trim() == kept { other = true }
+    }
+    other
+}
+
+/// A silent MPEG-1 layer III file of `frames` frames, each of 417 bytes.
+pub fn silent_mp3(frames: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..frames {
+        out.push(0xffu8)
+        out.push(0xfbu8)
+        out.push(0x90u8)
+        out.push(0x00u8)
+        for _ in 0..413 { out.push(0u8) }
+    }
+    out
+}
+
+priv fn reset_device(r: Run, apk: str, night: str) needs { std.sys.Process, std.sys.Fs } fails { Broken } {
+    let _ = adb(r, ["root"])?
+    let _ = adb(r, ["wait-for-device"])?
+    let _ = shell(r, "pm uninstall $APP_ID; rm -rf $PHONE_DIR; settings put system accelerometer_rotation 0; settings put system user_rotation 0; cmd uimode night $night; settings put global auto_time 0; date 011509002027.00")?
+    let _ = adb(r, ["install", apk.clone()])?
+    try { std.sys.Fs.write("build/emulator-silence.mp3", silent_mp3(400))? }
+    catch { std.sys.IoError {} => fail Broken { why: "build/emulator-silence.mp3 ne s'écrit pas" } }
+}
+
+/// Recordings are listed only once a box is associated: an invented one is written into the state.
+priv fn associate(r: Run) needs { std.sys.Process } fails { Broken } {
+    let _ = shell(r, "am force-stop $APP_ID")?
+    for permission in ["BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "POST_NOTIFICATIONS"] {
+        let _ = shell(r, "pm grant $APP_ID android.permission.$permission")?
+    }
+    let edit = "s/\"deviceAddress\": null/\"deviceAddress\": \"02:00:00:00:00:01\"/;s/\"deviceName\": null/\"deviceName\": \"Boitier d essai\"/"
+    let _ = shell(r, "sed '$edit' $APP_FILES/state.json > /data/local/tmp/state.json && cat /data/local/tmp/state.json > $APP_FILES/state.json")?
+}
+
+priv fn settings_pages(mut r: Run) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    tap(r, "Réglages")?
+    snap(mut r, "réglages")?
+    let pages: [str; 5] = ["Boîtier", "Stockage et Google Drive", "Transcription", "Synthèse", "Journal"]
+    for i in 0..pages.len() {
+        tap(r, pages[i])?
+        snap(mut r, "réglages ${pages[i]}")?
+        back(r)?
+    }
+}
+
+priv fn choose_folder(mut r: Run) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    tap(r, "Stockage et Google Drive")?
+    tap(r, "Changer")?
+    tap(r, "CREATE NEW FOLDER")?
+    // The name field drops the first letter when the text comes before the dialog has its focus.
+    std.sys.Clock.sleep(std.time.millis(3000))
+    let _ = shell(r, "input text Dictee")?
+    tap(r, "OK")?
+    tap(r, "USE THIS FOLDER")?
+    tap(r, "ALLOW")?
+    stored(r, "Download%2FDictee")?
+    snap(mut r, "dossier choisi")?
+    back(r)?
+    back(r)?
+}
+
+priv fn journey(mut r: Run) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    launch(r)?
+    snap(mut r, "accueil sans boîtier")?
+    settings_pages(mut r)?
+    choose_folder(mut r)?
+    let names: [str; 2] = ["Note-20260101090000.mp3", "Call-20260102100000.mp3"]
+    for i in 0..names.len() {
+        let _ = adb(r, ["push", "build/emulator-silence.mp3", "$PHONE_DIR/${names[i]}"])?
+    }
+    associate(r)?
+    launch(r)?
+    snap(mut r, "liste")?
+    let _ = shell(r, "settings put system user_rotation 1")?
+    wait_for(r, "Call · 10:00")?
+    snap(mut r, "liste tournée")?
+    let _ = shell(r, "settings put system user_rotation 0")?
+    tap(r, "Réglages")?
+    back(r)?
+    snap(mut r, "retour à la liste")?
+    configure(mut r)?
+    recording(mut r)?
+    interrupted(mut r)?
+}
+
+/// Plays the journey on `apk`; it stops at the first step that does not arrive.
+pub fn emulator(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if args.len() == 1 && args[0] == "servers" {
+        try { start_servers(std.sys.Env.var("DICTEE_SERIAL") ?? "emulator-5842")? }
+        catch { Broken { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 1
+        } }
+        return 0
+    }
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("Usage : blood run tools.main -- emulator <apk>")
+        return 2
+    }
+    let r = Run {
+        serial: std.sys.Env.var("DICTEE_SERIAL") ?? "emulator-5842",
+        pictures: std.sys.Env.var("DICTEE_CAPTURES") ?? "",
+    }
+    try {
+        reset_device(r, args[0], std.sys.Env.var("DICTEE_NUIT") ?? "no")?
+        start_servers(r.serial)?
+        defer stop_servers_quietly()
+        journey(mut r)?
+    } catch { Broken { why } => {
+        std.sys.Stdio.eprintln("Parcours interrompu : $why")
+        return 1
+    } }
+    std.sys.Stdio.eprintln("Parcours réussi.")
+    0
+}

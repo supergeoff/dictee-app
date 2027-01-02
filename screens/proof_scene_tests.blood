@@ -1,0 +1,114 @@
+/// Proofs read from the drawn scene: places and sizes in points.
+namespace screens
+
+fn nodes_of(s: screens.Screen, wanted: str) -> Vec<ui.engine.A11yNode> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    let bytes = s.surface.inner.window.a11y.curr.name_bytes()
+    let out: Vec<ui.engine.A11yNode> = []
+    for n in nodes {
+        let at = n.label_at.to_u64()
+        if bytes[at..at + n.label_len.to_u64()] == std.bytes.of_str(wanted).view_of() { out.push(n) }
+    }
+    out
+}
+
+/// The quads of this size, as (x, y, w, h).
+priv fn boxes(s: screens.Screen, w: f32, h: f32) -> Vec<[f32; 4]> {
+    let quads = s.surface.inner.shell.core.fb.quads
+    let out: Vec<[f32; 4]> = []
+    for i in 0..quads.len() {
+        let r = std.simd.f32x4.to_array(quads[i].rect)
+        if near(r[2u64], w) && near(r[3u64], h) { out.push(r) }
+    }
+    out
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.1 }
+
+priv fn wide(s: screens.Screen) -> Vec<[f32; 4]> {
+    let quads = s.surface.inner.shell.core.fb.quads
+    let out: Vec<[f32; 4]> = []
+    for i in 0..quads.len() {
+        let r = std.simd.f32x4.to_array(quads[i].rect)
+        // The cards are the wide quads with a border.
+        if near(r[2u64], 368.0) && std.simd.f16x4.to_array(quads[i].border)[0u64].to_f32() == 1.0 { out.push(r) }
+    }
+    out
+}
+
+test "days are cards 16 from the sides, 8 under their title and 14 apart, cut by hairlines" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        let cards = wide(s)
+        assert cards.len() == 2u64 && near(cards[0u64][0u64], 16.0) && near(cards[1u64][0u64], 16.0)
+        let first = nodes_of(s, "AUJOURD'HUI")[0u64]
+        let second = nodes_of(s, "JEUDI 8 JANVIER")[0u64]
+        assert near(cards[0u64][1u64] - (first.y + first.h), 8.0)
+        assert near(cards[1u64][1u64] - (second.y + second.h), 8.0)
+        assert near(second.y - (cards[0u64][1u64] + cards[0u64][3u64]), 14.0)
+        // One hairline, between the two lines of today.
+        assert boxes(s, 368.0, 1.0).len() == 1u64
+    }
+}
+
+test "a line holds a 36 point tile 14 from the edge, 12 above and 12 before its texts" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        let card = wide(s)[0u64]
+        let tile = boxes(s, 36.0, 36.0)[0u64]
+        // The border of a card takes no room.
+        assert near(tile[0u64] - card[0u64], 14.0)
+        // The title belongs to the name of the line; its second text stands under it, one line lower.
+        let text = nodes_of(s, "24 min · 5,5 Mo")[0u64]
+        assert near(text.x - (tile[0u64] + 36.0), 12.0)
+        assert near(text.y - card[1u64], 12.0 + screens.Kit.new(false).line_box(ROW_TITLE))
+        // A note has a microphone, a call a handset: two drawings.
+        let note = full()
+        note.recordings = [rec(A, true, model.PhoneFiles {})]
+        let call = full()
+        call.recordings = [rec(A, true, model.PhoneFiles {}, .Call)]
+        let note = opened(with_rows(move note))
+        let call = opened(with_rows(move call))
+        assert note.surface.inner.shell.core.fb.tris.len() + note.surface.inner.shell.core.fb.strokes.len()
+            != call.surface.inner.shell.core.fb.tris.len() + call.surface.inner.shell.core.fb.strokes.len()
+    }
+}
+
+test "the stages are joined by 2 point lines stopping 18 from each centre, green after a done one" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), spoken())
+        let phone = nodes_of(s, "Téléphone : Fait")
+        let column = phone[phone.len() - 1u64]
+        let centre = column.x + column.w / 2.0
+        let strokes = s.surface.inner.shell.core.fb.strokes
+        let after_done = 0u64
+        let plain = 0u64
+        for i in 0..strokes.len() {
+            let from = std.simd.f32x4.to_array(strokes[i].ctrl)
+            let to = std.simd.f32x4.to_array(strokes[i].end_w)
+            if !near(to[2u64], 1.0) { continue }
+            let alpha = std.simd.f16x4.to_array(strokes[i].ink)[3u64].to_f32()
+            // Each half line starts 18 after the centre of a column, or ends 18 before one.
+            let after = from[0u64] - 18.0 - centre
+            let before = to[0u64] + 18.0 - centre
+            let placed = false
+            for k in [0.0f32, 1.0, 2.0, 3.0] { if near(after, k * column.w) || near(before, k * column.w) { placed = true } }
+            assert placed
+            if std.f32.abs(alpha - 0.55) < 0.01 { after_done += 1u64 } else { plain += 1u64 }
+        }
+        // Only the phone is done: the two halves of its segment are green, the four others are not.
+        assert after_done == 2u64 && plain == 4u64
+    }
+}
+
+test "the pages keep clear of the bars the system draws over them" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        let under = nodes_of(s, "Réglages")[0u64]
+        s.shown.around.insets = ui.Insets {}
+        s.shown.around.cutout = ui.Insets {}
+        show(mut s, full(), 3u64 * SEC)
+        assert near(under.y - nodes_of(s, "Réglages")[0u64].y, STATUS_BAR)
+    }
+}

@@ -1,0 +1,153 @@
+/// The APK: classes, libraries, native library, resources.
+namespace tools
+
+priv const KEPT: [str; 14] = [
+    "top.supergeoff.dictee.**",
+    "org.bloodlang.**",
+    "com.google.android.gms.auth.api.identity.Identity",
+    "com.google.android.gms.auth.api.identity.AuthorizationClient",
+    "com.google.android.gms.auth.api.identity.AuthorizationRequest",
+    "com.google.android.gms.auth.api.identity.AuthorizationRequest$$*",
+    "com.google.android.gms.auth.api.identity.AuthorizationResult",
+    "com.google.android.gms.auth.api.identity.ClearTokenRequest*",
+    "com.google.android.gms.auth.api.identity.RevokeAccessRequest*",
+    "com.google.android.gms.common.api.Scope",
+    "com.google.android.gms.common.api.ApiException",
+    "com.google.android.gms.common.api.GoogleApiActivity",
+    "com.google.android.gms.tasks.Task",
+    "com.google.android.gms.tasks.Tasks",
+]
+
+/// Copies the official host of `ui.android`, in C and Java, from the verified package.
+fn vendor() needs { Machine } fails { Failed } {
+    let step = "Copie de l'hôte de ui.android"
+    let (ui, android) = (official("ui")?, official("ui.android")?)
+    let _ = run(step, "rm", ["-rf", "host/vendor"])?
+    let _ = run(step, "mkdir", ["-p", "host/vendor/android", "host/vendor/mac"])?
+    let _ = run(step, "cp", ["-R", "$android/AndroidApp.h", "$android/host", "$android/java", "host/vendor/android/"])?
+    let _ = run(step, "cp", ["$ui/ui_host_abi.h", "$ui/ui_host_abi_gen.h", "$ui/ui_clips.h", "$ui/ui_icons.h", "$ui/ui_ime.h", "host/vendor/"])?
+    let _ = run(step, "cp", ["$ui/mac/ui_types.h", "host/vendor/mac/"])?
+}
+
+/// The folder of an official package, which Blood has verified against the hash of `package.lock`.
+priv fn official(name: str) -> str needs { Machine } fails { Failed } {
+    let step = "Lecture du verrou"
+    let lock = read(step, "package.lock")?
+    let at = lock.find("name: \"$name\"") ?? {
+        complain("$name manque dans package.lock.")
+        fail Failed { step: step.clone() }
+    }
+    let rest = lock[at..]
+    let start = (rest.find("blake3:") ?? 0) + 7
+    "${env("BLOOD_PKG_CACHE", home("/.cache/blood/v1/pkgs"))}/${rest[start..start + 64]}"
+}
+
+/// Writes the generated classes under `dir`.
+pub fn write_classes(dir: str, list: Vec<Class>) needs { Machine } fails { Failed } {
+    for c in list {
+        let path = "$dir/${c.name}.class"
+        let _ = run("Classes", "mkdir", ["-p", path[0..path.rfind("/") ?? 0].clone()])?
+        write("Classes", path, c.bytes().view_of())?
+    }
+}
+
+/// The manifest and the resources, of the app and of its libraries, as an APK without code. The `R` classes of
+/// the libraries are written under `gen`.
+pub fn resources(dir: str, libraries: Vec<Library>, gen: str) needs { Machine } fails { Failed } {
+    let step = "Ressources"
+    // `ui` reads its font from an asset.
+    let _ = run(step, "mkdir", ["-p", "$dir/res/assets/fonts", gen.clone()])?
+    let _ = run(step, "cp", ["app/res/font/figtree_variable.ttf", "app/res/font/jetbrains_mono_regular.ttf", "$dir/res/assets/fonts/"])?
+    let zips: Vec<str> = []
+    let packages: Vec<str> = []
+    for i in 0..libraries.len() {
+        let library = libraries[i]
+        if library.folder.is_empty() || !exists("${library.folder}/res") { continue }
+        let zip = "$dir/res/lib$i.zip"
+        let _ = run(step, build_tool("aapt2"), ["compile", "--dir", "${library.folder}/res", "-o", zip.clone()])?
+        zips.push(zip)
+        packages.push(package_of(read(step, "${library.folder}/AndroidManifest.xml")?))
+    }
+    let _ = run(step, build_tool("aapt2"), ["compile", "--dir", "app/res", "-o", "$dir/res/app.zip"])?
+    zips.push("$dir/res/app.zip")
+    let args: Vec<str> = [
+        "link", "-I", android_jar(), "--manifest", "app/AndroidManifest.xml", "-o", "$dir/base.apk",
+        "--min-sdk-version", "31", "--target-sdk-version", "35", "-0", "ttf", "-A", "$dir/res/assets",
+        "--auto-add-overlay", "--java", gen.clone(),
+    ]
+    if !packages.is_empty() { args.append_move(["--extra-packages", std.text.join(packages, ":")]) }
+    args.append_move(zips)
+    let _ = run(step, build_tool("aapt2"), args)?
+}
+
+pub fn package_of(manifest: str) -> str {
+    let at = manifest.find("package=\"") ?? { return "" }
+    let rest = manifest[at + 9..]
+    rest[0..rest.find("\"") ?? 0].clone()
+}
+
+/// The sources of the host of `ui.android` and the `R` classes, compiled into `classes`.
+pub fn compile_java(gen: str, classes_dir: str, path: str) needs { Machine } fails { Failed } {
+    let step = "Classes de l'hôte"
+    let sources = run(step, "find", ["host/vendor/android/java", gen.clone(), "-name", "*.java"])?
+    let javac: Vec<str> = ["-nowarn", "-Xlint:none", "-cp", path.clone(), "-d", classes_dir.clone()]
+    for s in sources.lines() { javac.push(s.clone()) }
+    let _ = run(step, java("javac"), javac)?
+}
+
+/// What R8 keeps and ignores, besides what each library asks.
+fn rules() -> str {
+    let out = "-dontobfuscate\n-dontoptimize\n-dontwarn **.R$$*\n-dontwarn com.google.errorprone.**\n-dontwarn org.checkerframework.**\n-dontwarn org.jetbrains.annotations.**\n"
+    out.push("-keepclassmembers class * implements android.os.Parcelable { public static final ** CREATOR; }\n")
+    out.push("-keepclassmembers class * extends com.google.android.gms.common.internal.safeparcel.AbstractSafeParcelable { *; }\n")
+    for name in KEPT {
+        let members = if name.ends_with(".**") || name.ends_with("GoogleApiActivity") { "*;" } else { "public *;" }
+        out.push("-keep class $name { $members }\n")
+    }
+    out
+}
+
+/// One DEX from the classes of the app and of the libraries.
+fn shrink(dir: str, libraries: Vec<Library>) needs { Machine } fails { Failed } {
+    let step = "R8"
+    write(step, "$dir/keep.pro", std.bytes.of_str(rules()).view_of())?
+    let args: Vec<str> = [
+        "-cp", build_tool("lib/d8.jar"), "com.android.tools.r8.R8", "--release", "--min-api", "31", "--lib", android_jar(),
+        "--output", "$dir/dex", "--pg-conf", "$dir/keep.pro",
+    ]
+    for library in libraries {
+        if !library.folder.is_empty() && exists("${library.folder}/proguard.txt") {
+            args.append_move(["--pg-conf", "${library.folder}/proguard.txt"])
+        }
+    }
+    args.push("$dir/classes.jar")
+    for library in libraries { if !library.jar.is_empty() { args.push(library.jar.clone()) } }
+    let _ = run(step, java("java"), args)?
+}
+
+/// The APK, without its signature.
+pub fn assemble() needs { Machine } fails { Failed } {
+    vendor()?
+    let dir = "$OUT/apk"
+    let step = "Dossiers"
+    let _ = run(step, "rm", ["-rf", dir.clone()])?
+    let _ = run(step, "mkdir", ["-p", "$dir/classes", "$dir/dex", "$dir/libs", "$dir/lib/arm64-v8a"])?
+    let libraries = unpack("Bibliothèques", fetch("Bibliothèques", LIBS)?, "$dir/libs")?
+
+    resources(dir, libraries, "$dir/gen")?
+    write_classes("$dir/classes", classes())?
+    compile_java("$dir/gen", "$dir/classes", android_jar())?
+    let _ = run("Classes", java("jar"), ["cf", "$dir/classes.jar", "-C", "$dir/classes", "."])?
+    shrink(dir, libraries)?
+
+    let _ = run("Bibliothèque native", "blood", [
+        "build", "host.main", "--emit", "cdylib", "--target", "android-arm64", "-o", "$dir/lib/arm64-v8a/libapp.so",
+    ])?
+    // The archive keeps the hour of each file: a fixed one gives the same APK for the same sources.
+    let _ = run("Assemblage", "sh", ["-c", "touch -t 198101010000 \"$$1\"/dex/*.dex \"$$1/lib/arm64-v8a/libapp.so\"", "sh", dir.clone()])?
+    let _ = run("Assemblage", "sh", ["-c", "cd \"$$1/dex\" && zip -q -X ../base.apk *.dex", "sh", dir.clone()])?
+    // Loaded from the APK itself: neither compressed nor extracted.
+    let _ = run("Assemblage", "zip", ["-q", "-X", "-0", "base.apk", "lib/arm64-v8a/libapp.so"], dir)?
+    let _ = run("Alignement", build_tool("zipalign"), ["-P", "16", "-f", "4", "$dir/base.apk", UNSIGNED])?
+    say("APK non signé : $UNSIGNED")
+}

@@ -1,0 +1,18 @@
+namespace work
+
+test "a task and an answer are strict JSON" {
+    let task = parse_task(std.bytes.of_str("{\"id\":\"job-1\",\"status\":\"queued\",\"progress\":1,\"more\":{}}").view_of())?
+    assert task.id == "job-1" && task.status == .Queued && task.progress == .Some(1.0)
+    for bad in ["[1]", "{\"id\":\"job-1\",}", "{\"id\":\"x}", ""] {
+        assert chat_content(std.bytes.of_str(bad).view_of()) is .None
+    }
+}
+
+test "a server address is a complete one, never the placeholder" {
+    for good in ["http://h/v1", "https://a-b.example.com:8443/v1", "https://[::1]:1/v1", "http://a_b/v1"] {
+        assert server_base_ok(good)
+    }
+    for bad in ["/v1", "https://h/v1/", "https://h:0/v1", "https://-h/v1", "https:///v1", "https://h h/v1"] {
+        assert !server_base_ok(bad)
+    }
+}

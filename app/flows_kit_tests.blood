@@ -1,0 +1,278 @@
+/// The fakes of the flows: the servers, Google, the radio of the search and the whole machine.
+namespace app
+
+const FL_VTT: str = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v SPEAKER_00>salut\n"
+const FL_NAME: str = "20260101120000"
+
+struct FlWords { said: Map<str, Vec<str>> = Map.new(), seen: Vec<str> = [] }
+
+/// What the next calls answer, and what was called.
+shareable service FlScript {
+    fn say(call: str, word: str);
+    fn take(call: str) -> str;
+    fn record(line: str);
+    fn called() -> Vec<str>;
+}
+
+layer FlScript.Memory: FlScript {
+    let held: std.sync.Shared<std.sync.Mutex<FlWords>> = std.sync.Shared.new_mutex<FlWords>(FlWords {})
+
+    fn say(call: str, word: str) {
+        std.sync.Shared.with_mutex(held, { mut l =>
+            let words = l.said.get_cloned(call) ?? Vec.new()
+            words.push(word.clone())
+            l.said.insert(call.clone(), words)
+        })
+    }
+    fn take(call: str) -> str {
+        std.sync.Shared.with_mutex(held, { mut l =>
+            l.seen.push(call.clone())
+            let words = l.said.get_cloned(call) ?? Vec.new()
+            if words.is_empty() { return "" }
+            l.said.insert(call.clone(), [words[i].clone() for i in 1..words.len()])
+            words[0].clone()
+        })
+    }
+    fn record(line: str) { std.sync.Shared.with_mutex(held, { mut l => l.seen.push(line.clone()) }) }
+    fn called() -> Vec<str> { std.sync.Shared.with_mutex(held, { mut l => l.seen.clone() }) }
+}
+
+priv fn fl_server(word: str) -> work.ServerTask fails { model.Failed } {
+    if word.is_empty() { fail model.Failed { why: .Network, message: "réseau" } }
+    if word == "refused" { fail model.Failed { why: .Http { code: 400 }, message: "refus" } }
+    if word == "busy" { fail model.Failed { why: .Http { code: 503 }, message: "occupé" } }
+    let status: work.ServerStatus = if word == "queued" { .Queued } else if word == "cancelled" { .Cancelled } else { .Completed }
+    let output: Option<Vec<u8>> = .None
+    if word == "completed" { output = .Some(std.bytes.of_str(FL_VTT)) }
+    work.ServerTask { id: "srv-1", status, progress: .None, output }
+}
+
+/// A task goes to the server from its own SUBMITTING state, once no other task of its recording is under way.
+priv fn fl_may_submit(task: model.TranscriptionTask) -> bool needs { state.Disk } {
+    let local = state.Disk.load() catch { model.Failed { .. } => return false }
+    local.transcription_tasks.all({ t =>
+        if t.local_id == task.local_id { return t.phase is .Submitting | .CancelRequested }
+        t.recording_name != task.recording_name || t.phase.is_terminal()
+    })
+}
+
+/// Waits for a line of the script, ten seconds at most.
+fn fl_await(line: str) -> bool needs { FlScript, std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    for _ in 0..2_000u64 {
+        if FlScript.called().contains(line) { return true }
+        let _ = never.token().wait_timeout(5_000_000)
+    }
+    false
+}
+
+/// The tasks sent to the server, in order.
+fn fl_submitted() -> Vec<str> needs { FlScript } {
+    [line["submitted ".len()..line.len()].clone() for line in FlScript.called() if line.starts_with("submitted ")]
+}
+
+/// A call whose word is "until <line>" waits for that line.
+priv fn fl_held(word: str) needs { FlScript, std.tasks.Tasks } {
+    if word.starts_with("until ") { let _ = fl_await(word["until ".len()..word.len()].clone()) }
+}
+
+/// "held" answers a VTT once the script says "let go".
+layer work.Stt.Memory: work.Stt needs { FlScript, state.Disk, std.tasks.Tasks } {
+    fn submit(task: model.TranscriptionTask) -> work.SubmitResult fails { model.Failed } {
+        if !fl_may_submit(task) { FlScript.record("misplaced") }
+        FlScript.record("submitted ${task.local_id}")
+        let word = FlScript.take("submit")
+        if word == "held" { let _ = fl_await("let go") }
+        if word == "direct" || word == "held" {
+            FlScript.record("answered ${task.local_id}")
+            return work.SubmitResult.DirectVtt { bytes: std.bytes.of_str(FL_VTT) }
+        }
+        work.SubmitResult.Accepted { task: fl_server(word)? }
+    }
+    fn get(task: model.TranscriptionTask) -> work.ServerTask fails { model.Failed } { fl_server(FlScript.take("get"))? }
+    fn cancel(task: model.TranscriptionTask) -> work.ServerTask fails { model.Failed } { fl_server(FlScript.take("stop"))? }
+    fn r#test(settings: model.TranscriptionSettings) fails { model.Failed } {}
+}
+
+priv fn fl_step(phase: model.TranscriptionPhase) -> u64 {
+    match phase {
+        .Pending => 0
+        .Submitting => 1
+        .UnknownSubmission | .Tracking | .Saving => 2
+        .Synthesizing => 3
+        .CancelRequested => 4
+        .Completed | .Failed | .Cancelled => 5
+    }
+}
+
+/// Watches each write: without a busy server a task never goes back, a finished one never moves, and a task whose
+/// VTT was received is neither unknown nor failed.
+layer state.Disk.Watched: state.Disk needs { state.Disk, FlScript } {
+    fn save(local: model.LocalState) fails { model.Failed } {
+        let before = state.Disk.load()?
+        for t in local.transcription_tasks {
+            for old in before.transcription_tasks {
+                if old.local_id != t.local_id || old.phase == t.phase { continue }
+                if old.phase.is_terminal() || fl_step(t.phase) < fl_step(old.phase) { FlScript.record("went back") }
+            }
+            if t.phase is .UnknownSubmission | .Failed && FlScript.called().contains("answered ${t.local_id}") {
+                FlScript.record("answer lost")
+            }
+        }
+        state.Disk.save(local)?
+    }
+    ..
+}
+
+layer work.Llm.Memory: work.Llm needs { FlScript, std.tasks.Tasks } {
+    fn complete(context: model.SynthesisContext, vtt: [u8]) -> Vec<u8> fails { model.Failed } {
+        fl_held(FlScript.take("complete"))
+        std.bytes.of_str("# md\n")
+    }
+    fn subject(context: model.SynthesisContext, vtt: [u8]) -> Option<str> fails { model.Failed } { .Some("Sujet") }
+    fn r#test(settings: model.SynthesisSettings, secret: str) fails { model.Failed } {
+        if FlScript.take("test") == "refused" {
+            fail model.Failed { why: .Synthesis { kind: .Credential }, message: "clé refusée" }
+        }
+    }
+}
+
+layer work.Schedule.Memory: work.Schedule needs { FlScript } {
+    fn enqueue(local_id: str) fails { model.Failed } { FlScript.record("enqueue") }
+    fn cancel(local_id: str) fails { model.Failed } { FlScript.record("unschedule") }
+}
+
+layer work.Told.Memory: work.Told needs { FlScript, std.tasks.Tasks } {
+    fn files_promoted(folder_uri: str) fails { model.Failed } { fl_held(FlScript.take("promoted")) }
+    fn result(notice: model.ProcessingResultNotice) { FlScript.record("result") }
+    fn launch() { FlScript.record("launch") }
+}
+
+/// Google as the words of the script tell: "consent" asks the screen, "fail" refuses.
+layer app.Google.Memory: app.Google needs { FlScript } {
+    fn token(account: Option<str>) -> str fails { model.Failed } {
+        FlScript.record("token ${account ?? "courant"}")
+        "jeton"
+    }
+    fn clear(account: Option<str>, token: str) fails { model.Failed } {}
+    fn authorize_or_ask() -> bool fails { model.Failed } {
+        let word = FlScript.take("authorize")
+        if word == "cancel" { fail model.Failed { why: .Cancelled, message: "" } }
+        if word == "silent" { fail model.Failed { why: .Other, message: droid.SILENT.clone() } }
+        if word == "fail" { fail model.Failed { why: .Drive { code: 401 }, message: "refus" } }
+        word != "consent"
+    }
+    fn open_picker() -> bool fails { model.Failed } { false }
+    fn revoke(account: str) fails { model.Failed } {
+        if FlScript.take("revoke") == "cancel" { fail model.Failed { why: .Cancelled, message: "" } }
+    }
+}
+
+layer app.Scanner.Memory: app.Scanner needs { FlScript } {
+    fn start() -> bool { FlScript.take("scan") != "off" }
+    fn next(timeout_ms: i64) -> Option<screens.FoundBox> fails { model.Failed } {
+        let word = FlScript.take("found")
+        if word == "stop" { fail model.Failed { why: .Other, message: "fin" } }
+        if word.is_empty() { .None } else { .Some(screens.FoundBox { name: word, address: "AA:BB:CC:00:11:33" }) }
+    }
+    fn stop() { FlScript.record("scan stopped") }
+    fn connected() -> Vec<str> { ["Boîtier occupé"] }
+}
+
+layer app.Screenless.Memory: app.Screenless needs { FlScript } {
+    fn copy(text: str) { FlScript.record("copy $text") }
+    fn share(date: str, body: str) fails { model.Failed } { FlScript.record("share") }
+    fn share_failed(reason: str) { FlScript.record("share failed $reason") }
+}
+
+/// An associated box, a folder with one MP3, and both services set up.
+fn fl_state() -> model.LocalState needs { model.Keys, model.FolderFake } {
+    model.FolderFake.put("folder", "Call-$FL_NAME.mp3", ck_mp3())
+    let state = ck_state()
+    state.box_list = [ck_entry(FL_NAME)]
+    try {
+        state.transcription_settings = model.TranscriptionSettings {
+            base_url: "https://stt.invalid/v1", credential_ref: .Some(model.Keys.save(.Transcription, "t")?),
+        }
+        state.synthesis_settings = model.SynthesisSettings {
+            base_url: "https://llm.invalid/v1", model: "m", credential_ref: .Some(model.Keys.save(.Synthesis, "s")?),
+        }
+    } catch { _ => { assert false } }
+    state
+}
+
+/// A job and those that it leaves to be run after it.
+fn fl_job(core: app.Core, flows: app.Flows, job: app.FlowJob) needs { FlowMachine } {
+    for next in run_flow_job(core, flows, job) { if next is .Flow { job } { fl_job(core, flows, job.clone()) } }
+}
+
+/// The follower as the queue asks for it, in the foreground.
+fn fl_follow(core: app.Core, flows: app.Flows) needs { FlowMachine } {
+    request_following(core)
+    fl_job(core, flows, .Follow)
+}
+
+fn fl_byhand() -> app.FlowJob {
+    .Transcribe { names: .Some([FL_NAME.clone()]), request: .Missing, announce: false, resume: false }
+}
+
+fn fl_count(word: str) -> u64 needs { FlScript } {
+    let n: u64 = 0
+    for line in FlScript.called() { if line == word { n += 1 } }
+    n
+}
+
+/// A clock that walks: each reading of the duration clock moves it a second on, so that the waits end.
+layer model.Now.Walking: model.Now, model.NowFake {
+    let hands: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0)
+
+    fn ms() -> i64 { std.sync.Shared.with_mutex(hands, { mut h => h }) }
+    fn nanos() -> u64 {
+        std.sync.Shared.with_mutex(hands, { mut h =>
+            h += 1_000
+            h.to_u64() * 1_000_000
+        })
+    }
+    fn local(ms: i64) -> model.DateTime { model.DateTime.from_ms(ms) }
+    fn advance(ms: i64) { std.sync.Shared.with_mutex(hands, { mut h => h += ms }) }
+    fn set_offset(ms: i64) {}
+}
+
+priv fn fl_drop_repo(move repo: std.sync.Shared<std.sync.Mutex<state.Repo>>) {
+    std.sync.Shared.release_mutex_with(move repo) { move r => r.release() }
+}
+
+priv fn fl_switch(repo: std.sync.Shared<std.sync.Mutex<state.Repo>>) needs { state.Disk, state.Alerts, model.Bell } {
+    std.sync.Shared.with_mutex(repo, { mut r => let _ = r.update({ mut s => s.drive_account = .Some("other@example.invalid") }) })
+}
+
+/// Google where another account is connected while the token of the send is asked.
+layer app.Google.Switching(move repo: std.sync.Shared<std.sync.Mutex<state.Repo>>): app.Google
+    needs { state.Disk, state.Alerts, model.Bell } {
+    defer fl_drop_repo(move repo)
+
+    fn token(account: Option<str>) -> str fails { model.Failed } {
+        fl_switch(repo)
+        "jeton"
+    }
+    fn clear(account: Option<str>, token: str) fails { model.Failed } {}
+    fn authorize_or_ask() -> bool fails { model.Failed } { true }
+    fn open_picker() -> bool fails { model.Failed } { false }
+    fn revoke(account: str) fails { model.Failed } {}
+}
+
+fn fl_reply(body: str, location: str = "") needs { net.HttpFake } {
+    let headers: Vec<net.Header> = []
+    if !location.is_empty() { headers.push(net.Header { name: "location", value: location.clone() }) }
+    net.HttpFake.answer(net.Response { code: 200, headers, body: std.bytes.of_str(body) })
+}
+
+/// The whole machine of a flow, but Drive and Google, which each test chooses.
+layer FlBase = {
+    std.tasks.PoolTasks, std.sys.MemFs, state.Disk.Memory, model.Bell.Memory, model.Folder.Memory, model.Now.Walking,
+    model.Ids.Memory, model.Keys.Memory, FlScript.Memory, box.Link.Memory, BoxHost.Memory,
+    Phone.Memory, Processing.Memory, net.Http.Memory, work.Stt.Memory, work.Llm.Memory, work.Schedule.Memory,
+    work.Told.Memory, app.Scanner.Memory, app.Screenless.Memory
+}
+layer FlApp = { FlBase, Cloud.Memory, app.Google.Memory }

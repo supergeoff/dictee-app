@@ -1,0 +1,173 @@
+namespace work
+
+priv const NAME: str = "20261111090000"
+
+priv fn configured_llm() -> model.SynthesisSettings {
+    model.SynthesisSettings { base_url: "https://llm.invalid/v1", model: "m", credential_ref: .Some("s") }
+}
+
+priv fn md_tasks() -> Vec<model.TranscriptionTask> needs { model.Folder, model.Ids } fails { model.Failed } {
+    prepare_tasks("f", model.TranscriptionSettings {}, Map.new(), .None, configured_llm(), .Missing, [])?
+}
+
+test "the frozen metadata are the type, the date of the name and the rounded duration" {
+    let sizes: Vec<u64> = [0, 8_000, 240_000, 360_000]
+    let shown: Vec<str> = ["Non disponible", "2 s", "1 min", "2 min"]
+    for i in 0..sizes.len() {
+        provide { model.Folder.Memory, model.Ids.Memory } {
+            let audio: Vec<u8> = []
+            for _ in 0..sizes[i] { audio.push(0) }
+            model.FolderFake.put("f", "Call-$NAME.mp3", audio)
+            model.FolderFake.put("f", "Call-$NAME.vtt", std.bytes.of_str(QUEUE_VTT))
+            let tasks = md_tasks()?
+            let found = false
+            if tasks[0].synthesis is .Some(w) {
+                if w.context is .Some(c) {
+                    found = true
+                    assert c.metadata.r#type == model.RecordType.Call.label()
+                    assert c.metadata.date == "11/11/2026 09:00"
+                    assert c.metadata.duree == shown[i]
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "a lone MD freezes the prompt and the VTT digest, an unreadable VTT fails the batch" {
+    provide { model.Folder.Memory, model.Ids.Memory } {
+        model.FolderFake.put("f", "Note-$NAME.mp3", std.bytes.of_str("abc"))
+        model.FolderFake.put("f", "Note-$NAME.vtt", std.bytes.of_str(QUEUE_VTT))
+        let tasks = md_tasks()?
+        let frozen = false
+        if tasks[0].synthesis is .Some(w) {
+            if w.context is .Some(c) {
+                frozen = c.system_prompt.is_some() && c.vtt_sha256 == .Some(model.sha256_hex(std.bytes.of_str(QUEUE_VTT)))
+            }
+        }
+        assert frozen
+        model.FolderFake.fail_next("open", model.Failed { why: .Phone, message: "illisible" })
+        assert (try md_tasks()).is_err()
+    }
+}
+
+/// A configured phone with one MP3, a key reference and the queue over them.
+priv fn inventory_queue(dir: str) -> (Coordinator, state.RecoverySafety, str)
+needs { state.Disk, state.Alerts, model.Bell, model.Keys, model.FolderFake, std.sys.Fs } fails { model.Failed } {
+    model.FolderFake.put("f", "Note-$NAME.mp3", std.bytes.of_str("audio"))
+    let stt_key = model.Keys.save(.Transcription, "t")?
+    let llm_key = model.Keys.save(.Synthesis, "s")?
+    let repo = state.Repo.open()
+    let _ = repo.update({ mut s =>
+        s.phone_tree_uri = .Some("f")
+        s.transcription_settings = model.TranscriptionSettings { base_url: "https://stt.invalid/v1", credential_ref: .Some(stt_key.clone()) }
+        s.synthesis_settings = model.SynthesisSettings { base_url: "https://llm.invalid/v1", model: "m", credential_ref: .Some(llm_key.clone()) }
+    })
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let safety = state.RecoverySafety.new(repo.share())
+    let held = safety.share()
+    (Coordinator.new(repo, safety, dir), held, stt_key)
+}
+
+priv fn first_task() -> model.TranscriptionTask needs { state.DiskFake } {
+    state.DiskFake.stored().transcription_tasks[0].clone()
+}
+
+test "an unreadable key suspends the task before any call, and is told" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let (c, safety, key) = inventory_queue("/tmp/blood-work-inventory-1")?
+        defer c.release()
+        defer safety.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        model.Keys.remove(.Transcription, key)?
+        assert c.run_bounded(id)? == .Suspended
+        assert first_task().suspended && first_task().suspension_reason == .Some(KEY_SUSPENSION.clone())
+        assert !Script.seen().contains("submit") && Script.seen().contains("result")
+    }
+    }
+    }
+}
+
+test "a server without background work fails the task" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let (c, safety, _key) = inventory_queue("/tmp/blood-work-inventory-2")?
+        defer c.release()
+        defer safety.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "unsupported")
+        assert c.run_bounded(id)? == .Failed
+        assert first_task().phase == .Failed
+        assert first_task().error == .Some("Le serveur ne prend pas en charge les tâches en arrière-plan.")
+    }
+    }
+    }
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.Duration { ns: ms * 1_000_000 })
+}
+
+test "a request waiting more than two seconds for a transfer says so" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let (c, safety, _key) = inventory_queue("/tmp/blood-work-inventory-3")?
+        defer c.release()
+        defer safety.release()
+        std.tasks.par_for([0u64, 1], { role =>
+            if role == 0 {
+                let _ = try safety.with_transfer_lock({ =>
+                    Script.reached()
+                    pause(500)
+                    model.NowFake.advance(3_000)
+                })
+            } else if Script.await_reached() {
+                let _ = try c.start(.None, .RedoMd, false)
+            }
+        })
+        assert model.LogFake.lines().contains("LLM en attente d'un transfert en cours")
+    }
+    }
+    }
+}
+
+/// Keeps the caller inside its report of a promoted file, a second long.
+priv layer Told.Held: Told needs { Script, std.tasks.Tasks } {
+    fn files_promoted(folder_uri: str) fails { model.Failed } {
+        Script.reached()
+        pause(1_000)
+    }
+    fn result(notice: model.ProcessingResultNotice) {}
+    fn launch() {}
+}
+
+test "a request waiting more than two seconds for the queue says so" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Held } {
+        let (c, safety, _key) = inventory_queue("/tmp/blood-work-inventory-4")?
+        defer c.release()
+        defer safety.release()
+        model.FolderFake.put("f", "Note-$NAME.vtt", std.bytes.of_str(QUEUE_VTT))
+        let renames: Vec<SpeakerRename> = [SpeakerRename { label: speaker_labels(std.bytes.of_str(QUEUE_VTT).view_of())?[0].clone(), to: "Alice" }]
+        std.tasks.par_for([0u64, 1, 2], { role =>
+            if role == 0 {
+                let _ = try c.rename_speakers(NAME, "f", "Note-$NAME.vtt", renames.view_of())
+            } else if role == 1 {
+                if Script.await_reached() {
+                    let _ = try c.start(.None, .Missing, false)
+                }
+            } else {
+                pause(300)
+                model.NowFake.advance(3_000)
+            }
+        })
+        assert model.LogFake.lines().contains("STT en attente d'une transcription en cours")
+    }
+    }
+    }
+}

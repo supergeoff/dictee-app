@@ -1,0 +1,7 @@
+/// state.json, its repository and the journal.
+Package {
+    name: "state"
+    deps: [
+        Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
+    ]
+}

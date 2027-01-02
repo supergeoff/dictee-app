@@ -1,0 +1,32 @@
+/// Types that only the rules of recordings and deletions use.
+namespace records
+
+@derive(std.Json, Eq, Copy)
+pub enum SwipeProcessing { Recover, Transcribe, Done, Busy }
+
+/// The plan cut down to what is still valid, and the levels taken out ("name : level").
+@derive(std.Json, Eq)
+pub struct RevalidatedDeletion {
+    pub plan: model.UnifiedDeletionPlan
+    pub dropped: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct UnifiedDeletionOutcome {
+    pub failures: Vec<str>
+}
+
+/// The phone folder as it is when a deletion starts.
+@derive(std.Json, Eq)
+pub struct DeletionSnapshot {
+    pub folder: Option<str>
+    pub recordings: Vec<model.Recording>
+    pub protected_names: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub enum DeletionOutcome {
+    FolderChanged
+    Blocked { names: Vec<str> }
+    Completed { result: model.PhoneDeletionResult, read_error: Option<str> }
+}

@@ -1,0 +1,59 @@
+/// One variant for each background work of the start, the refresh, the box, the recovery and the deletion.
+namespace app
+
+@derive(Eq)
+pub enum CoreJob {
+    /// The reconciliation of the start and of each return to the foreground.
+    Reconcile
+    Refresh
+    RefreshInForeground
+    RefreshAfterRetry
+    CloseIfBackground
+    ConnectBox
+    /// `started` says whether the refresh slot was taken.
+    Associate { name: str, address: str, started: bool }
+    SetBoxSetting { setting: model.BoxSetting }
+    CloseForSearch
+    Recover { names: Option<Vec<str>>, process_after: bool }
+    ConfirmDeletion { plan: model.UnifiedDeletionPlan }
+    KeepPhoneFolder { uri: str, resume: Option<app.Resume> }
+    /// Files of the queue were promoted into this folder.
+    Promoted { folder: str }
+}
+
+pub bundle CoreMachine = {
+    state.Disk, state.Alerts, model.Bell, model.Log, model.Folder, model.Now, model.Ids, box.Link, app.BoxHost,
+    app.Cloud, app.Phone, app.Processing, std.sys.Fs, std.tasks.Tasks
+}
+
+/// Runs a job on its own task. What it does not handle is journalised and stops nothing else.
+pub fn run_core_job(core: app.Core, job: app.CoreJob) needs { CoreMachine } {
+    try { core_job(core, job)? } catch { e => log_failure(e) }
+}
+
+pub fn log_failure(e: model.Failed) needs { model.Log } {
+    if e.why != .Cancelled { model.Log.error(.App, e.message) }
+}
+
+priv fn core_job(core: app.Core, job: app.CoreJob) needs { CoreMachine } fails { model.Failed } {
+    match job {
+        .Reconcile => reconcile_processing(core)
+        .Refresh => refresh(core)?
+        .RefreshInForeground => refresh_in_foreground(core)?
+        .RefreshAfterRetry => refresh_after_retry(core)
+        .CloseIfBackground => close_if_background(core)?
+        .ConnectBox => connect_box_read(core)?
+        .Associate { name, address, started } => associate_job(core, name, address, started)?
+        .SetBoxSetting { setting } => set_box_setting_job(core, setting)?
+        .CloseForSearch => close_for_search(core)?
+        .Recover { names, process_after } => recover_ready(core, names, process_after)?
+        .ConfirmDeletion { plan } => confirmed_deletion(core, plan)
+        .KeepPhoneFolder { uri, resume } => keep_and_resume(core, uri, resume)?
+        .Promoted { folder } => try { read_phone_after_promotion(core, folder)? } catch {
+            e => {
+                if e.why == .Cancelled { fail e.clone() }
+                model.Log.error(.Fs, "Lecture du dossier après promotion : ${e.message}")
+            }
+        }
+    }
+}

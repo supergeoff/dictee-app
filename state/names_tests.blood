@@ -1,0 +1,86 @@
+namespace state
+
+priv fn task_json(phase: str) -> str {
+    "{\"localId\":\"l\",\"recordingName\":\"n\",\"mp3Name\":\"a.mp3\",\"vttName\":\"a.vtt\",\"folderUri\":\"f\",\"mp3Sha256\":\"h\",\"serverAddress\":\"https://example.invalid/v1\",\"encryptedKeyRef\":\"k\",\"language\":\"fr\",\"model\":\"m\",\"phase\":\"$phase\"}"
+}
+
+test "every name older versions write is read back as its own value" {
+    let tasks: Vec<str> = []
+    for name in ["PENDING", "SUBMITTING", "UNKNOWN_SUBMISSION", "TRACKING", "CANCEL_REQUESTED", "SAVING", "COMPLETED", "FAILED", "CANCELLED"] {
+        tasks.push(task_json(name))
+    }
+    let json = "{\"version\":10,\"theme\":\"LIGHT\",\"transcriptionTasks\":[${std.text.join(tasks, ",")}],\"transcriptionSettings\":{\"baseUrl\":\"https://example.invalid/v1\",\"language\":\"en\",\"model\":\"m\",\"credentialRef\":\"c\",\"glossary\":\"g\"},\"transcriptionAddressNeedsReview\":true,\"knownFolders\":[{\"id\":\"a\",\"name\":\"n\",\"origin\":\"PICKED\"},{\"id\":\"b\",\"name\":\"n\",\"origin\":\"CREATED\"}],\"errors\":{\"n\":{\"RECOVER\":\"r\",\"SEND\":\"s\",\"TRANSCRIBE\":\"t\"}},\"automaticProcessingRequests\":[{\"id\":\"1\",\"recordingName\":\"n\",\"folderUri\":\"f\",\"phase\":\"RECOVERING\"},{\"id\":\"2\",\"recordingName\":\"n\",\"folderUri\":\"f\",\"phase\":\"READY\"},{\"id\":\"3\",\"recordingName\":\"n\",\"folderUri\":\"f\",\"phase\":\"WAITING_SETTINGS\"}],\"driveSendChoice\":\"ALL_FILES\",\"driveSendFormats\":[\"MP3\",\"VTT\",\"MD\"],\"driveReceipts\":[],\"boxStatus\":null}"
+    let s = decode_state(json)?
+    assert s.theme == .Light
+    let phases = [t.phase for t in s.transcription_tasks]
+    assert phases == [
+        model.TranscriptionPhase.Pending, .Submitting, .UnknownSubmission, .Tracking, .CancelRequested, .Saving,
+        .Completed, .Failed, .Cancelled,
+    ]
+    assert s.transcription_settings == model.TranscriptionSettings {
+        base_url: "https://example.invalid/v1", language: "en", model: "m", credential_ref: .Some("c"), glossary: "g",
+    }
+    assert s.transcription_address_needs_review
+    assert s.known_folders[0].origin == .Picked && s.known_folders[1].origin == .Created
+    assert s.errors.get_cloned("n") == .Some(model.StepErrors { recover: .Some("r"), send: .Some("s"), transcribe: .Some("t") })
+    let asked = [r.phase for r in s.automatic_processing_requests]
+    assert asked == [model.AutomaticProcessingPhase.Recovering, .Ready, .WaitingSettings]
+    assert s.drive_send_formats == [model.FileKind.Mp3, .Vtt, .Md]
+    // What is written back is what was read.
+    assert decode_state(encode_state(s)?)? == s
+}
+
+priv fn work_json(phase: str) -> str {
+    "{\"phase\":\"$phase\",\"mdName\":\"a.md\",\"replaceMd\":true,\"attempts\":2,\"nextAttemptAtMillis\":7,\"stagedSha256\":\"st\",\"suspensionReason\":\"sr\",\"promotionStarted\":true,\"previousMdSha256\":\"pm\",\"context\":{\"baseUrl\":\"https://example.invalid/v1\",\"credentialRef\":\"k\",\"model\":\"m\",\"promptTemplate\":\"p\",\"metadata\":{\"type\":\"Note\",\"date\":\"d\",\"duree\":\"1 min\"},\"systemPrompt\":\"sys\",\"vttSha256\":\"vh\"}}"
+}
+
+test "every field of a task and of its synthesis is read and written back" {
+    let tasks: Vec<str> = []
+    for name in ["WAITING_VTT", "READY", "CALLING", "SAVE_PENDING", "SUSPENDED", "COMPLETED", "CANCELLED"] {
+        let base = task_json("SYNTHESIZING")
+        let extra = ",\"serverId\":\"srv\",\"error\":\"e\",\"replaceVtt\":false,\"submitAttempts\":2,\"nextAttemptAtMillis\":9,\"subjectAttempted\":true,\"glossary\":\"g\",\"synthesis\":${work_json(name)}}"
+        tasks.push("${base[0..base.len() - 1]}$extra")
+    }
+    let json = "{\"version\":10,\"driveSendChoice\":\"DOCUMENTS_ONLY\",\"driveSendFormats\":[],\"driveReceipts\":[],\"boxStatus\":null,\"transcriptionTasks\":[${std.text.join(tasks, ",")}]}"
+    let s = decode_state(json)?
+    let first = s.transcription_tasks[0]
+    assert first.server_id == .Some("srv") && first.error == .Some("e") && !first.replace_vtt
+    assert first.submit_attempts == 2 && first.next_attempt_at_millis == .Some(9)
+    assert first.subject_attempted && first.glossary == "g"
+    let phases: Vec<model.SynthesisPhase> = []
+    for t in s.transcription_tasks {
+        let .Some(found) = t.synthesis else { continue }
+        let w = found.clone()
+        phases.push(w.phase)
+        assert w.staged_sha256 == .Some("st") && w.suspension_reason == .Some("sr")
+        assert w.promotion_started && w.previous_md_sha256 == .Some("pm")
+        assert w.context.map({ move c => c.system_prompt.clone() }) == .Some(.Some("sys"))
+    }
+    assert phases == [
+        model.SynthesisPhase.WaitingVtt, .Ready, .Calling, .SavePending, .Suspended, .Completed, .Cancelled,
+    ]
+    assert decode_state(encode_state(s)?)? == s
+}
+
+priv fn status(battery: i64, total: i64, noise: i64) -> bool {
+    let json = "{\"version\":10,\"driveSendChoice\":\"ALL_FILES\",\"driveSendFormats\":[],\"driveReceipts\":[],\"boxStatus\":{\"batteryPercent\":$battery,\"totalMb\":$total,\"freeMb\":$total,\"noise\":$noise,\"segmentDuration\":$noise,\"backlight\":$noise}}"
+    (try decode_state(json)).is_ok()
+}
+
+test "a box status out of its range fails the load, its bounds included" {
+    assert status(0, 0, 0) && status(100, 4294967295, 255)
+    assert !status(-1, 0, 0) && !status(101, 0, 0)
+    assert !status(0, -1, 0) && !status(0, 4294967296, 0)
+    assert !status(0, 0, -1) && !status(0, 0, 256)
+}
+
+test "the synthesis service and the folders are still there after a restart" {
+    let json = "{\"version\":10,\"driveSendChoice\":\"DOCUMENTS_ONLY\",\"driveSendFormats\":[],\"driveReceipts\":[],\"boxStatus\":null,\"synthesisSettings\":{\"baseUrl\":\"https://synth.example.invalid/v1\",\"model\":\"sm\",\"credentialRef\":\"sk\",\"prompt\":\"sp\"},\"knownFolders\":[{\"id\":\"a\",\"name\":\"n\",\"origin\":\"PICKED\"}],\"recordingSubjects\":{\"n\":\"sujet\"}}"
+    let s = decode_state(json)?
+    assert s.synthesis_settings == model.SynthesisSettings {
+        base_url: "https://synth.example.invalid/v1", model: "sm", credential_ref: .Some("sk"), prompt: "sp",
+    }
+    assert s.recording_subjects.get_cloned("n") == .Some("sujet")
+    let written = encode_state(s)?
+    assert decode_state(written)? == s
+}

@@ -1,0 +1,156 @@
+/// The answers of the other activities, and what follows a change of the volatile state.
+namespace app
+
+/// The request codes of the other activities.
+priv const REQUEST_FOLDER: i32 = 2
+priv const REQUEST_CONSENT: i32 = 3
+priv const REQUEST_PICKER: i32 = 4
+
+/// What the system answers to a question of an activity. `data` is kept.
+@derive(Copy)
+enum Answered {
+    Activity { request: i32, result: i32, data: droid.Obj }
+    Permissions { request: i32, granted: bool }
+}
+
+/// Before the state is read, the answer waits for it.
+fn system_answered(mut e: Engine, client: droid.Obj, answer: app.Answered) needs { Machine, LiveMachine, droid.Java } {
+    if e.world.is_none() {
+        e.early.push(answer)
+        return
+    }
+    match answer {
+        .Activity { request, result, data } => {
+            answered(mut e, client, request, result, data)
+            if !data.is_null() { droid.Java.release(data) }
+        }
+        .Permissions { request, granted } => if request == app.REQUEST_BLUETOOTH { take_turn(mut e, .Bluetooth { granted }) }
+    }
+}
+
+priv fn answered(mut e: Engine, client: droid.Obj, request: i32, result: i32, data: droid.Obj)
+    needs { Machine, LiveMachine, droid.Java } {
+    if request == REQUEST_FOLDER {
+        let uri = droid.scoped() { try { droid.picked_folder(result, data)? } catch { e => droid.died(e) } }
+        take_turn(mut e, .FolderPicked { uri })
+    } else if request == REQUEST_CONSENT {
+        take_turn(mut e, .GoogleAnswer { granted: droid.consent_granted(client, result, data) })
+    } else if request == REQUEST_PICKER {
+        take_turn(mut e, .PickerAnswer { id: droid.picked_drive_folder(client, result, data) })
+    }
+}
+
+/// The journal could not be exported.
+fn share_failed(e: Engine, reason: str) needs { Machine, droid.Java } {
+    chore(e.handle, .ShortToast { message: "Export impossible" })
+    model.Log.error(.App, "export du journal : $reason")
+}
+
+fn working(e: Engine) -> i32 {
+    if e.world is .Some(world) { world.core.live.with({ mut v => v.works }) } else { 0 }
+}
+
+/// What the volatile state asks of the engine after a change.
+fn follow_volatile(mut e: Engine) needs { Machine, droid.Java } {
+    let .Some(world) = e.world else { return }
+    if working(e) == 0 && e.start_id is .Some(start_id) { chore(e.handle, .StopService { start_id }) }
+    let revision = state.Journal.revision()
+    let stale = world.core.live.with({ mut v =>
+        let stale = v.journal_open && (v.settings.journal is .Some(_) || v.settings.journal_unreadable) && v.journal_revision != revision
+        if stale { v.journal_revision = revision }
+        stale
+    })
+    if stale { launch(mut e, .Flow { job: .ReadJournal }) }
+}
+
+/// The position while playing.
+fn poll_player(mut e: Engine) needs { droid.Java } {
+    let .Some(playing) = e.record.player.take() else { return }
+    playing.refresh()
+    e.record.player = .Some(playing)
+    e.dirty = true
+}
+
+/// What concerns the player, on this thread. False for any other request.
+fn played(mut e: Engine, msg: screens.Msg) -> bool needs { Machine, droid.Java } {
+    match msg {
+        .PlayerToggle | .PlayerSeek { .. } | .PlayFrom { .. } => {
+            let was_failed = e.record.failed()
+            if e.record.player.take() is .Some(player) {
+                let next = player
+                match msg {
+                    .PlayFrom { ms } => next.play_from(ms)
+                    .PlayerSeek { ms } => if next.state.duration_ms > 0 {
+                        next.seek(ms.to_f64().to_f32() / next.state.duration_ms.to_f64().to_f32())
+                    }
+                    _ => next.toggle()
+                }
+                e.record.player = .Some(next)
+                e.dirty = true
+            }
+            note_failure(mut e.record, was_failed)
+            true
+        }
+        _ => false
+    }
+}
+
+fn player_said(mut e: Engine, id: i64, event: droid.PlayerEvent) needs { Machine, droid.Java } {
+    if !(e.record.player is .Some(p) && p.id == id) { return }
+    let was_failed = e.record.failed()
+    let .Some(next) = e.record.player.take() else { return }
+    next.heard(event)
+    e.record.player = .Some(next)
+    e.dirty = true
+    note_failure(mut e.record, was_failed)
+}
+
+fn audio_opened(mut e: Engine, id: i64, move source: Result<droid.Obj, str>) needs { Machine, droid.Java } {
+    let was_failed = e.record.failed()
+    // A source for a page already left is only closed.
+    if e.record.player is .Some(p) && p.id == id {
+        let .Some(next) = e.record.player.take() else { return }
+        next.open(move source)
+        e.record.player = .Some(next)
+        e.dirty = true
+        note_failure(mut e.record, was_failed)
+    } else {
+        let gone = droid.Player.new(id)
+        gone.release()
+        gone.open(move source)
+    }
+}
+
+/// The player is made again when the file changes, the documents read again when they do.
+fn follow_record(mut e: Engine, shown: screens.Model) needs { Machine, LiveMachine, droid.Java } {
+    let .Some(world) = e.world else { return }
+    let (open, cut) = world.core.live.with({ mut v => (v.record_name.clone(), v.deletion_cuts_player) })
+    let keys = record_keys(shown, open, cut)
+    if keys.documents != e.record.keys.documents {
+        e.record.keys.documents = keys.documents.clone()
+        if keys.documents is .Some(d) {
+            launch(mut e, .Flow { job: .ReadRecord { name: d.name.clone(), md: d.md.clone(), vtt: d.vtt.clone() } })
+        }
+    }
+    if keys.audio != e.record.keys.audio {
+        release_player(mut e.record)
+        e.record.keys.audio = keys.audio.clone()
+        e.dirty = true
+        if keys.audio is .Some((file, _, _)) && shown.local.phone_tree_uri is .Some(folder) {
+            e.record.made += 1
+            e.record.player = .Some(droid.Player.new(e.record.made))
+            launch(mut e, .OpenAudio { id: e.record.made, folder: folder.clone(), file: file.clone() })
+        }
+    }
+}
+
+fn drop_order(move order: Order) {
+    match move order {
+        .Run { world, .. } => world.release()
+        .Resume { world, stop, .. } => {
+            world.release()
+            stop.release()
+        }
+        .Start { .. } | .Load => ()
+    }
+}

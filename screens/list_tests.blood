@@ -1,0 +1,315 @@
+/// The list page driven as a phone would.
+namespace screens
+
+const A: str = "20260110093000"
+const B: str = "20260110081500"
+const C: str = "20260108170500"
+const T0: u64 = 2_000_000_000u64
+const SEC: u64 = 1_000_000_000u64
+
+fn rec(name: str, on_box: bool, phone: model.PhoneFiles, r#type: model.RecordType = .Note) -> model.Recording {
+    model.Recording { name: name.clone(), r#type, size: 5_767_168, on_box, phone_files: phone.clone(), state: .OnBox }
+}
+
+fn mp3(name: str) -> model.PhoneFiles {
+    model.PhoneFiles { mp3: .Some(model.PhoneFile { file_name: "Note-$name.mp3", size: 5_767_168 }) }
+}
+
+/// A note on the box only, one on the phone and the box, a call on the phone only.
+fn three() -> Vec<model.Recording> {
+    [rec(A, true, model.PhoneFiles {}), rec(B, true, mp3(B)), rec(C, false, mp3(C), .Call)]
+}
+
+fn local() -> model.LocalState {
+    model.LocalState {
+        device_address: .Some("AA:BB:CC:00:11:22"), device_name: .Some("MECHEN essai"),
+        box_list: [model.Entry { name: A, size: 5_767_168 }, model.Entry { name: B, size: 5_767_168 }],
+    }
+}
+
+fn with_rows(move m: screens.Model) -> screens.Model {
+    provide { model.Now.Memory } {
+        m.rows = list_rows(screens.ListSource {
+            recordings: m.recordings.clone(), local: m.local.clone(), drive: m.drive.clone(),
+            connected: m.link == .Connected, today: model.Date { year: 2026, month: 1, day: 10 },
+        })
+    }
+    m
+}
+
+fn full() -> screens.Model { with_rows(screens.Model { dark: false, local: local(), recordings: three(), link: .Connected }) }
+
+fn list_driven() -> screens.Model {
+    let l = local()
+    l.drive_enabled = true
+    l.drive_account = .Some("essai@example.org")
+    l.drive_send_formats = [.Mp3]
+    with_rows(screens.Model { dark: false, local: l, recordings: three(), link: .Connected })
+}
+
+fn point(s: screens.Screen, wanted: str) -> (i32, i32) {
+    if find(s, wanted) is .Some(at) { return at }
+    assert false
+    (0, 0)
+}
+
+fn press(mut s: screens.Screen, wanted: str, t: u64) needs { ui.WindowHost } {
+    click(mut s, wanted, t)
+    let _ = frame(mut s, t + 3u64)
+}
+
+/// Holds a finger still past the long press, then lifts it.
+fn hold_on(mut s: screens.Screen, wanted: str, t: u64) needs { ui.WindowHost } {
+    let (x, y) = point(s, wanted)
+    let _ = send(mut s, ui.engine.EV_DOWN, x, y, t)
+    let _ = frame(mut s, t + screens.LONG_PRESS_NS + 1u64)
+    let _ = send(mut s, ui.engine.EV_UP, x, y, t + screens.LONG_PRESS_NS + 2u64)
+    let _ = frame(mut s, t + screens.LONG_PRESS_NS + 3u64)
+}
+
+/// A sideways drag of `dx` points from the node, slow enough to be no fling.
+fn slide_on(mut s: screens.Screen, wanted: str, dx: i32, t: u64) needs { ui.WindowHost } {
+    let (x, y) = point(s, wanted)
+    let _ = send(mut s, ui.engine.EV_DOWN, x, y, t)
+    let _ = frame(mut s, t + 1u64)
+    let _ = send(mut s, ui.engine.EV_MOVE, x + dx * 16, y, t + SEC)
+    let _ = frame(mut s, t + SEC + 1u64)
+    let _ = send(mut s, ui.engine.EV_MOVE, x + dx * 16, y, t + 2u64 * SEC)
+    let _ = send(mut s, ui.engine.EV_UP, x + dx * 16, y, t + 2u64 * SEC + 1u64)
+    let _ = frame(mut s, t + 2u64 * SEC + 2u64)
+}
+
+fn escape(mut s: screens.Screen, t: u64) needs { ui.WindowHost } {
+    let _ = send(mut s, ui.engine.EV_KEY, 27, 4, t)
+    let _ = frame(mut s, t + 1u64)
+}
+
+fn taken(mut s: screens.Screen) -> Vec<screens.Msg> {
+    let out = move s.asked
+    s.asked = []
+    move out
+}
+
+fn show(mut s: screens.Screen, move m: screens.Model, t: u64) needs { ui.WindowHost } {
+    s.show(move m)
+    let _ = frame(mut s, t)
+}
+
+fn line_a() -> str { "Note · 09:30" }
+fn line_b() -> str { "Note · 08:15" }
+fn line_c() -> str { "Call · 17:05" }
+
+test "the list shows its header, filters, days and lines" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        for text in ["MECHEN essai", "Tout", "Boîtier", "Téléphone", "Drive", "AUJOURD'HUI", "JEUDI 8 JANVIER"] {
+            assert says(s, text)
+        }
+        assert says(s, line_a()) && says(s, line_b()) && says(s, line_c())
+        // Each dot says its step to a screen reader.
+        assert s.shown.model.rows[0u64].steps.len() == 4u64 && s.shown.model.rows[0u64].steps[0u64].1.starts_with("Téléphone : ")
+        let unnamed = full()
+        unnamed.local.device_name = .None
+        assert says(opened(unnamed), "MECHEN")
+    }
+}
+
+test "an empty list says why, and a filter with nothing says so" {
+    provide { ui.WindowHost } {
+        let empty = screens.Model { dark: false, local: local(), link: .Connected }
+        assert says(opened(empty), "Aucun enregistrement sur le boîtier.")
+        let reading = screens.Model { dark: false, local: local(), link: .Connecting }
+        assert says(opened(reading), "Lecture du boîtier…")
+        let refreshing = screens.Model { dark: false, local: local(), link: .Connected, refreshing: true }
+        assert says(opened(refreshing), "Lecture du boîtier…")
+        let away = screens.Model { dark: false, local: local(), link: .Offline }
+        assert says(opened(away), "Boîtier hors de portée. Touche la pastille pour relancer.")
+        let s = opened(full())
+        press(mut s, "Drive", T0)
+        assert says(s, "Aucun enregistrement pour ce filtre.")
+    }
+}
+
+test "the filters keep the lines of their place, and survive a visit to the settings" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        press(mut s, "Boîtier", T0)
+        assert says(s, line_a()) && !says(s, line_c())
+        press(mut s, "Téléphone", T0 + SEC)
+        assert !says(s, line_a()) && says(s, line_b()) && says(s, line_c())
+        press(mut s, "Réglages", T0 + 2u64 * SEC)
+        press(mut s, "Retour", T0 + 3u64 * SEC)
+        assert !says(s, line_a()) && says(s, line_c())
+    }
+}
+
+test "a narrow window puts the filters on several lines" {
+    provide { ui.WindowHost } {
+        let s = screens.Screen.new()
+        started(mut s, 200, 800)
+        show(mut s, full(), SEC)
+        let (x, y) = point(s, "Drive")
+        assert x < 200 * 16 && y > point(s, "Tout").1
+    }
+}
+
+test "a tap opens the recording, and the header pill and the pull ask the engine" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        press(mut s, "MECHEN essai", T0)
+        assert taken(mut s)[0u64] is .Connect
+        press(mut s, line_b(), T0 + SEC)
+        assert s.shown.nav.depth() == 2u64 && s.shown.nav.top().name == B
+    }
+}
+
+fn pull_down(mut s: screens.Screen, wanted: str, t: u64, way: i32 = 161) needs { ui.WindowHost } {
+    let (x, y) = point(s, wanted)
+    put_down(mut s, x, y, t)
+    let _ = send(mut s, ui.engine.EV_SCROLL, 0, way * 16, t + 2u64, 2u32 << 16u32)
+    let _ = send(mut s, ui.engine.EV_SCROLL, 0, 0, t + 3u64, 5u32 << 16u32)
+    let _ = frame(mut s, t + 4u64)
+}
+
+test "a pull refreshes from the list, the empty one too, not from the bar above" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        // Material 3 1.4.0 counts half of the way of the finger, and wants more than 80 dp of it.
+        pull_down(mut s, line_b(), T0 - SEC, 100)
+        pull_down(mut s, line_b(), T0 - SEC / 2u64, 160)
+        assert taken(mut s).len() == 0u64
+        pull_down(mut s, line_b(), T0)
+        assert taken(mut s)[0u64] is .Refresh
+        pull_down(mut s, "MECHEN essai", T0 + SEC)
+        assert taken(mut s).len() == 0u64
+        let empty = opened(screens.Model { dark: false, local: local(), link: .Connected })
+        pull_down(mut empty, "Aucun enregistrement sur le boîtier.", T0)
+        assert taken(mut empty)[0u64] is .Refresh
+    }
+}
+
+test "a long press enters the selection, a tap checks and unchecks, the last one leaves" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        hold_on(mut s, line_a(), T0)
+        assert says(s, "1 sélectionné") && says(s, "Quitter la sélection") && !says(s, "MECHEN essai")
+        press(mut s, line_b(), T0 + 2u64 * SEC)
+        assert says(s, "2 sélectionnés")
+        // A long press does nothing now.
+        hold_on(mut s, line_b(), T0 + 3u64 * SEC)
+        assert says(s, "2 sélectionnés")
+        press(mut s, line_b(), T0 + 5u64 * SEC)
+        press(mut s, line_a(), T0 + 6u64 * SEC)
+        assert says(s, "MECHEN essai") && s.shown.nav.depth() == 1u64
+    }
+}
+
+test "Tout adds the lines of the filter, which stay checked under another filter" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        hold_on(mut s, line_a(), T0)
+        press(mut s, "Téléphone", T0 + 2u64 * SEC)
+        press(mut s, "Tout", T0 + 3u64 * SEC)
+        // The button of the bar, first of the two "Tout": B and C of the filter join A, which is hidden.
+        assert s.shown.list.filter == .Phone && says(s, "3 sélectionnés") && !says(s, line_a())
+        press(mut s, "Quitter la sélection", T0 + 4u64 * SEC)
+        hold_on(mut s, line_b(), T0 + 5u64 * SEC)
+        press(mut s, "Boîtier", T0 + 7u64 * SEC)
+        press(mut s, line_a(), T0 + 8u64 * SEC)
+        assert says(s, "2 sélectionnés") && s.shown.list.filter == .Box
+    }
+}
+
+test "the selection bar buttons Tout and close" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        hold_on(mut s, line_a(), T0)
+        press(mut s, "Tout", T0 + 2u64 * SEC)
+        assert says(s, "3 sélectionnés")
+        press(mut s, "Quitter la sélection", T0 + 3u64 * SEC)
+        assert says(s, "MECHEN essai")
+    }
+}
+
+test "the system back leaves the selection, which forgets the lines that go" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        assert frame(mut s, T0) & ui.android.REQ_BACK == 0u32
+        hold_on(mut s, line_a(), T0)
+        assert frame(mut s, T0 + SEC) & ui.android.REQ_BACK != 0u32
+        escape(mut s, T0 + 2u64 * SEC)
+        assert s.shown.list.checked.is_empty()
+        hold_on(mut s, line_a(), T0 + 3u64 * SEC)
+        press(mut s, line_b(), T0 + 4u64 * SEC)
+        let fewer = with_rows(screens.Model { dark: false, local: local(), recordings: [rec(B, true, mp3(B))], link: .Connected })
+        show(mut s, move fewer, T0 + 5u64 * SEC)
+        assert says(s, "1 sélectionné")
+        show(mut s, screens.Model { dark: false, local: local(), link: .Connected }, T0 + 6u64 * SEC)
+        assert says(s, "MECHEN essai")
+        show(mut s, full(), T0 + 7u64 * SEC)
+        assert s.shown.list.checked.is_empty()
+    }
+}
+
+test "a turned phone keeps the selection and the filter" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        press(mut s, "Boîtier", T0)
+        hold_on(mut s, line_a(), T0 + SEC)
+        sized(mut s, 800, 400, T0 + 3u64 * SEC)
+        let _ = frame(mut s, T0 + 4u64 * SEC)
+        assert says(s, "1 sélectionné") && s.shown.list.filter == .Box && !says(s, line_c())
+    }
+}
+
+test "a swipe to the right asks to delete, to the left to process; a short one does nothing" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        slide_on(mut s, line_a(), 200, T0)
+        let sent = taken(mut s)
+        assert sent.len() == 1u64 && sent.all({ m => m == screens.Msg.RequestDeletion { mode: .Everywhere, names: [A] } })
+        slide_on(mut s, line_a(), -200, T0 + 4u64 * SEC)
+        let next = taken(mut s)
+        assert next.len() == 1u64 && next.all({ m => m == screens.Msg.ProcessOne { name: A } })
+        slide_on(mut s, line_a(), 40, T0 + 8u64 * SEC)
+        assert taken(mut s).len() == 0u64 && s.shown.nav.depth() == 1u64
+    }
+}
+
+test "a line being swiped shows its action, and none swipes in a selection" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        let (x, y) = point(s, line_a())
+        let _ = send(mut s, ui.engine.EV_DOWN, x, y, T0)
+        let _ = send(mut s, ui.engine.EV_MOVE, x + 90 * 16, y, T0 + SEC)
+        let _ = frame(mut s, T0 + SEC + 1u64)
+        assert says(s, "Supprimer")
+        let _ = send(mut s, ui.engine.EV_MOVE, x - 90 * 16, y, T0 + 2u64 * SEC)
+        let _ = frame(mut s, T0 + 2u64 * SEC + 1u64)
+        assert says(s, "Traiter")
+        let _ = send(mut s, ui.engine.EV_BLUR, x, y, T0 + 3u64 * SEC)
+        let _ = frame(mut s, T0 + 4u64 * SEC)
+        hold_on(mut s, line_a(), T0 + 5u64 * SEC)
+        slide_on(mut s, line_b(), 200, T0 + 7u64 * SEC)
+        assert !s.asked.any({ m => m is .RequestDeletion { .. } })
+    }
+}
+
+test "the list keeps its place while another page is over it" {
+    provide { ui.WindowHost } {
+        let many: Vec<model.Recording> = []
+        for i in 10..40u64 { many.push(rec("202601100900$i", true, model.PhoneFiles {})) }
+        let m = with_rows(screens.Model { dark: false, local: local(), recordings: many, link: .Connected })
+        let s = opened(move m)
+        let (x, y) = point(s, "AUJOURD'HUI")
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, -200 * 16, T0, 2u32 << 16u32)
+        let _ = send(mut s, ui.engine.EV_MOVE, x, y + 300 * 16, T0 + 1u64)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, -200 * 16, T0 + 2u64, 3u32 << 16u32)
+        let _ = frame(mut s, T0 + SEC)
+        let before = find(s, "AUJOURD'HUI")
+        assert before != .Some((x, y))
+        press(mut s, "Réglages", T0 + 2u64 * SEC)
+        press(mut s, "Retour", T0 + 3u64 * SEC)
+        assert find(s, "AUJOURD'HUI") == before
+    }
+}

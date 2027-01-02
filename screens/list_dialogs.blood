@@ -1,0 +1,242 @@
+/// The action bar, the two confirmations and the search of a box.
+namespace screens
+
+/// The width from which the actions of a selection hold side by side.
+priv const WIDE: f32 = 600.0
+priv const HELP: str = "Ton boîtier n'apparaît pas ? Vérifie qu'il est allumé et que DOWAY est fermée."
+priv const KINDS: [model.FileKind; 3] = [.Mp3, .Vtt, .Md]
+
+priv fn busy_message(name: str) -> str {
+    "$name est déjà connecté au téléphone par une autre app, sans doute DOWAY. Force l'arrêt de DOWAY dans les réglages Android, puis relance la recherche."
+}
+
+priv fn bar_button(label: str, kind: screens.ButtonKind, enabled: bool) -> screens.Button {
+    screens.Button { label: label.clone(), kind, shape: .Bar, enabled, fill: true, raised: true }
+}
+
+/// Surface, top line, the hint of the long press, then the rows; the navigation bar stays under it.
+priv fn bottom_bar(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, rows: |mut ui.View<screens.Act>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)) })
+    v.col("actions", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: s.around.bars }, style }) { mut v =>
+        divider(mut v, k, "line")
+        v.col("hint", ui.Box { pad: ui.Insets { left: 16.0, right: 0.0, top: 4.0, bottom: 0.0 } }) { mut v =>
+            para(mut v, k, "text", "Appui long sur Envoyer : choisir les formats", CAPTION, k.t.text_secondary)
+        }
+        rows(mut v)
+    }
+}
+
+priv fn button_row(mut v: ui.View<screens.Act>, key: str, top: f32, bottom: f32, body: |mut ui.View<screens.Act>| -> ()) {
+    v.row(key, ui.Box { gap: 8.0, pad: ui.Insets { left: 16.0, right: 16.0, top, bottom } }) { mut v => body(mut v) }
+}
+
+/// The row of a button that takes a long press to choose the formats.
+priv fn send_button(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, b: screens.Button, names: Option<Vec<str>>) {
+    long_button(mut v, k, key, b, .Ask { msg: .Send { names: names.clone(), customize: false } },
+        .Ask { msg: .Send { names: names.clone(), customize: true } })
+}
+
+priv fn all_formats(local: model.LocalState) -> model.LocalState {
+    model.LocalState { drive_send_formats: [.Mp3, .Vtt, .Md], ..local.clone() }
+}
+
+/// Outside the selection: one button, only while something could go to Drive.
+priv fn cloud_bar(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let m = s.model
+    let possible = records.cloud_send_count(m.recordings.view_of(), m.drive, all_formats(m.local), m.document_hashes)
+    if possible == 0u64 { return }
+    let n = records.cloud_send_count(m.recordings.view_of(), m.drive, m.local, m.document_hashes)
+    bottom_bar(s, mut v, k) { mut v =>
+        button_row(mut v, "first", 12.0, 12.0) { mut v =>
+            let text = if m.sending { "Envoi…" } else { "Envoyer dans le cloud ($n)" }
+            send_button(mut v, k, "cloud", bar_button(text, .Primary, !m.sending), .None)
+        }
+    }
+}
+
+priv fn has_targets(m: screens.Model, mode: model.DeletionMode, checked: Vec<str>) -> bool {
+    let plan = try records.plan_unified_deletion(mode, m.recordings.view_of(), checked, [], m.drive,
+        m.local, .None, .None, m.document_hashes, true)
+    match plan {
+        .Ok(p) => !p.targets.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+priv fn among(list: Vec<model.Recording>, checked: Vec<str>) -> u64 {
+    let n = 0u64
+    for r in list { if checked.contains(r.name) { n += 1u64 } }
+    n
+}
+
+priv fn delete_buttons(mut v: ui.View<screens.Act>, k: screens.Kit, everywhere: bool, free_space: bool, names: [str]) {
+    let names: Vec<str> = [n.clone() for n in names]
+    button(mut v, k, "everywhere", screens.Button { label: "Supprimer partout", kind: .Secondary, fill: true, raised: true,
+        enabled: everywhere }, .Ask { msg: .RequestDeletion { mode: .Everywhere, names: names.clone() } })
+    button(mut v, k, "free", screens.Button { label: "Libérer l'espace", kind: .Secondary, fill: true, raised: true,
+        enabled: free_space }, .Ask { msg: .RequestDeletion { mode: .FreeSpace, names: names.clone() } })
+}
+
+/// The actions on the checked recordings.
+priv fn selection_actions(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let m = s.model
+    let checked = s.list.checked
+    let recover: Vec<str> = [e.name.clone() for e in m.local.box_list if checked.contains(e.name)]
+    let send: Vec<str> = [r.name.clone() for r in records.sendable(m.recordings.view_of(), m.local.errors) if checked.contains(r.name)]
+    let active: Vec<str> = [t.recording_name.clone() for t in m.local.transcription_tasks if !t.phase.is_terminal()]
+    let transcribe = records.to_transcribe(m.recordings.view_of(), .Some(checked.clone()), m.local.errors, active.view_of()).candidates.len()
+    let send_count = among(m.to_send(), checked)
+    let possible = among(records.to_send_current(m.recordings.view_of(), m.drive, all_formats(m.local), m.document_hashes), checked)
+    let everywhere = has_targets(m, .Everywhere, checked)
+    let free_space = has_targets(m, .FreeSpace, checked)
+    let names: Vec<str> = [r.name.clone() for r in m.rows if checked.contains(r.name)]
+    // In a wide window, the five buttons stand in one row: the bar then leaves the list its place.
+    let wide = v.width() >= WIDE
+    bottom_bar(s, mut v, k) { mut v =>
+        button_row(mut v, "first", 12.0, if wide { 12.0 } else { 8.0 }) { mut v =>
+            let n = recover.len()
+            let text = if m.recovering { "Récupération…" } else { "Récupérer ($n)" }
+            button(mut v, k, "recover", bar_button(text, .Primary, m.link == .Connected && !m.recovering && n > 0u64),
+                .List { msg: .Done { msg: .Recover { names: recover.clone() } } })
+            button(mut v, k, "transcribe", bar_button("VTT + MD ($transcribe)", .Secondary, transcribe > 0u64),
+                .List { msg: .Done { msg: .Transcribe { names: names.clone() } } })
+            if m.local.drive_enabled {
+                let text = if m.sending { "Envoi…" } else { "Envoyer ($send_count)" }
+                send_button(mut v, k, "send", bar_button(text, .Secondary, !m.sending && possible > 0u64), .Some(send.clone()))
+            }
+            if wide { delete_buttons(mut v, k, everywhere && !m.deleting, free_space && !m.deleting, names.view_of()) }
+        }
+        if !wide {
+            button_row(mut v, "second", 0.0, 12.0) { mut v =>
+                delete_buttons(mut v, k, everywhere && !m.deleting, free_space && !m.deleting, names.view_of())
+            }
+        }
+    }
+}
+
+pub fn action_bar(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    if s.list.checked.is_empty() { cloud_bar(s, mut v, k) }
+    else { v.scroll("bar", ui.Box { h: .Hug, max_h: v.vh * if v.width() >= WIDE { 0.35 } else { 0.25 } }) { mut v => selection_actions(s, mut v, k) } }
+}
+
+/// "Supprimer partout ?" or "Libérer l'espace ?"; also over the recording it was asked from.
+pub fn deletion_dialog(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let .Some(plan) = s.model.deletion_request else { return }
+    let deleting = s.model.deleting
+    let lines = records.unified_deletion_body(plan)
+    let d = screens.Dialog {
+        title: records.unified_deletion_title(plan), confirm: "Supprimer", destructive: true,
+        confirm_enabled: records.unified_deletion_can_confirm(plan, deleting), dismiss_enabled: !deleting,
+    }
+    // Only a deletion that starts closes the selection.
+    dialog(mut v, k, "deletion", d, .List { msg: .Done { msg: .ConfirmDeletion } }, .Ask { msg: .CancelDeletion }) { mut v =>
+        for i in 0..lines.len() {
+            v.col_ix(i, ui.Box {}) { mut v => para(mut v, k, "line", lines[i], CAPTION, k.t.text_secondary) }
+        }
+    }
+}
+
+priv fn folder_name(local: model.LocalState) -> str {
+    for f in local.known_folders {
+        if local.chosen_folder_id is .Some(id) && f.id == id { return f.name.clone() }
+    }
+    local.chosen_folder_id.clone() ?? "à résoudre avant l'envoi"
+}
+
+/// "Envoyer sur Drive", over any page, after a long press.
+pub fn drive_send_dialog(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let m = s.model
+    let .Some(request) = m.drive_send_request else { return }
+    let choice: Vec<model.FileKind> = if s.list.formats is .Some(f) { f.clone() } else {
+        [kind for kind in KINDS if request.formats.contains(kind)]
+    }
+    let summary = records.dialog_summary(m.recordings.view_of(), m.drive, m.local, m.document_hashes, request, choice.view_of())
+    let names: Vec<str> = [r.name.clone() for r in summary.sendable]
+    let count = names.len()
+    let missing: Vec<str> = []
+    if choice.contains(.Vtt) { missing.push("${summary.missing_vtt} VTT") }
+    if choice.contains(.Md) { missing.push("${summary.missing_md} MD") }
+    let lacks = summary.missing_vtt > 0 || summary.missing_md > 0
+    let last = "Documents manquants : ${std.text.join(missing, ", ")}."
+    let texts: Vec<str> = ["Compte : ${m.local.drive_account.clone() ?? "indisponible"}", "Dossier : ${folder_name(m.local)}",
+        "$count enregistrement(s)"]
+    let d = screens.Dialog { title: "Envoyer sur Drive", confirm: "Envoyer", confirm_enabled: !names.is_empty() }
+    dialog(mut v, k, "drive", d, .Ask { msg: .ConfirmDriveSend { formats: choice.clone(), names: names.clone() } },
+        .Ask { msg: .CancelDriveSend }) { mut v =>
+        v.col("body", ui.Box {}) { mut v =>
+            for i in 0..3u64 { para(mut v, k, "line$i", texts[i], BODY, k.t.text) }
+            for i in 0..3u64 {
+                let kind = KINDS[i]
+                check_row(mut v, k, "format$i", kind.label(), choice.contains(kind),
+                    .List { msg: .Format { kind, shown: choice.clone() } })
+            }
+            if lacks { para(mut v, k, "missing", last, CAPTION, k.t.text_secondary) }
+        }
+    }
+}
+
+/// The underlined link "Relancer".
+priv fn retry_link(mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let owner = v.scope_id().child("retry")
+    let style = v.style(ui.Style { radius: 4.0, pressed_bg: if k.ring == owner { .None } else { .Some(screens.color(screens.faded(k.t.text, 0.1))) } })
+    let width = v.measure_text("Relancer", k.font(LABEL))
+    v.stack("retry", ui.Box { w: .Fixed { pt: width }, min_h: TOUCH, justify: .Center, style }) { mut v =>
+        v.stack("link", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+            label(mut v, k, "text", "Relancer", LABEL, k.t.text)
+            v.decorative()
+            underline(mut v, k, LABEL, k.t.text)
+        }
+        ring_over(mut v, k, owner, 4.0)
+    }
+    v.on_click(.Ask { msg: .SearchAgain })
+    named(mut v, "Relancer")
+}
+
+priv fn search_title(mut v: ui.View<screens.Act>, k: screens.Kit, search: screens.BoxSearch) {
+    v.col("head", ui.Box { gap: 4.0 }) { mut v =>
+        para(mut v, k, "title", "Recherche du boîtier", TITLE_MODAL, k.t.text)
+        match search.phase {
+            .Running => v.row("running", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                spinner(mut v, "turn", 14.0, k.t.text_secondary, -1)
+                told_busy(mut v)
+                label(mut v, k, "left", "Recherche en cours · ${search.seconds_left} s", CAPTION, k.t.text_secondary)
+            },
+            .Done => retry_link(mut v, k),
+            .Unavailable => v.row("unavailable", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, k, "text", "Bluetooth indisponible ou désactivé", CAPTION, k.t.text_secondary)
+                retry_link(mut v, k)
+            },
+        }
+    }
+}
+
+priv fn box_row(mut v: ui.View<screens.Act>, k: screens.Kit, i: u64, found: screens.FoundBox) {
+    let style = v.style(ui.Style { radius: RADIUS_ELEMENT, border_w: 1.0, border: .Some(screens.color(k.t.border)) })
+    v.row_at("box", i, ui.Box { gap: 12.0, align: .Center,
+        pad: ui.Insets { left: 14.0, right: 12.0, top: 12.0, bottom: 12.0 }, style }) { mut v =>
+        icon_tile(mut v, k, "tile", .Recorder, k.t.text)
+        v.col("texts", ui.Box {}) { mut v =>
+            let name = text_style(mut v, k, ROW_TITLE, k.t.text)
+            v.text_box("name", found.name, .Fill, .Fixed { pt: k.line_box(ROW_TITLE) }, name)
+            as_text(mut v)
+            label(mut v, k, "address", found.address, MONO, k.t.text_secondary)
+        }
+        v.col("associate", ui.Box { w: .Hug }) { mut v =>
+            button(mut v, k, "associate$i", screens.Button { label: "Associer", shape: .Compact },
+                .Ask { msg: .Associate { name: found.name.clone(), address: found.address.clone() } })
+        }
+    }
+}
+
+pub fn associate_sheet(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let .Some(search) = s.model.search else { return }
+    sheet(mut v, k, "search", s.around.insets.bottom, .Ask { msg: .CancelSearch }) { mut v =>
+        v.scroll("found", ui.Box { h: .Hug, max_h: std.num.max<f32>(v.vh - TOUCH - s.around.insets.top - s.around.insets.bottom, 1.0), gap: 16.0,
+            pad: ui.Insets { left: 20.0, right: 20.0, top: 0.0, bottom: 28.0 } }) { mut v =>
+            search_title(mut v, k, search)
+            for i in 0..search.boxes.len() { box_row(mut v, k, i, search.boxes[i]) }
+            notice(mut v, k, "help", if search.busy_name is .Some(name) { busy_message(name) } else { HELP }, false, .None)
+            button(mut v, k, "cancel", screens.Button { label: "Annuler", kind: .Secondary, fill: true }, .Ask { msg: .CancelSearch })
+        }
+    }
+}

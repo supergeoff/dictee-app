@@ -1,0 +1,165 @@
+/// Heights measured on the screenshots of 0.13.1 (1 pixel there is 1.016 dp).
+namespace screens
+
+/// The height of a line in the face of the tests, for a size of 1: Figtree has 1.2 and JetBrains Mono 1.32.
+const TEST_FACE: f32 = 16.0 / 13.0
+
+/// The heights of the cards, from the top: the wide quads with a border.
+priv fn card_heights(s: screens.Screen) -> Vec<f32> { [c[3u64] for c in wide(s)] }
+
+test "a card of the list is 72 dp high for one line" {
+    provide { ui.WindowHost } {
+        let cards = card_heights(opened(full()))
+        // Two lines and their divider, then one line: 71 px in the capture.
+        assert cards.len() == 2u64 && near(cards[0u64], 145.0) && near(cards[1u64], 72.0)
+    }
+}
+
+test "the cards of a recording have their heights" {
+    provide { ui.WindowHost } {
+        let m = sheet_model()
+        m.phone_folder = .Some("Download/Dictee")
+        let cards = card_heights(open_sheet(move m, spoken()))
+        // The player: the position in its target of 48 dp, the times and 12 dp under them.
+        assert cards.len() >= 3u64 && near(cards[1u64], TOUCH + 12.0 * TEST_FACE + 12.0)
+        // The file, 51 px, whose lines have the height of the phone.
+        assert near(cards[2u64], 51.44)
+    }
+}
+
+test "the card of the stages takes 135 dp with a reason: the tip of its block adds nothing" {
+    provide { ui.WindowHost } {
+        let m = sheet_model()
+        let view = spoken()
+        // Short words: the face of the tests is wider, and would wrap one that fits on a phone.
+        for i in 0..view.presentation.steps.len() { view.presentation.steps[i].label = "Fait" }
+        view.presentation.reason = .Some(model.PipelineReason { stage: .Md, text: "Configure la synthèse." })
+        let cards = card_heights(open_sheet(move m, view))
+        // 133 px in the capture: 92 dp around a name, a state and a reason.
+        let k = screens.Kit.new(false)
+        assert near(92.0 + k.line_box(CAPTION_STRONG) + k.line_box(MICRO) + k.line_box(CAPTION), 135.2)
+        assert near(cards[0u64], 92.0 + (12.0 + 11.0 + 13.0) * TEST_FACE)
+    }
+}
+
+test "the tabs are 48 dp, their labels in the middle, the chosen line 3 dp" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), spoken())
+        let tab = nodes_of(s, "Synthèse")[0u64]
+        assert near(tab.h, 48.0)
+        let line = boxes(s, tab.w, 3.0)
+        assert line.len() == 1u64 && near(line[0u64][1u64] + 3.0, tab.y + 48.0)
+    }
+}
+
+/// The surface of a dialog: the only opaque box of this width at x.
+priv fn surface(s: screens.Screen, w: f32) -> [f32; 4] {
+    let quads = s.surface.inner.shell.core.fb.quads
+    let found: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..quads.len() {
+        let r = std.simd.f32x4.to_array(quads[i].rect)
+        if near(r[2u64], w) && r[3u64] > 100.0 { found = r }
+    }
+    found
+}
+
+test "a dialog is 320 dp wide on a phone: 24, title, 16, content, 24, buttons, 24" {
+    provide { ui.WindowHost } {
+        let s = opened(sending([.Vtt]))
+        let box = surface(s, 320.0)
+        let title = nodes_of(s, "Envoyer sur Drive")[0u64]
+        let first = nodes_of(s, "Compte : essai@example.org")[0u64]
+        let last = nodes_of(s, "Documents manquants : 2 VTT.")[0u64]
+        let no = nodes_of(s, "Annuler")[0u64]
+        let yes = nodes_of(s, "Envoyer")[0u64]
+        assert near(box[0u64], 40.0) && near(title.x, 64.0) && near(title.y, box[1u64] + 24.0)
+        assert near(first.y, title.y + title.h + 16.0) && near(no.y, last.y + last.h + 24.0)
+        assert near(yes.y, no.y) && near(yes.x, no.x + no.w + 8.0) && near(yes.x + yes.w, 336.0)
+        assert near(box[1u64] + box[3u64], yes.y + TOUCH + 24.0)
+    }
+}
+
+test "a check box of Material: 20 dp in a target of 48, its text at 48" {
+    provide { ui.WindowHost } {
+        let s = opened(sending([.Vtt]))
+        let marks = boxes(s, 20.0, 20.0)
+        assert marks.len() == 3u64
+        let rows = nodes_of(s, "VTT")
+        // One control for a screen reader: the line.
+        assert rows.len() == 1u64 && near(rows[0u64].h, 48.0)
+        assert near(marks[1u64][0u64], rows[0u64].x + 14.0) && near(marks[1u64][1u64], rows[0u64].y + 14.0)
+        assert ink_x(s, rows[0u64].y) == .Some(rows[0u64].x + 48.0)
+    }
+}
+
+/// Where the first text of the line of 48 dp at `y` starts.
+priv fn ink_x(s: screens.Screen, y: f32) -> Option<f32> {
+    // The last one drawn: the page under the veil has texts at this height too.
+    let found: Option<f32> = .None
+    for r in s.surface.inner.shell.core.fb.runs {
+        let at = std.simd.f32x4.to_array(r.rect)
+        // A mark is an icon, not a text: only the label of the line is here.
+        if at[1u64] >= y && at[1u64] < y + 48.0 && at[0u64] > 64.0 && at[0u64] < 200.0 && r.byte_len > 0u32 { found = .Some(at[0u64]) }
+    }
+    found
+}
+
+test "buttons that do not fit stand one above the other, the confirmation first, 12 dp apart" {
+    provide { ui.WindowHost } {
+        let view = spoken()
+        view.presentation.button = button_of(.CancelVtt, "Annuler la transcription")
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Annuler la transcription", T)
+        settle(mut s, T)
+        let both = nodes_of(s, "Annuler la transcription")
+        let yes = both[both.len() - 1u64]
+        let no = nodes_of(s, "Annuler")[0u64]
+        assert near(no.y, yes.y + TOUCH + 12.0) && near(no.x + no.w, yes.x + yes.w)
+    }
+}
+
+
+test "the menu takes the width of its longest name within 112 and 280 dp, its shadow is the one of Material" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), ready_view())
+        press(mut s, "Plus d'actions", T)
+        settle(mut s, T)
+        let item = nodes_of(s, "Refaire le VTT et le MD")[0u64]
+        let text = s.surface.inner.window.slab.v.measure_text("Refaire le VTT et le MD", screens.Kit.new(false).font(ROW_TITLE))
+        assert near(item.w, std.num.min<f32>(text + 24.0, 280.0)) && near(item.x + item.w, 392.0) && near(item.h, 48.0)
+    }
+}
+
+test "the text of the transcript has 4 dp above and under it" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), spoken())
+        press(mut s, "Transcription", T)
+        settle(mut s, T)
+        let cards = wide(s)
+        let title = nodes_of(s, "Transcription")
+        assert near(title[title.len() - 1u64].y, cards[cards.len() - 1u64][1u64] + 16.0)
+    }
+}
+
+
+test "the editor of the prompt fills 340 dp of the ground of a field, its text 13 and 9 inside the ring of the focus it opens with" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Synthèse", "Prompt et format"])
+        typed(mut s, PROMPT_FIELD, "Court", 19_000_000_000u64)
+        let _ = frame(mut s, 20_000_000_000u64)
+        let box = boxes(s, 368.0, 340.0)
+        assert box.len() == 1u64
+        let quads = s.surface.inner.shell.core.fb.quads
+        let ground = false
+        for i in 0..quads.len() {
+            let r = std.simd.f32x4.to_array(quads[i].rect)
+            if near(r[3u64], 340.0) && near(r[2u64], 368.0) { ground = std.simd.f16x4.to_array(quads[i].fill)[3u64].to_f32() == 1.0 }
+        }
+        assert ground
+        let text = nodes_of(s, PROMPT_FIELD).filter({ n => n.h > 100.0 })
+        assert text.len() == 1u64 && near(text[0u64].x, box[0u64][0u64]) && near(text[0u64].h, 340.0)
+        let .Some((frame, place)) = field_at(s.surface, PROMPT_FIELD) else { assert false
+            return }
+        assert near(place.x, frame.x + 13.0) && near(place.y, frame.y + 9.0)
+    }
+}

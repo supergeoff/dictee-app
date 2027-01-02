@@ -1,0 +1,190 @@
+/// The synthesis as text and styles: `md` reads the Markdown, and its HTML is flattened here. The dialect is
+/// CommonMark, so that a table stays as it was written, and raw HTML shows as text.
+namespace screens
+
+/// The level of a title tag, 0 for any other.
+priv fn heading(name: str) -> u32 {
+    match name { "h1" => 1u32, "h2" => 2u32, "h3" => 3u32, "h4" => 4u32, "h5" => 5u32, "h6" => 6u32, _ => 0u32 }
+}
+
+priv struct Flat {
+    out: str = ""
+    at: u64 = 0u64
+    marks: Vec<model.Mark> = []
+    /// The line ends that the next text takes first, two for a blank line.
+    breaks: u32 = 0u32
+    /// A mark or a bullet has just opened: no line end parts it from its text.
+    fresh: bool = false
+    /// Where each open element starts, and where its link goes.
+    open: Vec<(u64, str)> = []
+    /// The next number of each open list, none for a list of bullets.
+    lists: Vec<Option<u64>> = []
+    code: bool = false
+}
+
+priv fn Flat.part(mut p: Flat, breaks: u32) { if !p.fresh { p.breaks = std.num.max<u32>(p.breaks, breaks) } }
+
+priv fn Flat.flush(mut p: Flat) {
+    if p.out != "" {
+        for i in 0u32..p.breaks {
+            if i == 0u32 && p.out.ends_with("\n") { continue }
+            p.out.push("\n")
+            p.at += 1u64
+        }
+    }
+    p.breaks = 0u32
+}
+
+priv fn Flat.write(mut p: Flat, text: str) {
+    if text == "" { return }
+    p.flush()
+    p.fresh = false
+    p.out.push(text)
+    p.at += model.utf16_len(text)
+}
+
+priv fn Flat.begin(mut p: Flat, link: str = "") {
+    p.flush()
+    p.open.push((p.at, link.clone()))
+}
+
+/// Closes the last open element and marks its text.
+priv fn Flat.end(mut p: Flat, kind: Option<model.MarkKind>) {
+    if p.open.is_empty() { return }
+    let from = p.open[p.open.len() - 1u64].0
+    p.open.truncate(p.open.len() - 1u64)
+    if kind is .Some(k) && p.at > from { p.marks.push(model.Mark { kind: k.clone(), from, to: p.at }) }
+}
+
+/// The value of an attribute of a tag of `md`.
+priv fn attribute(tag: str, name: str) -> str {
+    let opening = " $name=\""
+    let from = (tag.find(opening) catch { NotFound => return "" }) + opening.len()
+    let to = tag.find_from("\"", from) catch { NotFound => return "" }
+    unescaped("${tag[from..to]}")
+}
+
+/// `md` writes these four entities only, the ampersand of the text among them: it comes last.
+priv fn unescaped(text: str) -> str {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+priv fn allowed(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:")
+}
+
+priv fn Flat.opened(mut p: Flat, name: str, tag: str) {
+    if name == "p" { p.part(2u32) }
+    else if name == "br" { p.part(1u32) }
+    else if name == "hr" { p.part(2u32); p.write("———"); p.part(2u32) }
+    else if name == "ul" || name == "ol" {
+        p.part(if p.lists.is_empty() { 2u32 } else { 1u32 })
+        let first = attribute(tag, "start")
+        p.lists.push(if name == "ul" { .None } else { .Some(std.num.parse_u64(first) catch { Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }) })
+    } else if name == "li" && !p.lists.is_empty() {
+        p.part(1u32)
+        p.begin()
+        let last = p.lists.len() - 1u64
+        if p.lists[last] is .Some(n) {
+            p.write("$n. ")
+            p.lists[last] = .Some(n + 1u64)
+        } else {
+            p.write("• ")
+        }
+        p.fresh = true
+    } else if name == "blockquote" || name == "pre" || heading(name) > 0u32 {
+        p.part(2u32)
+        p.begin()
+        p.code = p.code || name == "pre"
+        p.fresh = true
+    } else if name == "strong" || name == "em" || name == "code" {
+        p.begin()
+    } else if name == "a" {
+        p.begin(attribute(tag, "href"))
+    } else if name == "img" {
+        let (alt, source) = (attribute(tag, "alt"), attribute(tag, "src"))
+        p.write(if alt == "" { source.clone() } else if source == "" { alt.clone() } else { "$alt ($source)" })
+    }
+}
+
+priv fn Flat.closed(mut p: Flat, name: str) {
+    // Whatever follows a block is parted from it, even an empty one.
+    let block = name == "p" || name == "li" || name == "blockquote" || name == "pre" || name == "ul" || name == "ol"
+        || heading(name) > 0u32
+    if block { p.fresh = false }
+    if name == "strong" { p.end(.Some(.Bold)) }
+    else if name == "em" { p.end(.Some(.Italic)) }
+    // The code of a block is marked with its `pre`.
+    else if name == "code" { p.end(if p.code { .None } else { .Some(.Code) }) }
+    else if name == "a" {
+        if p.open.is_empty() { return }
+        let from = p.open[p.open.len() - 1u64].0
+        let url = p.open[p.open.len() - 1u64].1.clone()
+        if allowed(url) { p.end(.Some(.Link { url: url.clone() })) } else {
+            // A link that does not open keeps its address in sight.
+            let shown = p.at > from && !p.out.ends_with(url)
+            p.end(.None)
+            if shown && url != "" { p.write(" ($url)") }
+        }
+    } else if name == "li" && !p.lists.is_empty() {
+        // One margin for each list around, as the margins of Android add up.
+        p.end(if p.lists.len() > 1u64 { .Some(.Bullet) } else { .None })
+    } else if (name == "ul" || name == "ol") && !p.lists.is_empty() {
+        p.lists.truncate(p.lists.len() - 1u64)
+        p.part(if p.lists.is_empty() { 2u32 } else { 1u32 })
+    } else if name == "blockquote" {
+        p.end(.Some(.Quote))
+        p.part(2u32)
+    } else if name == "pre" {
+        p.code = false
+        p.end(.Some(.CodeBlock))
+        p.part(2u32)
+    } else if heading(name) > 0u32 {
+        p.end(.Some(.Heading { level: heading(name) }))
+        p.part(2u32)
+    }
+}
+
+/// What lies between two tags.
+priv fn Flat.between(mut p: Flat, raw: str) {
+    let text = unescaped(raw)
+    if p.code {
+        // The last line end of a block of code is not one of its lines.
+        p.write(if text.ends_with("\n") { "${text[0u64..text.len() - 1u64]}" } else { text.clone() })
+        return
+    }
+    let first = true
+    for line in text.split("\n") {
+        if !first { p.part(1u32) }
+        first = false
+        p.write(line)
+    }
+}
+
+/// A text of which nothing would show is given as it is.
+pub fn markdown_text(source: str) -> model.MarkedText {
+    let html = md.to_html_with(source, md.Options.commonmark())
+    let p = Flat {}
+    // `md` escapes every `<` of the text: each one here starts a tag.
+    let first = true
+    for piece in html.split("<") {
+        if first { first = false; p.between(piece); continue }
+        let end = piece.find(">") catch { NotFound => piece.len() }
+        let tag = piece[0u64..end]
+        let closing = tag.starts_with("/")
+        let from: u64 = if closing { 1u64 } else { 0u64 }
+        let space = tag.find(" ") catch { NotFound => tag.len() }
+        let name = tag[from..space]
+        if closing { p.closed(name) } else { p.opened(name, tag) }
+        if end < piece.len() { p.between(piece[end + 1u64..piece.len()]) }
+    }
+    if p.out == "" { return model.MarkedText { text: source.clone() } }
+    model.MarkedText { text: p.out.clone(), marks: p.marks.clone() }
+}
+
+/// Also used by the text cuts of the pages.
+fn slice(s: str, from: u64, to: u64) -> str {
+    if to <= from { return "" }
+    "${s[from..to]}"
+}

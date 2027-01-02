@@ -1,0 +1,348 @@
+/// What the sheet and the list show about the processing of one recording.
+namespace records
+
+/// Where « Ouvrir les réglages » leads.
+pub fn settings_destination(p: model.PipelinePresentation, input: model.PipelineInput) -> model.SettingsDestination {
+    let opens = if p.button is .Some(b) { b.action == .OpenSettings } else { false }
+    if !opens || step_of(p.steps, .Vtt).status != .Waiting { return .Synthesis }
+    if waiting_request(input) is .Some(request) {
+        let same = if input.local.phone_tree_uri is .Some(u) { u == request.folder_uri } else { false }
+        if !same { return .Storage }
+    }
+    .Transcription
+}
+
+priv fn step_of(steps: [model.PipelineStep], stage: model.PipelineStage) -> model.PipelineStep {
+    for s in steps {
+        if s.stage == stage { return s.clone() }
+    }
+    steps[0].clone()
+}
+
+priv fn waiting_request(input: model.PipelineInput) -> Option<model.AutomaticProcessingRequest> {
+    let found: Option<model.AutomaticProcessingRequest> = .None
+    for q in input.local.automatic_processing_requests {
+        if q.recording_name == input.recording.name && q.phase == .WaitingSettings { found = .Some(q.clone()) }
+    }
+    found
+}
+
+pub fn can_retry_suspended_synthesis(task: model.TranscriptionTask) -> bool {
+    let .Some(work) = task.synthesis else { return false }
+    let .Some(context) = work.context else { return false }
+    if task.phase != .Synthesizing || work.phase != .Suspended { return false }
+    work.staged_sha256.is_some() || has_text(context.vtt_sha256) && has_text(context.system_prompt)
+}
+
+priv fn has_text(o: Option<str>) -> bool {
+    if o is .Some(s) { !model.is_blank(s) } else { false }
+}
+
+/// A suspended transcription whose frozen context is incomplete can only be abandoned.
+pub fn is_local_transcription_abandon(task: model.TranscriptionTask) -> bool {
+    task.suspended && !task.phase.is_terminal() && task.phase != .Synthesizing
+        && (model.is_blank(task.mp3_sha256) || model.is_blank(task.encrypted_key_ref)
+            || model.is_blank(task.language) || model.is_blank(task.model))
+}
+
+priv fn step(stage: model.PipelineStage, status: model.PipelineStatus, label: str, move reason: Option<str>) -> model.PipelineStep {
+    model.PipelineStep { stage, status, label: label.clone(), reason }
+}
+
+priv fn button(action: model.PipelineAction, label: str, enabled: bool, secondary: bool) -> Option<model.PipelineButton> {
+    .Some(model.PipelineButton { action, label: label.clone(), enabled, secondary })
+}
+
+/// What the stages share: the recording and what Drive proves about it.
+priv struct Scene {
+    name: str
+    remote_present: [bool; 3]
+    remote_confirmed: [bool; 3]
+}
+
+priv fn kind_slot(kind: model.FileKind) -> u64 {
+    match kind {
+        .Mp3 => 0
+        .Vtt => 1
+        .Md => 2
+    }
+}
+
+priv fn present_on_drive(name: str, kind: model.FileKind, drive: Option<model.DriveListing>) -> bool {
+    let .Some(listing) = drive else { return false }
+    if kind == .Mp3 { return mp3_in_drive(name, listing) }
+    for file_name in listing.files.keys_view() {
+        if parse_file_name(file_name) is .Some(p) && p.name == name && p.kind == kind { return true }
+    }
+    false
+}
+
+priv fn scene(input: model.PipelineInput) -> Scene {
+    let name = input.recording.name.clone()
+    let present: [bool; 3] = [false, false, false]
+    let confirmed: [bool; 3] = [false, false, false]
+    let destination = drive_destination(input.local)
+    for kind in [model.FileKind.Mp3, model.FileKind.Vtt, model.FileKind.Md] {
+        let i = kind_slot(kind)
+        present[i] = present_on_drive(name, kind, input.drive)
+        if destination is .Some(to) && input.drive is .Some(d) {
+            confirmed[i] = has_confirmed_copy(name, kind, to, d.entries, input.local.drive_receipts)
+        }
+    }
+    Scene { name, remote_present: present, remote_confirmed: confirmed }
+}
+
+priv fn unverified(stage: model.PipelineStage) -> model.PipelineStep {
+    step(stage, .Todo, "Absent", .Some("Copie distante non vérifiée."))
+}
+
+/// The step of a file that is not on the phone but has a remote copy.
+priv fn remote_step(s: Scene, stage: model.PipelineStage, kind: model.FileKind) -> Option<model.PipelineStep> {
+    let i = kind_slot(kind)
+    if s.remote_confirmed[i] {
+        .Some(step(stage, .Done, "Sur Drive", .None))
+    } else if s.remote_present[i] {
+        .Some(unverified(stage))
+    } else {
+        .None
+    }
+}
+
+priv fn ordinal(rank: i32) -> str { if rank == 1 { "1er" } else { "${rank}e" } }
+
+priv fn waiting_reason(rank: Option<i32>) -> Option<str> {
+    let .Some(n) = rank else { return .None }
+    .Some("${ordinal(n)} dans la file. Aucun appel n'est parti.")
+}
+
+priv fn phone_step(input: model.PipelineInput, s: Scene, errors: model.StepErrors) -> model.PipelineStep {
+    if input.recording.phone_files.mp3.is_some() { return step(.Phone, .Done, "Fait", .None) }
+    if input.busy.recovering is .Some(n) && n == s.name {
+        return step(.Phone, .Running, "${input.busy.recovering_percent} %", .None)
+    }
+    if errors.recover is .Some(m) { return step(.Phone, .Error, "Erreur", .Some(m.clone())) }
+    if remote_step(s, .Phone, .Mp3) is .Some(done) { return done.clone() }
+    step(.Phone, .Todo, if input.recording.on_box { "Sur le boîtier" } else { "Absent" }, .None)
+}
+
+priv fn vtt_step(
+    input: model.PipelineInput,
+    s: Scene,
+    errors: model.StepErrors,
+    task: Option<model.TranscriptionTask>,
+    rank: Option<i32>,
+    vtt_error: Option<model.TranscriptionTask>,
+    waiting: Option<model.AutomaticProcessingRequest>,
+) -> model.PipelineStep {
+    let cancelling = if task is .Some(t) { t.phase == .CancelRequested } else { false }
+    let in_synthesis = if task is .Some(t) { t.phase == .Synthesizing } else { false }
+    let first = if rank is .Some(n) { n == 1 } else { false }
+    if cancelling || first && !in_synthesis {
+        let label = if cancelling {
+            "Annulation"
+        } else if task is .Some(t) && t.progress.is_some() {
+            "${std.num.clamp(((t.progress ?? 0.0) * 100.0).to_i32(), 0, 100)} %"
+        } else {
+            "Transcription"
+        }
+        return step(.Vtt, .Running, label, .None)
+    }
+    if rank.is_some() && !in_synthesis { return step(.Vtt, .Waiting, "En attente", waiting_reason(rank)) }
+    if vtt_error is .Some(t) {
+        if t.phase == .Submitting || t.phase == .UnknownSubmission {
+            return step(.Vtt, .Error, "Envoi incertain", .Some("La demande a peut-être été reçue. Vérifie le serveur, puis abandonne cet envoi pour pouvoir relancer."))
+        }
+        if is_local_transcription_abandon(t) {
+            return step(.Vtt, .Error, "Contexte incomplet", .Some("Le contexte de transcription est incomplet. Abandonne cette tâche pour pouvoir relancer."))
+        }
+        let reason = if t.suspension_reason is .Some(r) {
+            r.clone()
+        } else if t.error is .Some(e) {
+            e.clone()
+        } else {
+            "Transcription impossible."
+        }
+        return step(.Vtt, .Error, "Erreur", .Some(reason))
+    }
+    let has_vtt = input.recording.phone_files.vtt.is_some()
+    if errors.transcribe is .Some(m) && !has_vtt { return step(.Vtt, .Error, "Erreur", .Some(m.clone())) }
+    if waiting is .Some(q) { return step(.Vtt, .Waiting, "À configurer", q.reason.clone()) }
+    if has_vtt { return step(.Vtt, .Done, "Fait", .None) }
+    if remote_step(s, .Vtt, .Vtt) is .Some(done) { return done.clone() }
+    step(.Vtt, .Todo, if input.recording.phone_files.mp3.is_none() { "Absent" } else { "À faire" }, .None)
+}
+
+priv fn md_step(
+    input: model.PipelineInput,
+    s: Scene,
+    task: Option<model.TranscriptionTask>,
+    rank: Option<i32>,
+    md_suspended: bool,
+    retry: bool,
+) -> model.PipelineStep needs { model.Now } {
+    let synthesis: Option<model.SynthesisWork> = if task is .Some(t) { t.synthesis.clone() } else { .None }
+    if task is .Some(t) && t.phase == .Synthesizing && rank is .Some(n) {
+        if n != 1 { return step(.Md, .Waiting, "En attente", waiting_reason(rank)) }
+        let attempt: i32 = if synthesis is .Some(w) { std.num.max(w.attempts, 1) } else { 1 }
+        let reason: Option<str> = .None
+        if synthesis is .Some(w) && w.phase == .Ready && w.next_attempt_at_millis is .Some(at) {
+            let local = model.Now.local(at)
+            reason = .Some("Nouvelle tentative à ${model.padded(local.hour, 2)}:${model.padded(local.minute, 2)}")
+        }
+        return step(.Md, .Running, "Synthèse $attempt/3", reason)
+    }
+    if md_suspended {
+        let reason = if !retry {
+            "Relance indisponible : contexte de synthèse incomplet."
+        } else if synthesis is .Some(w) && w.suspension_reason is .Some(r) {
+            r.clone()
+        } else if task is .Some(t) && t.suspension_reason is .Some(r) {
+            r.clone()
+        } else {
+            "Synthèse suspendue."
+        }
+        return step(.Md, .Error, "Suspendue", .Some(reason))
+    }
+    let has_md = input.recording.phone_files.md.is_some()
+    if has_md && input.provenance == .Stale { return step(.Md, .Todo, "Ancien VTT", .Some("Cette synthèse utilise l'ancien VTT.")) }
+    if has_md { return step(.Md, .Done, "Fait", .None) }
+    if remote_step(s, .Md, .Md) is .Some(done) { return done.clone() }
+    if input.recording.phone_files.mp3.is_none() { return step(.Md, .Todo, "Absent", .None) }
+    if !input.synthesis_configured { return step(.Md, .Todo, "À configurer", .Some("Configure la synthèse dans les réglages.")) }
+    step(.Md, .Todo, "À faire", .None)
+}
+
+priv fn drive_step(input: model.PipelineInput, s: Scene, errors: model.StepErrors) -> model.PipelineStep {
+    if input.busy.sending is .Some(n) && n == s.name { return step(.Drive, .Running, "Envoi", .None) }
+    if errors.send is .Some(m) { return step(.Drive, .Error, "Erreur", .Some(m.clone())) }
+    if input.local.drive_enabled && input.drive is .Some(d) && drive_destination(input.local) is .Some(to) {
+        if is_drive_complete(input.recording, input.local.drive_send_formats, to, d.entries, input.document_hashes, input.local.drive_receipts) {
+            return step(.Drive, .Done, "Sur Drive", .None)
+        }
+    }
+    step(.Drive, .Todo, if input.local.drive_enabled { "À faire" } else { "Désactivé" }, .None)
+}
+
+pub fn calculate_pipeline(input: model.PipelineInput) -> model.PipelinePresentation needs { model.Now } {
+    let s = scene(input)
+    let errors = input.local.errors.get_cloned(s.name) ?? model.StepErrors {}
+    let active: Vec<model.TranscriptionTask> = [
+        t.clone() for t in input.local.transcription_tasks
+        if !t.phase.is_terminal() && !t.suspended && t.phase != .CancelRequested
+    ]
+    active.sort_by({ a, b => std.text.cmp(a.recording_name, b.recording_name) })
+    let rank: Option<i32> = .None
+    let task: Option<model.TranscriptionTask> = .None
+    for i in 0..active.len() {
+        if active[i].recording_name == s.name {
+            rank = .Some((i + 1).to_i32())
+            task = .Some(active[i].clone())
+            break
+        }
+    }
+    if task.is_none() {
+        for t in input.local.transcription_tasks {
+            if t.recording_name == s.name { task = .Some(t.clone()) }
+        }
+    }
+    let cancelling = if task is .Some(t) { t.phase == .CancelRequested } else { false }
+    let recovering = if input.busy.recovering is .Some(n) { n == s.name } else { false }
+    let waiting = if recovering || rank.is_some() || cancelling { Option<model.AutomaticProcessingRequest>.None } else { waiting_request(input) }
+    let vtt_error: Option<model.TranscriptionTask> = .None
+    if task is .Some(t) && t.phase != .Synthesizing && (t.phase == .Failed || t.suspended) { vtt_error = .Some(t.clone()) }
+    let suspended_work = if task is .Some(t) && t.synthesis is .Some(w) { w.phase == .Suspended } else { false }
+    let md_suspended = suspended_work && input.synthesis_configured
+    let retry = if task is .Some(t) { can_retry_suspended_synthesis(t) } else { false }
+    let phone = phone_step(input, s, errors)
+    let vtt = vtt_step(input, s, errors, task, rank, vtt_error, waiting)
+    let md = md_step(input, s, task, rank, md_suspended, retry)
+    let drive = drive_step(input, s, errors)
+    let action = pipeline_button(input, errors, task, rank, vtt_error, waiting.is_some() && vtt.status == .Waiting, vtt.status, drive.status, md_suspended, retry)
+    let badge = pipeline_badge(input, phone, vtt, md, drive)
+    let steps: Vec<model.PipelineStep> = [phone, vtt, md, drive]
+    let reason: Option<model.PipelineReason> = .None
+    for st in steps {
+        if st.reason is .Some(text) {
+            reason = .Some(model.PipelineReason { stage: st.stage, text: text.clone() })
+            break
+        }
+    }
+    model.PipelinePresentation { steps, reason, button: action, badge, queue_rank: rank }
+}
+
+priv fn something_to_send(input: model.PipelineInput) -> bool {
+    let one: [model.Recording; 1] = [input.recording.clone()]
+    !to_send_current(one, input.drive, input.local, input.document_hashes).is_empty()
+}
+
+priv fn pipeline_button(
+    input: model.PipelineInput,
+    errors: model.StepErrors,
+    task: Option<model.TranscriptionTask>,
+    rank: Option<i32>,
+    vtt_error: Option<model.TranscriptionTask>,
+    open_waiting: bool,
+    vtt: model.PipelineStatus,
+    drive: model.PipelineStatus,
+    md_suspended: bool,
+    retry: bool,
+) -> Option<model.PipelineButton> {
+    let files = input.recording.phone_files.clone()
+    let has_mp3 = files.mp3.is_some()
+    let has_vtt = files.vtt.is_some()
+    let has_md = files.md.is_some()
+    if task is .Some(t) && t.phase == .CancelRequested { return button(.CancelVtt, "Annulation en cours", false, true) }
+    if rank is .Some(n) {
+        if n != 1 { return button(.RemoveFromQueue, "Retirer de la file", true, true) }
+        if task is .Some(t) && t.phase == .Synthesizing { return button(.CancelMd, "Annuler la synthèse", true, true) }
+        return button(.CancelVtt, "Annuler la transcription", true, true)
+    }
+    if input.busy.recovering is .Some(n) && n == input.recording.name { return .None }
+    if errors.recover.is_some() { return button(.RetryRecovery, "Réessayer", input.connected, false) }
+    if !has_mp3 && input.recording.on_box { return button(.Recover, "Récupérer", input.connected, false) }
+    if open_waiting { return button(.OpenSettings, "Ouvrir les réglages", true, false) }
+    if !has_mp3 {
+        if input.local.drive_enabled && something_to_send(input) { return button(.Send, "Envoyer sur Drive", true, false) }
+        return .None
+    }
+    // A stuck task is abandoned by cancelling, which needs no server call without an identifier.
+    if vtt_error is .Some(t) {
+        if t.suspended && (t.phase == .Submitting || t.phase == .UnknownSubmission) {
+            return button(.CancelVtt, "Abandonner cet envoi", true, true)
+        }
+        if is_local_transcription_abandon(t) { return button(.CancelVtt, "Abandonner la tâche", true, true) }
+    }
+    if vtt == .Error { return button(.RetryVtt, "Réessayer le VTT", true, false) }
+    if !has_vtt && !has_md { return button(.CreateVttAndMd, "Créer le VTT et le MD", true, false) }
+    if !has_vtt { return button(.CreateVtt, "Créer le VTT", true, false) }
+    if md_suspended { return button(.RetryMd, "Relancer le MD", retry, false) }
+    if !has_md && !input.synthesis_configured { return button(.OpenSettings, "Ouvrir les réglages", true, false) }
+    if !has_md { return button(.CreateMd, "Créer le MD", true, false) }
+    if input.provenance == .Stale { return button(.RedoMd, "Relancer le MD", true, false) }
+    if errors.send.is_some() && input.local.drive_enabled { return button(.RetrySend, "Réessayer l'envoi", true, false) }
+    if input.local.drive_enabled && drive == .Todo && something_to_send(input) { return button(.Send, "Envoyer sur Drive", true, false) }
+    .None
+}
+
+priv fn pipeline_badge(
+    input: model.PipelineInput,
+    phone: model.PipelineStep,
+    vtt: model.PipelineStep,
+    md: model.PipelineStep,
+    drive: model.PipelineStep,
+) -> str {
+    let all: [model.PipelineStatus; 4] = [phone.status, vtt.status, md.status, drive.status]
+    if all.any({ x => x == .Error }) { return "Erreur" }
+    if phone.status == .Running { return "Récupération ${input.busy.recovering_percent} %" }
+    if vtt.status == .Running {
+        return if vtt.label.ends_with("%") { "Transcription ${vtt.label}" } else { "Transcription…" }
+    }
+    if md.status == .Running { return "Synthèse…" }
+    if drive.status == .Running { return "Envoi…" }
+    if all.any({ x => x == .Waiting }) { return "En attente" }
+    if drive.status == .Done && md.status == .Done && vtt.status == .Done { return "Sur Drive" }
+    if md.status == .Done { return "MD" }
+    if vtt.status == .Done { return "VTT" }
+    if phone.status == .Done { return "MP3" }
+    if input.recording.on_box { "Sur le boîtier" } else { "Absent" }
+}

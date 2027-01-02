@@ -1,0 +1,145 @@
+namespace app
+
+priv fn cd_name(name: str, kind: str) -> str { "Call-$name.$kind" }
+
+/// Two recordings on the three levels, read by a refresh.
+priv fn cd_world() -> app.Core
+needs { state.Disk, state.DiskFake, CoreMachine, model.FolderFake, BoxFake, CloudFake } {
+    let local = ck_state()
+    local.box_list = []
+    local.drive_enabled = true
+    local.chosen_folder_id = .Some("root")
+    local.drive_receipts = [model.DriveReceipt {
+        destination: model.DriveDestination { account: "someone@example.invalid", folder_id: "root" }
+        file_name: cd_name(CK_A, "mp3")
+        drive_file_id: "d-$CK_A"
+        sha256: "0"
+    }]
+    let core = ck_core(local)
+    let files: Vec<model.DriveFile> = []
+    for name in [CK_A, CK_B] {
+        model.FolderFake.put("folder", cd_name(name, "mp3"), ck_mp3())
+        files.push(model.DriveFile { id: "d-$name", name: cd_name(name, "mp3"), size: 600 })
+    }
+    CloudFake.drive_files(files)
+    BoxFake.entries([ck_entry(CK_A), ck_entry(CK_B)])
+    run_core_job(core, .Refresh)
+    core
+}
+
+priv fn cd_box_answers() needs { box.LinkFake } {
+    box.LinkFake.on(box.CMD_DELETE, [box.reply(box.CMD_DELETE, [0])])
+    box.LinkFake.on(box.CMD_BEFORE_LIST, [box.reply(box.CMD_BEFORE_LIST, [0])])
+    box.LinkFake.on(box.CMD_LIST, [box.reply(box.CMD_LIST, [2])])
+}
+
+test "a failure on the phone does not stop the box, and is told" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        cd_box_answers()
+        request_deletion(core, .Everywhere, [CK_A, CK_B])
+        assert ck_live(core).deletion_request is .Some(plan) && plan.targets.len() == 2
+        let job = confirm_deletion(core)
+        assert ck_live(core).deleting
+        assert confirm_deletion(core).is_none()
+        request_deletion(core, .Everywhere, [CK_A])
+        assert ck_live(core).notice == .Some("Suppression en cours.")
+        model.FolderFake.fail_next("delete", model.Failed { why: .Phone, message: "refusé" })
+        if job is .Some(j) { run_core_job(core, j) }
+        assert CloudFake.trashed() == ["d-$CK_B", "d-$CK_A"]
+        assert core.repo.get().drive_receipts.is_empty()
+        assert model.FolderFake.content("folder", cd_name(CK_B, "mp3")).is_some()
+        assert model.FolderFake.content("folder", cd_name(CK_A, "mp3")).is_none()
+        assert core.repo.get().box_list.is_empty()
+        assert BoxFake.box_calls().contains("hold")
+        assert ck_live(core).notice is .Some(text) && text.starts_with("Suppression incomplète : Téléphone")
+        assert !ck_live(core).deleting && core.live.with({ mut v => v.works }) == 0
+        core.release()
+    }
+}
+
+test "a box out of reach fails its level only, and a refused trash keeps the receipt" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        BoxFake.out_of_range(true)
+        CloudFake.refuse_trash("d-$CK_A")
+        request_deletion(core, .Everywhere, [CK_A])
+        if confirm_deletion(core) is .Some(j) { run_core_job(core, j) }
+        assert core.repo.get().drive_receipts.len() == 1
+        assert model.FolderFake.content("folder", cd_name(CK_A, "mp3")).is_none()
+        assert model.LogFake.lines().contains("BLE erreur : Boîtier : hors de portée")
+        assert ck_live(core).notice is .Some(text) && text.starts_with("Suppression incomplète : Drive")
+        core.release()
+    }
+}
+
+test "one busy name blocks the whole batch, a name outside does not" {
+    let busy = unified_deletion_busy_names(["a", "b"], ["c", "b"], ["c"])
+    assert busy == ["b"]
+    let local = model.LocalState { automatic_processing_requests: [] }
+    assert deletion_protected_names(local, ["a"], ["a", "b"]) == ["a", "b"]
+}
+
+test "a send admitted before the confirmation blocks it, and nothing to delete says so" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        request_deletion(core, .FreeSpace, ["20250101000000"])
+        assert ck_live(core).notice == .Some("Rien à supprimer.")
+        dismiss_notice(core)
+        assert ck_live(core).notice.is_none()
+        request_deletion(core, .FreeSpace, [CK_A])
+        let admitted = core.deletion_guard.admit_send([CK_A])
+        if confirm_deletion(core) is .Some(j) { run_core_job(core, j) }
+        assert ck_live(core).notice == .Some("Enregistrements occupés : $CK_A")
+        assert model.FolderFake.content("folder", cd_name(CK_A, "mp3")).is_some()
+        if admitted is .Some(id) { core.deletion_guard.close(id) }
+        request_deletion(core, .FreeSpace, [CK_A])
+        cancel_deletion(core)
+        assert confirm_deletion(core).is_none()
+        core.release()
+    }
+}
+
+test "a box level asks for Bluetooth first, and a change since the confirmation reduces the plan" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        PhoneFake.without_bluetooth()
+        request_deletion(core, .Everywhere, [CK_A])
+        assert ck_live(core).deletion_request.is_none()
+        assert PhoneFake.asked().contains(.BluetoothPermission)
+        PhoneFake.grant_bluetooth()
+        assert on_bluetooth_permission(core, true).is_none()
+        assert ck_live(core).deletion_request.is_some()
+        cd_box_answers()
+        model.Folder.delete("folder", cd_name(CK_A, "mp3")) catch { _ => { assert false } }
+        if confirm_deletion(core) is .Some(j) { run_core_job(core, j) }
+        assert model.LogFake.lines().any({ l => l.contains("Suppression réduite") })
+        core.release()
+    }
+}
+
+test "only a deletion confirmed from the page, with files of the phone, cuts its player" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        for (open, mode, cut) in [(true, model.DeletionMode.Everywhere, true), (true, .FreeSpace, false), (false, .Everywhere, false)] {
+            let core = cd_world()
+            show_recording(core, if open { .Some(CK_A.clone()) } else { .None })
+            request_deletion(core, mode, [CK_A])
+            assert ck_live(core).deletion_request is .Some(_)
+            let job = confirm_deletion(core)
+            assert core.live.with({ mut v => v.deletion_cuts_player }) == cut
+            let phone = core.live.with({ mut v => v.phone.clone() })
+            let shown = built_from(app.Sources { local: core.repo.get(), live: ck_live(core), phone }).model
+            assert shown.deleting
+            assert record_keys(shown, .Some(CK_A.clone()), cut).audio.is_none() == cut
+            if job is .Some(j) { run_core_job(core, j) }
+            show_recording(core, .Some(CK_B.clone()))
+            assert !core.live.with({ mut v => v.deletion_cuts_player })
+            core.release()
+        }
+    }
+}

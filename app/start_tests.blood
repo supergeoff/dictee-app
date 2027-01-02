@@ -1,0 +1,25 @@
+namespace app
+
+/// What the start asks of the journal, in order.
+shareable service Asked { fn all() -> Vec<str>; }
+
+layer Asked.Noted: state.Journal, model.Log, Asked {
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn revision() -> u64 { 0 }
+    fn purge() { std.sync.Shared.with_mutex(said, { mut s => s.push("purge") }) }
+    fn lines() -> Vec<model.JournalLine> fails { model.Failed } { [] }
+    fn export_text() -> str fails { model.Failed } { "" }
+    fn export(dir: str) -> str fails { model.Failed } { dir.clone() }
+    fn clear() { std.sync.Shared.with_mutex(said, { mut s => s.push("clear") }) }
+    fn add(source: model.Source, message: str) { std.sync.Shared.with_mutex(said, { mut s => s.push("${source.name()} $message") }) }
+    fn error(source: model.Source, message: str) { std.sync.Shared.with_mutex(said, { mut s => s.push("${source.name()} erreur : $message") }) }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex(said, { mut s => s.clone() }) }
+}
+
+test "the start purges the journal, then writes the version" {
+    provide { std.sys.MemFs, Asked.Noted } {
+        start_journal("files", "9.9", "15")
+        assert Asked.all() == ["purge", "APP dictee 9.9 sur Android 15"]
+    }
+}

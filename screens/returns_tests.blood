@@ -1,0 +1,42 @@
+/// A return pasted in a field of one line: what the page keeps, then asks to save.
+namespace screens
+
+/// `BloodEditor.publish`: the whole text of the native editor.
+priv fn published(mut s: screens.Screen, name: str, value: str, t: u64) needs { ui.WindowHost } {
+    focused_on(mut s, name, t)
+    let id = s.surface.inner.window.focused()
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(id.bits)
+    data.push_u64_le(s.shown.fields.list[s.shown.fields.index(name)].editor.revision)
+    data.push_bytes(std.bytes.of_str(value))
+    let end = value.len.to_i32()
+    let _ = s.event(0u64, ui.engine.HostEvent { kind: ui.android.EV_EDIT, mods: 0u32, a: end, b: end, t_ns: t + SEC }, data.view_of())
+    let _ = frame(mut s, t + SEC + 1u64)
+    let _ = frame(mut s, t + SEC + 2u64)
+}
+
+priv fn seen_returns(text: str) -> str { text.replace("\n", "|").replace("\r", "~") }
+
+test "the returns of a paste go to the settings" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Transcription"])
+        let out: Vec<str> = []
+        for (i, name, value) in [(0u64, URL_FIELD, "https://a.example/v1\n"), (1u64, KEY_FIELD, "sk\nabc\r\n"), (2u64, LANGUAGE_FIELD, "f\nr\n"), (3u64, MODEL_FIELD, "m\n1\n"), (4u64, TERM_FIELD, "Un\nDeux\nTrois\n")] {
+            published(mut s, name, value, (20u64 + 5u64 * i) * SEC)
+            out.push(seen_returns(s.shown.fields.value(name)))
+        }
+        assert std.text.join(out, " ; ") == "https://a.example/v1| ; sk|abc~| ; f|r| ; m|1| ; Un|Deux|Trois|"
+        let asked = s.shown.settings.transcription.submit(7u64)
+        let .Some(.SaveTranscription { settings, secret, .. }) = asked else { assert false
+            return }
+        assert "${seen_returns(settings.base_url)} ; ${seen_returns(secret.text)} ; ${seen_returns(settings.language)} ; ${seen_returns(settings.model)} ; ${seen_returns(settings.glossary)}" ==
+            "https://a.example/v1 ; sk|abc~| ; f|r ; m|1 ; Alpha|Bêta|Un|Deux|Trois"
+    }
+}
+
+test "the name of a speaker refuses a return inside and drops the last one" {
+    assert work.validate_speaker_name("Alix\n") is .Some(a) && a == "Alix"
+    assert work.validate_speaker_name("Al\nix") is .None
+    assert model.trim("Dossier\n") == "Dossier" && model.trim("A\nB\n") == "A\nB"
+    assert !state.is_valid_transcription_base_url("https://a\n.example/v1") && !state.is_valid_transcription_base_url("https://a .example/v1")
+}

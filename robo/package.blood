@@ -1,0 +1,21 @@
+/// The tests of the Android side, run over Robolectric by `tools.main -- robolectric`. The `shim_*` files are
+/// copies of the exports of `host`, made by `tools`.
+Package {
+    name: "robo"
+    entry: "robo.main"
+    deps: [
+        Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "state", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "work", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "app", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "droid", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "drive", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jni", allow_ffi: true }
+        Dep { name: "box", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "screens", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["Java_*", "blood_android_*", "blood_last_trap_code", "@indirect"] }
+}

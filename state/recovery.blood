@@ -1,0 +1,132 @@
+/// Serialises the transfers and marks an MP3 durably before it may be written.
+namespace state
+
+/// Creating a task that reads an MP3 takes the same lock.
+pub linear struct RecoverySafety {
+    priv repo: Repo
+    priv transfer: std.sync.Shared<std.sync.Semaphore>
+    priv line: std.sync.Shared<std.sync.Mutex<Line>>
+    /// Never given: only a wait that ends by its timeout.
+    priv pause: std.sync.Shared<std.sync.Semaphore>
+}
+
+/// Who waits for the lock, in the order of arrival: the semaphore alone keeps none.
+priv struct Line {
+    waiting: Vec<u64> = []
+    count: u64 = 0
+}
+
+/// Takes its own handle on the repository.
+pub fn RecoverySafety.new(move repo: Repo) -> RecoverySafety {
+    RecoverySafety {
+        repo
+        transfer: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1))
+        line: std.sync.Shared.new_mutex<Line>(Line {})
+        pause: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0))
+    }
+}
+
+pub fn RecoverySafety.share(s: RecoverySafety) -> RecoverySafety {
+    RecoverySafety { repo: s.repo.share(), transfer: s.transfer.share(), line: s.line.share(), pause: s.pause.share() }
+}
+
+pub fn RecoverySafety.release(move s: RecoverySafety) {
+    let RecoverySafety { repo, transfer, line, pause } = s
+    repo.release()
+    std.sync.Shared.release(move transfer)
+    std.sync.Shared.release_mutex(move line)
+    std.sync.Shared.release(move pause)
+}
+
+priv const POLL_NS: i64 = 20_000_000
+
+/// Waits for the lock like a fair mutex: first come first served, and a cancelled task gives up.
+priv fn take(s: RecoverySafety) fails { model.Failed } {
+    let limit = std.time.Duration { ns: POLL_NS }
+    let ticket = std.sync.Shared.with_mutex(s.line, { mut l =>
+        l.count += 1
+        l.waiting.push(l.count)
+        l.count
+    })
+    defer std.sync.Shared.with_mutex(s.line, { mut l => l.waiting.retain({ t => t != ticket }) })
+    loop {
+        let first = std.sync.Shared.with_mutex(s.line, { mut l => l.waiting[0] == ticket })
+        if first && std.sync.Shared.with(s.transfer, { t => t.try_acquire_one() }) { return }
+        if std.tasks.scope_cancelled() { fail model.Failed { why: .Cancelled, message: "" } }
+        if first {
+            if std.sync.Shared.with(s.transfer, { t => t.acquire_timeout(1, limit) }) { return }
+        } else {
+            let _ = std.sync.Shared.with(s.pause, { t => t.acquire_timeout(1, limit) })
+        }
+    }
+}
+
+priv fn give(s: RecoverySafety) { std.sync.Shared.with(s.transfer, { t => t.release(1) }) }
+
+@inline
+pub fn RecoverySafety.with_transfer_lock<R>(s: RecoverySafety, block: () -> R fails E) -> R fails { model.Failed, E } {
+    if s.repo.problem() is .Some(failure) { fail failure.clone() }
+    take(s)?
+    defer give(s)
+    block()?
+}
+
+/// `on_waited` runs, before `block`, when the lock took more than `threshold_ms` to get.
+@inline
+pub fn RecoverySafety.with_transfer_lock_watched<R>(
+    s: RecoverySafety,
+    threshold_ms: i64,
+    on_waited: () -> (),
+    block: () -> R fails E,
+) -> R needs { model.Now } fails { model.Failed, E } {
+    if s.repo.problem() is .Some(failure) { fail failure.clone() }
+    let started = model.Now.ms()
+    take(s)?
+    defer give(s)
+    if model.Now.ms() - started > threshold_ms { on_waited() }
+    block()?
+}
+
+priv fn guard(e: model.Failed) -> model.Failed {
+    if e.why == .Cancelled { return e.clone() }
+    model.Failed { why: .Guard, message: "Impossible de sécuriser la récupération : ${e.message}", detail: e.detail.clone() }
+}
+
+priv const INTERRUPTED: str = "Récupération interrompue ou en cours"
+
+/// Refused while a transcription uses the recording; also records the automatic processing wish.
+pub fn RecoverySafety.begin_in(s: RecoverySafety, name: str, folder_uri: str, process_after: bool)
+needs { Disk, model.Bell, model.Ids } fails { model.Failed } {
+    try {
+        let _ = s.repo.update_durably({ mut local =>
+            for task in local.transcription_tasks {
+                if !task.phase.is_terminal() && task.recording_name == name {
+                    fail model.Failed { why: .Other, message: "Enregistrement utilisé par une transcription active" }
+                }
+            }
+            with_error(mut local, name, .Recover, INTERRUPTED)
+            begin_automatic_recovery(mut local, name, folder_uri, model.Ids.uuid(), process_after)
+        })?
+    } catch {
+        e => fail guard(e)
+    }
+}
+
+priv fn settle(mut s: model.LocalState, result: model.RecoveryResult) {
+    match result {
+        .Ok { name, .. } => without_error(mut s, name, .Recover)
+        .Failed { name, reason, .. } => with_error(mut s, name, .Recover, reason)
+    }
+}
+
+pub fn RecoverySafety.finish_in(s: RecoverySafety, result: model.RecoveryResult, folder_uri: str)
+needs { Disk, model.Bell } fails { model.Failed } {
+    try {
+        let _ = s.repo.update_durably({ mut local =>
+            settle(mut local, result)
+            finish_automatic_recovery(mut local, result, folder_uri)
+        })?
+    } catch {
+        e => fail guard(e)
+    }
+}

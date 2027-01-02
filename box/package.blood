@@ -1,0 +1,7 @@
+/// The box: frames, session, settings and deletion.
+Package {
+    name: "box"
+    deps: [
+        Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,290 @@
+namespace state
+
+priv fn task(phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "local", recording_name: "synthetic", mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "folder",
+        mp3_sha256: "hash", server_address: "https://example.invalid/v1", encrypted_key_ref: "ref", language: "fr",
+        model: "model", phase,
+    }
+}
+
+priv fn work(phase: model.SynthesisPhase) -> model.SynthesisWork {
+    model.SynthesisWork {
+        phase, md_name: "a.md", replace_md: false,
+        context: .Some(model.SynthesisContext {
+            base_url: "https://example.invalid/v1", credential_ref: "k", model: "m", prompt_template: "p",
+            metadata: model.PromptMetadata { r#type: "Note", date: "d", duree: "1 min" },
+            system_prompt: .None, vtt_sha256: .Some("h"),
+        }),
+        attempts: 1, next_attempt_at_millis: .Some(5), staged_sha256: .None, suspension_reason: .None,
+    }
+}
+
+priv fn full() -> model.LocalState {
+    let s = model.LocalState {
+        device_address: .Some("AA:BB"), device_name: .Some("boitier"),
+        box_list: [model.Entry { name: "20261030160502", size: 4_000_000_000, flag: 1 }],
+        phone_tree_uri: .Some("content://synthetic/tree"), drive_enabled: true, drive_account: .Some("account-1"),
+        known_folders: [model.KnownFolder { id: "f", name: "Synthetic", origin: .Picked }],
+        chosen_folder_id: .Some("f"), theme: .Dark, auto_process_after_recovery: true,
+        drive_send_choice: .DocumentsOnly, drive_send_formats: [.Mp3, .Md],
+        drive_receipts: [model.DriveReceipt {
+            destination: model.DriveDestination { account: "account-1", folder_id: "f" },
+            file_name: "Note.vtt", drive_file_id: "id", sha256: "abc",
+        }],
+        box_status: .Some(model.BoxStatus {
+            battery_percent: 77, total_mb: 0xffff_ffff, free_mb: 0x0123_4567, noise: 7, segment_duration: 2,
+            backlight: 0xfe,
+        }),
+        speaker_names: [model.SpeakerName { name: "Marie", last_used_at: 2000 }],
+    }
+    with_error(mut s, "n", .Send, "a/b \"q\"\n")
+    s.recording_subjects.insert("n", "Sujet synthétique")
+    s.automatic_processing_requests = [model.AutomaticProcessingRequest {
+        id: "r", recording_name: "n", folder_uri: "u", phase: .WaitingSettings, reason: .Some("settings"),
+    }]
+    s.synthesis_provenance = [model.SynthesisProvenance {
+        folder_uri: "u", md_name: "a.md", model: "m", vtt_sha256: "v", md_sha256: "d",
+    }]
+    s.transcription_settings = model.TranscriptionSettings {
+        base_url: "https://example.invalid/v1", language: "en", model: "m", credential_ref: .Some("c"),
+        glossary: " NeMo \nTerme (a, b)",
+    }
+    s.synthesis_settings = model.SynthesisSettings { model: "m2", prompt: "prompt-2" }
+    let t = task(.Synthesizing)
+    t.progress = .Some(0.5)
+    t.server_id = .Some("job")
+    t.subject_attempted = true
+    t.glossary = "Original\nNeMo"
+    t.synthesis = .Some(work(.Ready))
+    s.transcription_tasks = [t]
+    s
+}
+
+priv fn load_error(content: str) -> str {
+    let got = try decode_state(content)
+    match got {
+        .Ok(_) => "loaded"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "the written file has the keys of older versions, in their order" {
+    let s = model.LocalState { device_name: .Some("a/b"), synthesis_settings: model.SynthesisSettings { prompt: "p" } }
+    let expected = r#"{
+  "version": 10,
+  "deviceAddress": null,
+  "deviceName": "a/b",
+  "boxList": [],
+  "phoneTreeUri": null,
+  "driveEnabled": false,
+  "driveAccount": null,
+  "knownFolders": [],
+  "chosenFolderId": null,
+  "errors": {},
+  "theme": "SYSTEM",
+  "transcriptionAddressNeedsReview": false,
+  "transcriptionSettings": {
+    "baseUrl": "/v1",
+    "language": "auto",
+    "model": "dictee-diarize",
+    "credentialRef": null,
+    "glossary": ""
+  },
+  "synthesisSettings": {
+    "baseUrl": "/v1",
+    "model": "",
+    "credentialRef": null,
+    "prompt": "p"
+  },
+  "synthesisProvenance": [],
+  "recordingSubjects": {},
+  "autoProcessAfterRecovery": false,
+  "automaticProcessingRequests": [],
+  "driveSendChoice": "ALL_FILES",
+  "driveSendFormats": [
+    "VTT"
+  ],
+  "driveReceipts": [],
+  "boxStatus": null,
+  "speakerNames": [],
+  "transcriptionTasks": []
+}"#
+    assert encode_state(s)? == expected
+}
+
+test "a full state comes back equal, and writes the same bytes again" {
+    let s = full()
+    let written = encode_state(s)?
+    let back = decode_state(written)?
+    assert back == s
+    assert encode_state(back)? == written
+    assert written.contains("\"progress\": 0.5")
+    assert written.contains("\"SEND\": \"a/b \\\"q\\\"\\n\"")
+    let none: Vec<model.FileKind> = []
+    for formats in [none, [model.FileKind.Vtt]] {
+        s.drive_send_formats = formats.clone()
+        assert decode_state(encode_state(s)?)?.drive_send_formats == formats
+    }
+}
+
+test "a null field of the 0.1.5 state is an absent one" {
+    let s = decode_state("{\"deviceAddress\":null,\"driveFolderId\":\"D1\",\"driveFolderName\":null,\"driveFolderPicked\":false,\"records\":{}}")?
+    assert s.device_address.is_none() && s.chosen_folder_id == .Some("D1")
+    assert s.known_folders == [model.KnownFolder { id: "D1", name: "dictee", origin: .Created }]
+    let bare = decode_state("{\"deviceName\":null,\"driveFolderId\":\"D1\",\"driveFolderPicked\":null}")?
+    assert bare.known_folders == s.known_folders
+}
+
+test "only an absent version migrates the 0.1.5 state" {
+    let bare = decode_state("{\"deviceAddress\":\"A\",\"deviceName\":\"B\",\"driveEnabled\":true,\"theme\":\"DARK\"}")?
+    assert bare == model.LocalState { device_address: .Some("A"), device_name: .Some("B") }
+    let drive = decode_state("{\"driveFolderId\":\"f\"}")?
+    assert drive.drive_enabled && drive.chosen_folder_id == .Some("f")
+    assert drive.known_folders == [model.KnownFolder { id: "f", name: "dictee", origin: .Created }]
+    let picked = decode_state("{\"driveFolderId\":\"f\",\"driveFolderName\":\"n\",\"driveFolderPicked\":true}")?
+    assert picked.known_folders == [model.KnownFolder { id: "f", name: "n", origin: .Picked }]
+}
+
+test "an invalid settings address becomes /v1, and only transcription asks for a review" {
+    let s = decode_state("{\"version\":4,\"transcriptionSettings\":{\"baseUrl\":\"ftp://x/v1\"},\"synthesisSettings\":{\"baseUrl\":\"http://x/v2\"}}")?
+    assert s.transcription_settings.base_url == "/v1" && s.transcription_address_needs_review
+    assert s.synthesis_settings.base_url == "/v1"
+    let only = decode_state("{\"version\":4,\"synthesisSettings\":{\"baseUrl\":\"bad\"}}")?
+    assert !only.transcription_address_needs_review
+}
+
+test "the previous default prompt follows the new one, any other is kept" {
+    let new_prompt = model.DEFAULT_SYNTHESIS_PROMPT
+    let cut_at = new_prompt.find("Quand les")?
+    let resume = new_prompt.find("Indique explicitement")?
+    let old = "${new_prompt[0..cut_at]}${new_prompt[resume..new_prompt.len()]}"
+    let written = encode_state(model.LocalState { synthesis_settings: model.SynthesisSettings { prompt: old.clone() } })?
+    assert decode_state(written)?.synthesis_settings.prompt == model.DEFAULT_SYNTHESIS_PROMPT
+    for kept in ["", "${old} "] {
+        let s = model.LocalState { synthesis_settings: model.SynthesisSettings { prompt: kept.clone() } }
+        assert decode_state(encode_state(s)?)?.synthesis_settings.prompt == kept
+    }
+}
+
+priv fn read_back(t: model.TranscriptionTask) -> model.TranscriptionTask fails { model.Failed } {
+    // Written without the checks, so that an unsafe task can be read.
+    let text = std.json.encode_pretty(Stored { version: 10, state: model.LocalState { transcription_tasks: [t.clone()] } })
+    decode_state(text)?.transcription_tasks[0].clone()
+}
+
+test "an unsafe task loses its address and an incomplete one is suspended" {
+    let t = task(.Completed)
+    t.server_address = ""
+    t.suspended = true
+    t.suspension_reason = .Some(INVALID_TASK_ADDRESS_REASON)
+    let undone = read_back(t)?
+    assert !undone.suspended && undone.suspension_reason.is_none()
+    for address in ["/v1", "nope"] {
+        let done = task(.Failed)
+        done.server_address = address.clone()
+        let read = read_back(done)?
+        assert read.server_address == "" && !read.suspended
+        let active = task(.Tracking)
+        active.server_address = address.clone()
+        let lost = read_back(active)?
+        assert lost.server_address == "" && lost.suspended
+        assert lost.suspension_reason == .Some(INVALID_TASK_ADDRESS_REASON)
+    }
+    let blank = task(.Pending)
+    blank.language = "  "
+    assert read_back(blank)?.suspension_reason == .Some(INVALID_TASK_CONTEXT_REASON)
+    blank.suspended = true
+    blank.suspension_reason = .Some("autre")
+    let kept = read_back(blank)?
+    assert kept.suspension_reason == .Some("autre")
+    let only = task(.Synthesizing)
+    only.server_address = ""
+    only.mp3_sha256 = ""
+    only.encrypted_key_ref = ""
+    only.language = ""
+    only.model = ""
+    only.synthesis = .Some(work(.Ready))
+    assert read_back(only)? == only
+}
+
+test "a synthesis without context or with a bad address" {
+    for phase in [model.SynthesisPhase.WaitingVtt, .Suspended, .Cancelled, .Ready, .Completed] {
+        let w = work(phase)
+        w.context = .None
+        let t = task(.Synthesizing)
+        t.synthesis = .Some(w)
+        let got = try read_back(t)
+        assert got.is_ok() == (phase == .WaitingVtt || phase == .Suspended || phase == .Cancelled)
+    }
+    for phase in [model.SynthesisPhase.Completed, .Ready] {
+        let w = work(phase)
+        if w.context.clone() is .Some(c) {
+            let bad = c.clone()
+            bad.base_url = "/v1"
+            w.context = .Some(move bad)
+        }
+        let t = task(.Synthesizing)
+        t.synthesis = .Some(w)
+        let read = read_back(t)?.synthesis
+        let .Some(got) = read else { fail model.Failed { why: .Other, message: "no synthesis" } }
+        assert got.context.clone().map({ move c => c.base_url.clone() }) == .Some("")
+        assert got.phase == if phase == .Completed { model.SynthesisPhase.Completed } else { .Suspended }
+        if phase == .Ready { assert got.suspension_reason == .Some(INVALID_SYNTHESIS_ADDRESS_REASON) }
+        assert is_safe_stored_synthesis_address(.Some(move got))
+    }
+}
+
+test "a state the app must not keep is refused before writing" {
+    let bad = model.LocalState { synthesis_settings: model.SynthesisSettings { base_url: "x" } }
+    let got = try encode_state(bad)
+    assert got.err().map({ move e => e.message.clone() }) == .Some(INVALID_ADDRESS_MESSAGE)
+    let t = task(.Pending)
+    t.model = ""
+    let incomplete = try encode_state(model.LocalState { transcription_tasks: [t] })
+    assert incomplete.err().map({ move e => e.message.clone() }) == .Some("Contexte de transcription incomplet")
+    let w = work(.Ready)
+    w.context = .None
+    let s = task(.Synthesizing)
+    s.synthesis = .Some(w)
+    let contextless = try encode_state(model.LocalState { transcription_tasks: [s] })
+    assert contextless.is_err()
+}
+
+test "only /v1 or an http address ending in /v1 is valid" {
+    for good in ["/v1", "http://a/v1", "https://example.invalid:65535/v1", "http://1.2.3.4:0080/v1", "http://[::1]:80/v1",
+        "http://my_host.lan./v1", "http://[fe80::1%wlan0]/v1", "http://1234/v1"] {
+        assert is_valid_transcription_base_url(good)
+        assert is_valid_synthesis_base_url(good)
+    }
+    for bad in ["", "/v2", "HTTP://a/v1", "ftp://a/v1", "http:///v1", "http://a:/v1", "http://a:0/v1", "http://a:65536/v1",
+        "http://u@a/v1", "http://a/v1?q", "http://a/v1#f", "http://a/x/v1", "http://a/v1/", "http://a b/v1",
+        "http://-a/v1", "http://a..b/v1", "http://1.2.3.999/v1", "http://[::g]/v1", "http://é/v1", "http://a%41/v1"] {
+        assert !is_valid_transcription_base_url(bad)
+    }
+}
+
+test "an unknown phase fails the reading" {
+    let written = encode_state(full())?
+    assert written.contains("\"phase\": \"")
+    let got = try decode_state(written.replace("\"phase\": \"", "\"phase\": \"AUTRE_"))
+    assert got is .Err(_)
+}
+
+test "a file of each older version gets the defaults of what it did not have" {
+    let old_task = "{\"localId\":\"l\",\"recordingName\":\"n\",\"mp3Name\":\"a\",\"vttName\":\"b\",\"folderUri\":\"u\",\"mp3Sha256\":\"h\",\"serverAddress\":\"https://example.invalid/v1\",\"encryptedKeyRef\":\"r\",\"language\":\"fr\",\"model\":\"m\",\"phase\":\"UNKNOWN_SUBMISSION\",\"serverId\":null,\"progress\":null}"
+    for version in 1..10 {
+        let s = decode_state("{\"version\":$version,\"theme\":\"DARK\",\"boxList\":[{\"name\":\"n\",\"size\":3}],\"transcriptionTasks\":[$old_task]}")?
+        assert s.theme == .Dark && s.box_list[0].flag == -1 && s.box_status.is_none() && s.drive_send_formats == [.Vtt]
+        assert s.transcription_tasks[0].phase == .UnknownSubmission && s.transcription_tasks[0].replace_vtt
+    }
+}
+
+test "what is not a state fails the reading" {
+    let status = "{\"batteryPercent\":77,\"totalMb\":1,\"freeMb\":1,\"noise\":0,\"segmentDuration\":0,\"backlight\":0}"
+    assert load_error("{\"version\":8,\"boxStatus\":$status}") == "loaded"
+    for bad in ["", "[]", "{\"a\":1,}", "{\"version\":2,\"boxList\":{}}", "{\"version\":2,\"boxList\":[{}]}",
+        "{\"version\":7,\"driveSendChoice\":\"X\"}", "{\"version\":8,\"boxStatus\":${status.replace("77", "101")}}"] {
+        assert load_error(bad) != "loaded"
+    }
+}

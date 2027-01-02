@@ -1,0 +1,8 @@
+/// The official package `jni` of Blood 0.0.28, completed.
+Package {
+    name: "jni"
+    deps: []
+    ffi: Ffi {
+        symbols: ["@indirect", "pthread_key_create", "pthread_setspecific"]
+    }
+}

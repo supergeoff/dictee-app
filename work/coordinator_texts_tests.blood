@@ -1,0 +1,277 @@
+namespace work
+
+priv fn line(task_line: str) -> str { "STT Note-$QUEUE_FIRST : $task_line" }
+priv fn llm_line(task_line: str) -> str { "LLM Note-$QUEUE_FIRST : $task_line" }
+
+test "a busy server is retried after exactly one then two minutes, then suspended in these words" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-texts-1")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "503")
+        assert c.run_bounded(id)? == .Resume
+        assert only_task().next_attempt_at_millis == .Some(60_000)
+        model.NowFake.advance(59_999)
+        assert c.run_bounded(id)? == .Resume
+        assert only_task().submit_attempts == 1
+        model.NowFake.advance(1)
+        Script.say("submit", "503")
+        assert c.run_bounded(id)? == .Resume
+        assert only_task().next_attempt_at_millis == .Some(180_000)
+        model.NowFake.advance(120_000)
+        Script.say("submit", "503")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("Le serveur de transcription est occupé. Relance quand il est disponible.")
+        let lines = model.LogFake.lines()
+        assert lines.contains(line("nouvelle tentative dans 60 s"))
+        assert lines.contains(line("nouvelle tentative dans 120 s"))
+        assert lines.contains(line("phase PENDING"))
+    }
+    }
+    }
+}
+
+test "an interrupted or unanswered submission and a lost task are told in these words" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-texts-2")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("Résultat de l'envoi inconnu. Vérifie la tâche avant de la relancer.")
+        assert model.LogFake.lines().contains(line("phase UNKNOWN_SUBMISSION"))
+        c.repo.update_durably({ mut s => for t in mut s.transcription_tasks {
+            t.phase = .Submitting
+            t.suspended = false
+        } })?
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("L'envoi a été interrompu. Vérifie la tâche avant de la relancer.")
+        c.repo.update_durably({ mut s => for t in mut s.transcription_tasks {
+            t.phase = .Tracking
+            t.server_id = .Some("srv-1")
+            t.suspended = false
+        } })?
+        Script.say("get", "404")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("Tâche introuvable sur le serveur. Vérifie le compte ou relance la transcription.")
+        assert model.LogFake.lines().contains("STT erreur : Note-$QUEUE_FIRST : suspendue, Tâche introuvable sur le serveur. Vérifie le compte ou relance la transcription.")
+        c.repo.update_durably({ mut s => for t in mut s.transcription_tasks {
+            t.phase = .CancelRequested
+            t.suspended = false
+        } })?
+        Script.say("stop", "404")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("Tâche introuvable sur le serveur : l'annulation n'est pas confirmée. Vérifie le compte.")
+        c.repo.update_durably({ mut s => for t in mut s.transcription_tasks {
+            t.phase = .Saving
+            t.suspended = false
+        } })?
+        Script.say("get", "404")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("Résultat introuvable sur le serveur. Vérifie le compte ou relance la transcription.")
+        c.repo.update_durably({ mut s => for t in mut s.transcription_tasks {
+            t.server_id = .None
+            t.suspended = false
+        } })?
+        assert c.run_bounded(id)? == .Failed
+        assert only_task().error == .Some("Le résultat n'est plus disponible. Relance la transcription.")
+        assert model.LogFake.lines().contains("STT erreur : Note-$QUEUE_FIRST : échec, Le résultat n'est plus disponible. Relance la transcription.")
+    }
+    }
+    }
+}
+
+test "a changed MP3, an invalid VTT and a cancellation are told in these words" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-texts-3")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "bad")
+        assert c.run_bounded(id)? == .Failed
+        assert only_task().error == .Some("Le serveur a renvoyé un VTT invalide. L'ancien fichier est conservé.")
+        let second = c.start(.None, .Missing, false)?[0].clone()
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.mp3", std.bytes.of_str("autre"))
+        assert c.run_bounded(second)? == .Suspended
+        assert state.DiskFake.stored().transcription_tasks.any({ t =>
+            t.suspension_reason == .Some("Le MP3 a changé ou n'est plus accessible. Vérifie le fichier avant de relancer.")
+        })
+        c.repo.update_durably({ mut s => for t in mut s.transcription_tasks {
+            if t.local_id == second {
+                t.phase = .UnknownSubmission
+                t.suspended = false
+                t.server_id = .None
+            }
+        } })?
+        c.persist_cancel(second)?
+        assert model.LogFake.lines().contains(line("annulation demandée"))
+        assert state.DiskFake.stored().transcription_tasks.any({ t =>
+            t.local_id == second && t.error == .Some("L'arrêt côté serveur ne peut pas être confirmé : l'envoi n'a pas reçu d'identifiant.")
+        })
+    }
+    }
+    }
+}
+
+test "the journal follows a transcription and its synthesis line by line" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-texts-4")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "queued")
+        Script.say("get", "completed")
+        Script.say("complete", "transient")
+        for _ in 0..3 { let _ = c.run_bounded(id)? }
+        assert only_task().synthesis.map({ move w => w.next_attempt_at_millis }) == .Some(.Some(60_000))
+        model.NowFake.advance(59_999)
+        assert c.run_bounded(id)? == .Resume
+        assert !model.LogFake.lines().contains(llm_line("appel envoyé, tentative 2/3"))
+        model.NowFake.advance(1)
+        Script.say("complete", "transient")
+        assert c.run_bounded(id)? == .Resume
+        model.NowFake.advance(120_000)
+        Script.say("complete", "ok")
+        assert c.run_bounded(id)? == .Finished
+        let lines = model.LogFake.lines()
+        for expected in [
+            line("phase SUBMITTING"), line("phase TRACKING"), line("phase SAVING"), line("VTT enregistré"),
+            line("phase SYNTHESIZING"), llm_line("sujet demandé"), llm_line("sujet enregistré"),
+            llm_line("appel envoyé, tentative 1/3"), llm_line("nouvelle tentative dans 60 s"),
+            llm_line("appel envoyé, tentative 2/3"), llm_line("nouvelle tentative dans 120 s"),
+            llm_line("appel envoyé, tentative 3/3"), llm_line("réponse 200 en 0 s (5 o)"), llm_line("MD enregistré"),
+        ] {
+            assert lines.contains(expected.clone())
+        }
+    }
+    }
+    }
+}
+
+/// A queue whose first task has its VTT and waits for the synthesis.
+priv fn at_synthesis(dir: str) -> (Coordinator, str) needs { QueueEnv, model.FolderFake, Script } fails { model.Failed } {
+    let c = configured_queue(dir)?
+    errdefer c.release()
+    let id = c.start(.None, .Missing, false)?[0].clone()
+    Script.say("submit", "queued")
+    Script.say("get", "completed")
+    let _ = c.run_bounded(id)?
+    let _ = c.run_bounded(id)?
+    (c, id)
+}
+
+priv fn put_work(c: Coordinator, change: (mut model.SynthesisWork) -> ()) needs { state.Disk, model.Bell } fails { model.Failed } {
+    let _ = c.repo.update_durably({ mut s => for t in mut s.transcription_tasks {
+        t.suspended = false
+        t.suspension_reason = .None
+        t.phase = .Synthesizing
+        if t.synthesis is .Some(w) {
+            let next = w.clone()
+            change(mut next)
+            t.synthesis = .Some(next)
+        }
+    } })?
+}
+
+priv fn reason() -> Option<str> needs { state.DiskFake } { only_task().suspension_reason.clone() }
+
+test "a synthesis that cannot go on says why, in these words" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let (c, id) = at_synthesis("/tmp/blood-work-texts-5")?
+        defer c.release()
+        assert only_task().phase == .Synthesizing
+        put_work(c, { mut w =>
+            w.phase = .Calling
+            w.attempts = 3
+        })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("Trois tentatives ont échoué. Relance manuellement la synthèse.")
+        put_work(c, { mut w =>
+            w.phase = .Ready
+            w.attempts = 3
+            w.next_attempt_at_millis = .None
+        })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("Trois tentatives ont échoué. Relance manuellement la synthèse.")
+        put_work(c, { mut w =>
+            w.phase = .WaitingVtt
+            w.attempts = 1
+        })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("État de synthèse incohérent. Crée une nouvelle synthèse.")
+        put_work(c, { mut w =>
+            w.phase = .Ready
+            w.attempts = 0
+            w.staged_sha256 = .Some("x")
+        })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("État de synthèse incohérent. Crée une nouvelle synthèse.")
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.vtt", std.bytes.of_str("WEBVTT\n\n"))
+        put_work(c, { mut w =>
+            w.phase = .Ready
+            w.staged_sha256 = .None
+            w.next_attempt_at_millis = .None
+        })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("Le VTT a changé ou le contexte est invalide. Crée une nouvelle synthèse.")
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.vtt", std.bytes.of_str("illisible"))
+        put_work(c, { mut w => w.phase = .WaitingVtt })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("Le VTT est invalide.")
+        model.FolderFake.fail_next("open", model.Failed { why: .Phone, message: "illisible" })
+        put_work(c, { mut w => w.phase = .Ready })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("Le VTT ou le dossier est inaccessible.")
+    }
+    }
+    }
+}
+
+test "a missing key, context or staged result suspends a synthesis in these words" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let (c, id) = at_synthesis("/tmp/blood-work-texts-6")?
+        defer c.release()
+        put_work(c, { mut w => if w.context is .Some(x) {
+            let next = x.clone()
+            next.credential_ref = "absent"
+            w.context = .Some(next)
+        } })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("Clé de synthèse inaccessible. Vérifie les réglages.")
+        put_work(c, { mut w =>
+            w.phase = .SavePending
+            w.staged_sha256 = .None
+        })?
+        assert c.run_bounded(id)? == .Suspended
+        assert reason() == .Some("Synthèse temporaire absente.")
+        put_work(c, { mut w => w.context = .None })?
+        assert c.run_bounded(id)? == .Finished
+        assert only_task().synthesis.map({ move w => w.suspension_reason.clone() }) ==
+            .Some(.Some("Configure la synthèse puis crée explicitement un travail MD."))
+    }
+    }
+    }
+}
+
+test "cancelling a synthesis says that the server and the billing are not guaranteed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let (c, id) = at_synthesis("/tmp/blood-work-texts-7")?
+        defer c.release()
+        c.request_cancel(id)?
+        assert only_task().synthesis.map({ move w => w.suspension_reason.clone() }) ==
+            .Some(.Some("L'arrêt côté serveur et la facturation ne peuvent pas être garantis."))
+    }
+    }
+    }
+}

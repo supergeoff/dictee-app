@@ -1,0 +1,23 @@
+/// The writes of the Drive settings keep the order of the requests; their network runs after, on its own.
+namespace app
+
+test "switching Drive, choosing and forgetting a folder write in order and leave the network to a next job" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = fl_state()
+        local.known_folders = [model.KnownFolder { id: "A", name: "A", origin: .Picked }]
+        let core = ck_core(local)
+        let flows = app.Flows.new(core, "/order")
+        let switched: app.FlowJob = .Settings { ask: .SetDriveEnabled { on: true } }
+        assert app.Job.Flow { job: switched.clone() }.in_order()
+        assert app.Job.Flow { job: .Settings { ask: .ChooseFolder { id: "A" } } }.in_order()
+        assert app.Job.Flow { job: .Settings { ask: .ForgetFolder { id: "A" } } }.in_order()
+        assert run_flow_job(core, flows, switched) == [.Flow { job: .DriveGranted }]
+        assert run_flow_job(core, flows, .Settings { ask: .ChooseFolder { id: "A" } }) == [.Flow { job: .FolderChanged }]
+        assert run_flow_job(core, flows, .Settings { ask: .ForgetFolder { id: "A" } }) == [.Flow { job: .FolderChanged }]
+        assert state.DiskFake.stored().drive_enabled && state.DiskFake.stored().known_folders.is_empty()
+        assert FlScript.called().is_empty()
+        assert !app.Job.Flow { job: .DriveGranted }.in_order() && !app.Job.Flow { job: .FolderChanged }.in_order()
+        flows.release()
+        core.release()
+    }
+}

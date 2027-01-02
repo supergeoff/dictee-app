@@ -1,0 +1,79 @@
+/// The phone folder chosen by the user, and the answers of the system.
+namespace app
+
+
+/// Also the "Changer" of the settings. Ignored during a work: it would give back the right it uses.
+pub fn choose_phone_folder(core: app.Core) needs { app.Phone } {
+    if core.live.with({ mut v => v.works > 0 }) { return }
+    app.Phone.ask(.PickPhoneFolder)
+}
+
+/// The answer of the folder picker.
+pub fn on_phone_folder_picked(core: app.Core, uri: Option<str>) -> Option<app.CoreJob> needs { model.Bell } {
+    let (resume, busy) = core.live.with({ mut v =>
+        let resume = std.mem.replace(mut v.after_phone_folder, .None)
+        (resume, v.works > 0)
+    })
+    let .Some(picked) = uri else {
+        say(core, "Aucun dossier choisi")
+        return .None
+    }
+    if busy {
+        say(core, "Attends la fin du transfert pour changer de dossier.")
+        return .None
+    }
+    .Some(.KeepPhoneFolder { uri: picked.clone(), resume: move resume })
+}
+
+pub fn keep_and_resume(core: app.Core, uri: str, resume: Option<app.Resume>)
+needs { CoreMachine } fails { model.Failed } {
+    if !core.safety.with_transfer_lock({ => keep_phone_folder(core, uri)? })? { return }
+    read_phone(core)?
+    // Only a recovery waits for a folder.
+    if resume is .Some(.Recover { names, process_after }) { recover_ready(core, names, process_after)? }
+}
+
+/// Keeps the right on the new folder, then gives back the old one; the old files stay. False if refused.
+priv fn keep_phone_folder(core: app.Core, uri: str) -> bool needs { CoreMachine } fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    let previous = core.repo.get().phone_tree_uri
+    try { app.Phone.keep_folder(uri)? } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(.Fs, PHONE_FOLDER_LOST)
+            say(core, PHONE_FOLDER_LOST)
+            return false
+        }
+    }
+    let other: Option<str> = if previous is .Some(p) && p != uri { .Some(p.clone()) } else { .None }
+    if core.repo.update({ mut s => s.phone_tree_uri = .Some(uri.clone()) }) is .Err(_) {
+        if !(previous is .Some(p) && p == uri) { app.Phone.release_folder(uri) }
+        return false
+    }
+    model.Log.add(.Fs, "Dossier du téléphone : ${display_path(uri)}")
+    if other is .Some(old) {
+        model.Log.add(.App, "Dossier du téléphone changé : ${display_path(old)} vers ${display_path(uri)}")
+        core.live.update({ mut v => v.phone = app.PhoneSnapshot {} })
+        app.Phone.release_folder(old)
+    }
+    true
+}
+
+/// Takes up what waited for the Bluetooth permissions, or says they are needed.
+pub fn on_bluetooth_permission(core: app.Core, granted: bool) -> Option<app.CoreJob>
+needs { app.BoxHost, app.Phone, model.Bell, model.Log, model.Now } {
+    let resume = core.live.with({ mut v => std.mem.replace(mut v.after_bluetooth, .None) })
+    if !granted || !app.Phone.has_bluetooth() {
+        say(core, "Les permissions Bluetooth sont nécessaires")
+        return .None
+    }
+    let .Some(resume) = resume else { return .None }
+    match resume {
+        .Recover { names, process_after } => .Some(.Recover { names: names.clone(), process_after })
+        .ConnectBox | .OpenSearch => connect_box(core)
+        .RequestDeletion { mode, names } => {
+            request_deletion(core, mode, names.clone())
+            .None
+        }
+    }
+}

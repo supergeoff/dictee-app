@@ -1,0 +1,20 @@
+/// The multipart body of a transcription: the fields and the head of the file part, then the end.
+namespace work
+
+priv fn text_field(mut out: str, boundary: str, name: str, value: str) {
+    out.push("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+}
+
+priv fn multipart_prefix(task: model.TranscriptionTask, boundary: str) -> str {
+    let out = ""
+    text_field(mut out, boundary, "model", task.model)
+    text_field(mut out, boundary, "response_format", "vtt")
+    text_field(mut out, boundary, "background", "true")
+    text_field(mut out, boundary, "language", task.language)
+    if task.glossary != "" { text_field(mut out, boundary, "prompt", task.glossary) }
+    let filename = task.mp3_name.replace("\"", "_").replace("\r", "_").replace("\n", "_")
+    out.push("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\nContent-Type: audio/mpeg\r\n\r\n")
+    out
+}
+
+priv fn multipart_suffix(boundary: str) -> str { "\r\n--$boundary--\r\n" }

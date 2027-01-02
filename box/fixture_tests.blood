@@ -1,0 +1,116 @@
+/// The session of `box/testdata`: the frames of `frames.txt` as answers of the box, and the MP3 of `stream.bin`
+/// as its file.
+namespace box
+
+
+fn stream_bin() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("box/testdata/stream.bin")? }
+
+/// The answers of `frames.txt` to the commands of the handshake and of the listing.
+priv fn session_replies(received: [str]) needs { LinkFake } fails { std.Malformed } {
+    let commands: [u8; 7] = [CMD_BIND_READ, CMD_BIND, CMD_SERIAL, CMD_INFO, CMD_TIME, CMD_BEFORE_LIST, CMD_LIST]
+    for cmd in commands {
+        let events: Vec<Event> = []
+        for frame in received {
+            let raw = std.text.from_hex(frame)?
+            if raw[3] == cmd { events.push(raw_reply(raw)) }
+        }
+        LinkFake.on(cmd, events)
+    }
+}
+
+/// A file sent as the box does with 0x0b: status and size, audio, then 02.
+priv fn sending(data: [u8], announced: i64) -> Vec<Event> {
+    let size: Vec<u8> = [0]
+    for shift in [24i64, 16, 8, 0] { size.push((announced >> shift).to_u8()) }
+    let out: Vec<Event> = [reply(CMD_FILE, size)]
+    for e in file_audio(data) { out.push(e.clone()) }
+    out.push(reply(CMD_FILE, [2]))
+    out
+}
+
+
+test "the handshake and the listing replay the frames of the session" {
+    let received = provide { std.sys.SystemFs } { session_frames("RX")? }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        model.NowFake.set_offset(model.DateTime.from_stamp("20260102123456").map({ move t => t.to_ms() }) ?? 0)
+        session_replies(received)?
+        let _ = handshake()?
+        assert [frame[3] for frame in LinkFake.written()] == [0x02, 0x03, 0x01, 0x05, 0x04]
+        assert model.hex(LinkFake.written()[1]) == "a00a0103113132333435360000000000000000000000c2bf"
+        assert model.hex(LinkFake.written()[4]) == "a00a0104061a01020c223872af"
+        let records = list_records()?
+        assert [r.name.clone() for r in records] == ["20260101090000", "20260101140000", "20260101103000"]
+        assert records[2].size == 1234572
+    }
+}
+
+test "the transfer replays the observed 0x0b frames" {
+    let stream = provide { std.sys.SystemFs } { stream_bin()? }
+    assert stream.len() == 24480
+    // 76 644 bytes, the MP3 stream of stream.bin repeated.
+    let data: Vec<u8> = []
+    for i in 0..76644u64 { data.push(stream[i % stream.len()]) }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let events: Vec<Event> = [raw_reply(std.text.from_hex("a00a010b050000012b644da0")?)]
+        for e in file_audio(data) { events.push(e.clone()) }
+        events.push(raw_reply(std.text.from_hex("a00a010b010270ce")?))
+        LinkFake.on(CMD_FILE, events)
+        let result = download("20260101153000", 76644, "/d", { _, _ => () })?
+        assert LinkFake.written().len() == 1
+        assert model.hex(LinkFake.written()[0]) == "a00a010b123230323630313031313533303030000000006b8d"
+        assert result == .Ok { name: "20260101153000", path: "/d/20260101153000.mp3", size: 76644 }
+        assert std.sys.Fs.read("/d/20260101153000.mp3")? == data
+        assert files()?.len() == 1
+    }
+}
+
+test "a cut or 20 s of silence in the stream leaves no file" {
+    let stream = provide { std.sys.SystemFs } { stream_bin()? }
+    for cut_link in [true, false] {
+        provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/d")?
+            let events = sending(stream[..1440], stream.len().to_i64())
+            let _ = events.pop()?
+            if cut_link { events.push(cut()) }
+            LinkFake.on(CMD_FILE, events)
+            let result = download(NAME, 24480, "/d", { _, _ => () })?
+            assert result is .Failed { fatal: true, .. }
+            assert cut_link || model.Now.ms() == 20000
+            assert files()?.is_empty()
+        }
+    }
+}
+
+test "the stream with another size than announced is refused" {
+    let stream = provide { std.sys.SystemFs } { stream_bin()? }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        LinkFake.on(CMD_FILE, sending(stream, 24481))
+        assert download(NAME, 24481, "/d", { _, _ => () })? is .Failed { fatal: false, .. }
+        assert files()?.is_empty()
+    }
+}
+
+test "the stream arrives whole, with its progress and its journal, live audio aside" {
+    let received = provide { std.sys.SystemFs } { session_frames("RX")? }
+    let stream = provide { std.sys.SystemFs } { stream_bin()? }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        session_replies(received)?
+        let events = sending(stream, 24480)
+        events.insert(1, live_audio(Vec.filled<u8>(144, 7)))?
+        LinkFake.on(CMD_FILE, events)
+        let _ = handshake()?
+        let seen: Vec<(i64, i64)> = []
+        let result = download(NAME, 24480, "/d", { got, total => seen.push((got, total)) })?
+        assert result == .Ok { name: NAME.clone(), path: FILE.clone(), size: 24480 }
+        assert std.sys.Fs.read(FILE)? == stream
+        assert seen.len() > 1 && seen[seen.len() - 1] == (24480i64, 24480i64)
+        let lines = model.LogFake.lines()
+        assert lines.contains("BLE RX a00a0103010070cd")
+        assert lines.contains("BLE TX a00a01020061d3")
+        assert lines.contains("BLE audio en direct ignoré : 144 octets")
+        assert lines.contains("BLE audio reçu sur 0011204a : 24480 octets en 101 notifications")
+    }
+}

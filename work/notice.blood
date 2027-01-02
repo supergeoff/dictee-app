@@ -1,0 +1,53 @@
+/// The notification of a finished or interrupted task.
+namespace work
+
+priv fn label_of_task(mp3_name: str) -> str {
+    let .Some(file) = records.parse_file_name(mp3_name) else { return "Enregistrement" }
+    let .Some(t) = model.DateTime.from_stamp(file.name) else { return "Enregistrement" }
+    "${file.r#type.label()} · ${t.date.day} ${t.date.short_month_name()} ${model.padded(t.date.year, 4)} ${model.padded(t.hour, 2)}:${model.padded(t.minute, 2)}:${model.padded(t.second, 2)}"
+}
+
+priv fn synthesis_phase(task: model.TranscriptionTask) -> Option<model.SynthesisPhase> {
+    if task.synthesis is .Some(s) { .Some(s.phase) } else { .None }
+}
+
+priv fn succeeded(task: model.TranscriptionTask) -> bool {
+    task.phase == .Completed && synthesis_phase(task) == .Some(.Completed)
+}
+
+/// The reason of a new interruption, in order of priority.
+priv fn reason_of(previous: model.TranscriptionTask, next: model.TranscriptionTask) -> Option<str> {
+    if next.phase == .Failed && previous.phase != .Failed {
+        if next.error is .Some(e) && !model.is_blank(e) { return .Some(e.clone()) }
+        return .Some("Le traitement a échoué.")
+    }
+    if next.suspended && !previous.suspended {
+        return if next.suspension_reason is .Some(r) { .Some(r.clone()) } else { .None }
+    }
+    if synthesis_phase(previous) != .Some(.Suspended) && next.synthesis is .Some(s) && s.phase == .Suspended
+        && s.suspension_reason is .Some(r) {
+        return .Some(r.clone())
+    }
+    .None
+}
+
+pub fn processing_result_notice(
+    previous: model.TranscriptionTask,
+    next: model.TranscriptionTask,
+) -> Option<model.ProcessingResultNotice> {
+    if previous == next || previous.phase == .CancelRequested || previous.phase == .Cancelled
+        || next.phase == .CancelRequested || next.phase == .Cancelled {
+        return .None
+    }
+    let label = label_of_task(next.mp3_name)
+    if succeeded(next) && !succeeded(previous) {
+        return .Some(model.ProcessingResultNotice {
+            task_id: next.local_id.clone(),
+            title: "Traitement terminé",
+            text: "$label — VTT et MD créés.",
+        })
+    }
+    let .Some(reason) = reason_of(previous, next) else { return .None }
+    if model.is_blank(reason) { return .None }
+    .Some(model.ProcessingResultNotice { task_id: next.local_id.clone(), title: "Traitement interrompu", text: "$label — $reason" })
+}

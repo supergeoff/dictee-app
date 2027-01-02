@@ -1,0 +1,60 @@
+namespace records
+
+priv const NM_STAMP: str = "20261030160502"
+
+test "names are written and read back both ways" {
+    for t in [model.RecordType.Note, model.RecordType.Call] {
+        for k in [model.FileKind.Mp3, model.FileKind.Vtt, model.FileKind.Md] {
+            let parsed = parse_file_name(record_file_name(t, NM_STAMP, k))
+            assert parsed == .Some(model.RecordFile { r#type: t, name: NM_STAMP.clone(), kind: k })
+        }
+    }
+    assert record_file_name(.Call, NM_STAMP, .Mp3) == "Call-20261030160502.mp3"
+    assert model.FileKind.Mp3.mime() == "audio/mpeg" && model.FileKind.Vtt.mime() == "text/vtt"
+    assert model.FileKind.Md.mime() == "text/markdown"
+}
+
+test "other names are ignored" {
+    for f in ["call-20261030160502.mp3", "Call-2026103016050.mp3", "Call-20261030160502.mp3.part",
+        "Call-20261030160502.mp3.old", "20261030160502.mp3", "Note-20261030160502.wav", "Note-20261030160502 (1).mp3",
+        "", "Call-", "Call-.mp3"] {
+        assert parse_file_name(f).is_none()
+    }
+    assert legacy_mp3("20261030084752.mp3") == .Some("20261030084752")
+    assert legacy_mp3("Note-20261030084752.mp3").is_none()
+}
+
+test "a date that does not exist is ignored" {
+    for f in ["Call-20261340160502.mp3", "Note-20261030250000.vtt", "Call-20260230101010.md", "Note-20261030240000.mp3"] {
+        assert parse_file_name(f).is_none()
+    }
+    for f in ["20261332000000.mp3", "20260431000000.mp3"] {
+        assert legacy_mp3(f).is_none()
+    }
+}
+
+test "the flag gives the type" {
+    assert record_type_from_flag(1) == .Some(.Note)
+    assert record_type_from_flag(0) == .Some(.Call)
+    assert record_type_from_flag(2).is_none() && record_type_from_flag(-1).is_none()
+}
+
+test "durations come from the size" {
+    assert duration_seconds(1_543_572) == 385
+    assert format_duration(385) == "6 min" && format_duration(2470) == "41 min"
+    assert format_duration(59) == "59 s" && format_duration(89) == "1 min" && format_duration(90) == "2 min"
+}
+
+test "sizes and titles" {
+    assert format_size(245_760) == "240 Ko" && format_size(5_767_168) == "5,5 Mo"
+    assert format_size(1_543_572) == "1,5 Mo"
+    assert format_size(0) == "0 Ko" && format_size(1) == "1 Ko" && format_size(1_048_575) == "1024 Ko"
+    assert format_size(1_048_576) == "1,0 Mo"
+    // The JVM wraps around on huge sizes.
+    assert format_size(std.i64.MAX) == "0,0 Mo"
+    assert row_title(.Call, NM_STAMP)? == "Call · 16:05"
+    assert detail_title(.Call, NM_STAMP)? == "Call · 30 oct. 16:05"
+    assert detail_title(.Note, "20260101090700")? == "Note · 1 janv. 09:07"
+    let bad = try row_title(.Note, "nope")
+    assert bad.is_err()
+}

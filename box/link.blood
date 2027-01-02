@@ -1,0 +1,37 @@
+/// The Bluetooth link as the session sees it.
+namespace box
+
+/// Where a notification comes from: command frames, audio of a file or live audio.
+@derive(std.Json, Eq, Copy)
+pub enum Channel { Command, FileAudio, RecordAudio }
+
+/// `source` is the UUID mark of the characteristic, for the journal.
+@derive(std.Json, Eq)
+pub struct Notification {
+    pub channel: Channel
+    pub bytes: Vec<u8>
+    pub source: str
+}
+
+/// What the wait for a notification gave.
+@derive(std.Json, Eq)
+pub enum Next {
+    Got { notification: Notification }
+    TimedOut
+    /// The link is cut.
+    Closed
+}
+
+pub shareable service Link {
+    fn write(frame: [u8]) fails { model.Failed };
+    fn next(timeout_ms: i64) -> Next fails { model.Failed };
+    fn close();
+}
+
+/// Result of a download. `path` is the received file, in the private directory.
+@derive(std.Json, Eq)
+pub enum Download {
+    Ok { name: str, path: str, size: i64 }
+    /// `fatal` stops the synchronisation. `refused`: the box answered `0x0b`.
+    Failed { name: str, reason: str, fatal: bool, refused: bool }
+}

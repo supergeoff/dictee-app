@@ -1,0 +1,433 @@
+/// The player, then the tabs of the sheet: the synthesis, the transcript and the speakers.
+namespace screens
+
+test "without MP3 a card says so, with neither player nor file" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), empty_view())
+        assert says(s, "Le MP3 n'est pas encore sur le téléphone.") && !says(s, "Lecture")
+    }
+}
+
+test "the player shows both times and the file under it" {
+    provide { ui.WindowHost } {
+        let m = sheet_model()
+        m.phone_folder = .Some("Documents/Essai")
+        let s = open_sheet(move m, ready_view())
+        assert says(s, "Lecture") && says(s, "1:04") && says(s, "1:40")
+        assert says(s, "Note-essai.mp3") && says(s, "Documents/Essai")
+        press(mut s, "Lecture", T)
+        assert asked_one(mut s) is .PlayerToggle
+    }
+    assert record_clock(3_723_000) == "1:02:03" && record_clock(-5) == "0:00" && record_clock(9_000) == "0:09"
+}
+
+test "the place of the player goes through its share of the length" {
+    // Read on the page of version 0.13.1 under Robolectric, with these lengths and places.
+    let read: [(i32, i32, str)] = [
+        (100_000, 0, "0:00"), (100_000, 500, "0:00"), (100_000, 999, "0:00"), (100_000, 1000, "0:01"), (100_000, 1500, "0:01"),
+        (100_000, 59_999, "0:59"), (100_000, 60_000, "1:00"), (100_000, 65_000, "1:04"), (100_000, 65_500, "1:05"),
+        (100_000, 99_999, "1:39"), (100_000, 100_000, "1:40"), (1_440_000, 500, "0:00"), (1_440_000, 7000, "0:07"),
+        (1_440_000, 35_000, "0:35"), (1_440_000, 61_500, "1:01"), (1_440_000, 725_000, "12:05"), (1_440_000, 1_439_500, "23:59"),
+        (1_440_000, 1_440_000, "24:00"), (5_400_000, 3_599_999, "59:59"), (5_400_000, 3_600_000, "1:00:00"),
+        (5_400_000, 3_661_000, "1:01:01"), (5_400_000, 4_000_500, "1:06:40"), (3000, 1500, "0:01"), (3000, 2000, "0:02"),
+        (61_499, 1000, "0:00"), (61_499, 30_500, "0:30"), (61_499, 61_000, "1:01"), (0, 1000, "0:00")]
+    provide { ui.WindowHost } {
+        for (length, place, shown) in read {
+            let view = ready_view()
+            view.player = .Some(screens.PlayerView { status: .Ready, duration_ms: length, position_ms: place })
+            assert says(open_sheet(sheet_model(), view), shown)
+        }
+    }
+}
+
+test "a playing player offers the pause; one that prepares offers nothing" {
+    provide { ui.WindowHost } {
+        let view = ready_view()
+        view.player = .Some(screens.PlayerView { status: .Ready, playing: true, duration_ms: 100_000 })
+        let s = open_sheet(sheet_model(), view)
+        assert says(s, "Pause")
+        let waiting = ready_view()
+        waiting.player = .Some(screens.PlayerView {})
+        let w = open_sheet(sheet_model(), waiting)
+        press(mut w, "Lecture", T)
+        assert taken(mut w).is_empty()
+    }
+}
+
+test "a tap on the bar jumps; a drag jumps on release only" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), ready_view())
+        let (x, y) = point(s, "Position de lecture")
+        press(mut s, "Position de lecture", T)
+        assert asked_one(mut s) is .PlayerSeek { ms } && ms > 45_000 && ms < 55_000
+        let _ = send(mut s, ui.engine.EV_DOWN, x, y, T + SEC)
+        let _ = send(mut s, ui.engine.EV_MOVE, x + 60 * 16, y, T + SEC + 1u64)
+        let _ = frame(mut s, T + SEC + 2u64)
+        assert taken(mut s).is_empty() && !says(s, "1:04")
+        let _ = send(mut s, ui.engine.EV_UP, x + 60 * 16, y, T + SEC + 3u64)
+        let _ = frame(mut s, T + SEC + 4u64)
+        assert asked_one(mut s) is .PlayerSeek { ms } && ms > 65_000
+    }
+}
+
+test "a failed player says so in place of the times" {
+    provide { ui.WindowHost } {
+        let view = ready_view()
+        view.player = .Some(screens.PlayerView { status: .Failed })
+        let s = open_sheet(sheet_model(), view)
+        assert says(s, "Lecture impossible.") && !says(s, "0:00")
+    }
+}
+
+test "a deletion taking the phone removes player and file while it runs" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), ready_view())
+        let m = sheet_model()
+        m.record = .Some(ready_view())
+        m.deletion_request = .Some(model.UnifiedDeletionPlan {
+            mode: .Everywhere, targets: [model.DeletionTarget { name: REC, box: false, phone: true, drive_files: [] }],
+            blocked_names: [], drive_skipped: false, box_address: .None, folder_uri: .None,
+        })
+        show(mut s, m.clone(), T)
+        settle(mut s, T)
+        press(mut s, "Supprimer", T + 3u64 * SEC)
+        assert asked_one(mut s) is .ConfirmDeletion
+        m.deletion_request = .None
+        m.deleting = true
+        show(mut s, move m, T + 4u64 * SEC)
+        settle(mut s, T + 4u64 * SEC)
+        assert !says(s, "Note-essai.mp3") && !says(s, "Position de lecture")
+        assert !says(s, "Le MP3 n'est pas encore sur le téléphone.")
+    }
+}
+
+test "the sheet opens on the synthesis, and forgets the tab once left" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), spoken())
+        assert says(s, "La synthèse reste à créer")
+        press(mut s, "Transcription", T)
+        assert says(s, "Bonjour.") && !says(s, "La synthèse reste à créer")
+        press(mut s, "Retour", T + SEC)
+        press(mut s, line_b(), T + 2u64 * SEC)
+        settle(mut s, T + 2u64 * SEC)
+        assert says(s, "La synthèse reste à créer")
+    }
+}
+
+test "the MD is read with its provenance; an older VTT is announced above the tabs" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.md_present = true
+        view.document = .Read { document: model.SynthesisDocument { markdown: "# Bilan\n\nTout va.", status: .Current, model: .Some("essai") } }
+        let s = open_sheet(sheet_model(), view)
+        assert says(s, "Modèle utilisé : essai")
+        assert s.document() is .Some(d) && d.shown.text == "Bilan\n\nTout va."
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Stale, model: .Some("essai") } }
+        let old = open_sheet(sheet_model(), view)
+        assert says(old, "Cette synthèse utilise l'ancien VTT. Modèle utilisé : essai")
+        assert says(old, "Cette synthèse utilise l'ancien VTT. Le MD précédent reste lisible jusqu'à son remplacement.")
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Unknown, model: .None } }
+        assert says(open_sheet(sheet_model(), view), "Modèle et provenance inconnus.")
+    }
+}
+
+test "without a readable MD the card says where it stands" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.has_vtt = true
+        assert says(open_sheet(sheet_model(), view), "Le VTT présent sera utilisé sans retranscrire l'audio.")
+        view.has_vtt = false
+        assert says(open_sheet(sheet_model(), view), "La synthèse pourra être créée lorsque le VTT sera disponible.")
+        view.md_present = true
+        assert says(open_sheet(sheet_model(), view), "Lecture…")
+        view.document = .Unreadable
+        assert says(open_sheet(sheet_model(), view), "Le fichier MD n'est pas lisible.")
+    }
+}
+
+test "the place of the synthesis follows the page, is covered by a menu and goes with its tab" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Current, model: .Some("essai") } }
+        let s = open_sheet(sheet_model(), view)
+        s.document_measured(200.0)
+        settle(mut s, T)
+        assert s.document() is .Some(d) && d.width > 300.0 && d.height == 200.0 && d.clip_top == 0.0 && d.clip_bottom == 200.0
+        let free = s.document()
+        press(mut s, "Plus d'actions", T + 3u64 * SEC)
+        settle(mut s, T + 3u64 * SEC)
+        assert s.document() is .Some(d) && d.height == 200.0 && d.clip_bottom == 200.0 && d.covered
+        escape(mut s, T + 4u64 * SEC)
+        settle(mut s, T + 4u64 * SEC)
+        assert s.document() == free
+        press(mut s, "Transcription", T + 7u64 * SEC)
+        assert s.document() is .None
+        press(mut s, "Synthèse", T + 8u64 * SEC)
+        press(mut s, "Retour", T + 9u64 * SEC)
+        settle(mut s, T + 9u64 * SEC)
+        assert s.document() is .None
+        // Opened again, it waits for its height.
+        press(mut s, line_b(), T + 12u64 * SEC)
+        settle(mut s, T + 12u64 * SEC)
+        assert s.document() is .Some(again) && again.height == 0.0 && again.clip_bottom == 1.0
+    }
+}
+
+test "without VTT the transcript tab says it is not there" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), empty_view())
+        press(mut s, "Transcription", T)
+        assert says(s, "La transcription n'est pas encore disponible.")
+    }
+}
+
+test "the transcript says when it is read, unreadable or silent" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.has_vtt = true
+        let states: [(screens.TranscriptRead, str); 3] = [(.Reading, "Lecture…"), (.Unreadable, "Le fichier VTT n'est pas lisible."),
+            (.Read { cues: [], speakers: [], first_cue_ms: [] }, "Aucune parole détectée.")]
+        for i in 0..3u64 {
+            let (state_, said) = states[i]
+            view.transcript = state_.clone()
+            let s = open_sheet(sheet_model(), view)
+            press(mut s, "Transcription", T)
+            assert says(s, said)
+        }
+    }
+}
+
+test "speakers are pills, and each cue plays from its start" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), spoken())
+        press(mut s, "Transcription", T)
+        assert says(s, "Locuteurs") && says(s, "Alix ✎") && says(s, "Speaker 2 ✎")
+        assert says(s, "1:23") && says(s, "Au revoir.")
+        press(mut s, "Au revoir.", T + SEC)
+        assert asked_one(mut s) is .PlayFrom { ms } && ms == 83_000
+        press(mut s, "Alix", T + 2u64 * SEC)
+        settle(mut s, T + 2u64 * SEC)
+        assert says(s, "Enregistrer") && taken(mut s).is_empty()
+    }
+}
+
+test "a running task locks the names" {
+    provide { ui.WindowHost } {
+        let view = spoken()
+        view.task_active = true
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Transcription", T)
+        assert says(s, "Un traitement est en cours sur cet enregistrement.")
+        press(mut s, "Alix ✎", T + SEC)
+        settle(mut s, T + SEC)
+        assert !says(s, "Enregistrer")
+    }
+}
+
+fn speakers_open() -> screens.Screen needs { ui.WindowHost } {
+    let m = sheet_model()
+    m.local.speaker_names = [model.SpeakerName { name: "Camille", last_used_at: 2 }, model.SpeakerName { name: "Sacha", last_used_at: 1 }]
+    let s = open_sheet(move m, spoken())
+    press(mut s, "Transcription", T)
+    press(mut s, "Alix ✎", T + SEC)
+    settle(mut s, T + SEC)
+    s
+}
+
+test "the dialog lists a field per speaker and plays an extract without closing" {
+    provide { ui.WindowHost } {
+        let s = speakers_open()
+        assert says(s, "Speaker 1") && says(s, "Speaker 2") && says(s, "Nom de Speaker 1") && says(s, "Nom de Speaker 2")
+        assert says(s, "Le MD sera refait avec ces noms.") && says(s, "Effacer le nom de Speaker 1")
+        assert !says(s, "Effacer le nom de Speaker 2")
+        press(mut s, "Écouter un extrait de Speaker 2", T + 4u64 * SEC)
+        assert asked_one(mut s) is .PlayFrom { ms } && ms == 83_000
+        press(mut s, "Enregistrer", T + 5u64 * SEC)
+        assert taken(mut s).is_empty()
+        press(mut s, "Effacer le nom de Speaker 1", T + 6u64 * SEC)
+        press(mut s, "Enregistrer", T + 7u64 * SEC)
+        assert asked_one(mut s) is .RenameSpeakers { renames, .. } && renames.len() == 1u64
+        settle(mut s, T + 8u64 * SEC)
+        assert !says(s, "Le MD sera refait avec ces noms.")
+    }
+}
+
+test "the focused field offers the names of the book" {
+    provide { ui.WindowHost } {
+        let s = speakers_open()
+        assert !says(s, "Camille")
+        press(mut s, "Nom de Speaker 2", T + 4u64 * SEC)
+        settle(mut s, T + 4u64 * SEC)
+        assert says(s, "Camille") && says(s, "Sacha")
+        press(mut s, "Camille", T + 7u64 * SEC)
+        settle(mut s, T + 7u64 * SEC)
+        press(mut s, "Enregistrer", T + 10u64 * SEC)
+        assert asked_one(mut s) is .RenameSpeakers { renames, .. } && renames[0u64].to == "Camille"
+    }
+}
+
+test "an invalid name is told and merges are announced" {
+    provide { ui.WindowHost } {
+        let s = speakers_open()
+        s.shown.fields.write("Nom de Speaker 2", "a<b")
+        show(mut s, s.shown.model.clone(), T + 4u64 * SEC)
+        settle(mut s, T + 4u64 * SEC)
+        assert says(s, "Un nom compte 40 caractères au plus, sans « < », « > », « & » ni saut de ligne.")
+        s.shown.fields.write("Nom de Speaker 2", "Alix")
+        show(mut s, s.shown.model.clone(), T + 7u64 * SEC)
+        settle(mut s, T + 7u64 * SEC)
+        assert says(s, "Speaker 1 et Speaker 2 seront fusionnés.")
+    }
+}
+
+test "the back gesture closes menu and dialog before the sheet" {
+    provide { ui.WindowHost } {
+        let s = speakers_open()
+        escape(mut s, T + 4u64 * SEC)
+        settle(mut s, T + 4u64 * SEC)
+        assert !says(s, "Enregistrer") && says(s, "Plus d'actions")
+        press(mut s, "Plus d'actions", T + 7u64 * SEC)
+        settle(mut s, T + 7u64 * SEC)
+        escape(mut s, T + 10u64 * SEC)
+        settle(mut s, T + 10u64 * SEC)
+        assert !says(s, "Supprimer partout") && says(s, "Plus d'actions")
+    }
+}
+
+priv fn signed_half(half: u64) -> i32 {
+    (half.to_i64() - if half >= 0x8000_0000u64 { 0x1_0000_0000i64 } else { 0i64 }).to_i32()
+}
+
+/// What the host sends for an action of the screen reader on the node `id`.
+fn reader_act(mut s: screens.Screen, id: u64, mods: u32, text: str) needs { ui.WindowHost } {
+    let ev = ui.engine.HostEvent { kind: ui.android.EV_ACCESS_ACTION, mods, a: signed_half(id & 0xffff_ffffu64),
+        b: signed_half(id >> 32u32), t_ns: T + SEC }
+    let _ = s.event(0u64, ev, std.bytes.of_str(text).view_of())
+}
+
+test "a screen reader reads the bar as a slider and moves it" {
+    provide { ui.WindowHost } {
+        let view = ready_view()
+        view.player = .Some(screens.PlayerView { status: .Ready, duration_ms: 100_000, position_ms: 40_000 })
+        let s = open_sheet(sheet_model(), view)
+        let marks = s.surface.inner.window.slab.v.decl.marks
+        assert marks.any({ m => m.extra == ui.engine.MARK_SLIDER && std.f32.abs(std.f32.from_bits(m.aux0) - 0.4) < 0.001 })
+        let nodes: Vec<ui.engine.A11yNode> = []
+        ui.ios.visible(s.surface.inner.window, mut nodes)
+        let id: u64 = 0u64
+        for n in nodes {
+            if screens.label_of(s.surface.inner.window, ui.Id { bits: n.id }) == "Position de lecture" { id = n.id }
+        }
+        reader_act(mut s, id, ui.android.SET_PROGRESS, "0.75")
+        assert asked_one(mut s) is .PlayerSeek { ms } && ms == 75_000
+        reader_act(mut s, id, ui.android.SCROLL_FORWARD, "")
+        assert asked_one(mut s) is .PlayerSeek { ms } && ms == 45_000
+        reader_act(mut s, id, ui.android.SCROLL_BACKWARD, "")
+        assert asked_one(mut s) is .PlayerSeek { ms } && ms == 35_000
+    }
+    assert progress_value(std.bytes.of_str("1.0E-4").view_of()) == .Some(0.0001) && progress_value([]) is .None
+}
+
+test "without a screen reader the synthesis still has its place on the first opening" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Current, model: .Some("essai") } }
+        let m = sheet_model()
+        let s = opened(m.clone())
+        // As `BloodView` does at its start: no reader.
+        let _ = send(mut s, ui.android.EV_ACCESS, 0, 0, T)
+        settle(mut s, T)
+        press(mut s, line_b(), T + 3u64 * SEC)
+        m.record = .Some(view.clone())
+        show(mut s, move m, T + 4u64 * SEC)
+        settle(mut s, T + 4u64 * SEC)
+        assert s.document() is .Some(_)
+    }
+}
+
+test "each dialog and sheet covers the synthesis" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Current, model: .Some("essai") } }
+        for case in 0..5 {
+            let m = sheet_model()
+            let s = open_sheet(m.clone(), view)
+            s.document_measured(900.0)
+            settle(mut s, T)
+            m.record = .Some(view.clone())
+            if case == 0 { m.deletion_request = .Some(plan(false)) }
+            else if case == 1 { m.drive_send_request = .Some(model.DriveSendRequest { names: .Some([REC]), formats: [.Md], customize_formats: true }) }
+            else if case == 2 { s.shown.record.confirm_cancel = true }
+            else if case == 3 { m.search = .Some(screens.BoxSearch { phase: .Done }) }
+            else { s.shown.record.speakers = true }
+            show(mut s, m.clone(), T + 3u64 * SEC)
+            settle(mut s, T + 3u64 * SEC)
+            assert s.document() is .Some(d) && d.height == 900.0 && d.covered
+        }
+    }
+}
+
+/// How far the page scrolls.
+priv fn sheet_reach(s: screens.Screen) -> f32 {
+    if s.surface.inner.window.scroll_range(200.0, 200.0) is .Some(r) { r.most } else { 0.0 }
+}
+
+/// The window of 500 dp with bars of 24 and 48: its card covers 440 to 488, and what
+/// scrolls ends at 380 instead of 452.
+test "the snackbar stands below the recording, which gets shorter and keeps its place" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Current, model: .Some("essai") } }
+        let m = sheet_model()
+        let s = open_sheet(m.clone(), view)
+        sized(mut s, 400, 500, T)
+        s.document_measured(900.0)
+        settle(mut s, T)
+        let most = sheet_reach(s)
+        put_down(mut s, 200 * 16, 300 * 16, T + 3u64 * SEC)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, -9000 * 16, T + 3u64 * SEC + 2u64, 2u32 << 16u32)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, 0, T + 3u64 * SEC + 3u64, 5u32 << 16u32)
+        settle(mut s, T + 3u64 * SEC)
+        let said = nodes_of(s, "Modèle utilisé : essai")[0u64]
+        assert near(scrolled(s, 200.0), most)
+        let free = s.document()
+        m.record = .Some(view.clone())
+        m.notice = .Some("Envoi terminé.")
+        show(mut s, m.clone(), T + 6u64 * SEC)
+        settle(mut s, T + 6u64 * SEC)
+        let .Some(bar) = rect_of_key(s.surface.inner.window, NOTICE_KEY) else { assert false
+            return }
+        assert near(bar.x, 12.0) && near(bar.y, 440.0) && near(bar.h, 48.0) && near(bar.w, 376.0)
+        // What was last in sight is now below it, until the finger brings it back.
+        assert near(scrolled(s, 200.0), most) && near(sheet_reach(s), most + 72.0)
+        assert nodes_of(s, "Modèle utilisé : essai").is_empty()
+        assert free is .Some(before) && s.document() is .Some(d) && !d.covered && near(d.y, before.y)
+            && near(before.y + before.clip_bottom, std.num.min<f32>(before.y + 900.0, 452.0)) && near(d.y + d.clip_bottom, 380.0)
+        put_down(mut s, 200 * 16, 300 * 16, T + 9u64 * SEC)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, -9000 * 16, T + 9u64 * SEC + 2u64, 2u32 << 16u32)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, 0, T + 9u64 * SEC + 3u64, 5u32 << 16u32)
+        settle(mut s, T + 9u64 * SEC + 4u64)
+        assert near(nodes_of(s, "Modèle utilisé : essai")[0u64].y, said.y - 72.0)
+        // Gone, the page comes back to its end.
+        m.notice = .None
+        show(mut s, m.clone(), T + 13u64 * SEC)
+        settle(mut s, T + 13u64 * SEC)
+        assert near(scrolled(s, 200.0), most) && near(nodes_of(s, "Modèle utilisé : essai")[0u64].y, said.y)
+    }
+}
+
+fn rect_of_key(w: ui.Scene<screens.Act>, key: str) -> Option<ui.Rect> {
+    let .Some(i) = row_of_key(w, key) else { return .None }
+    let shown = w.slab.shown
+    if i < shown.live_row_len() && shown.id[i] == w.slab.v.decl.id[i] { .Some(shown.presented[i]) } else { .None }
+}
+
+/// The first node of this key.
+fn row_of_key(w: ui.Scene<screens.Act>, key: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.len() {
+        let above = decl.parent[i]
+        if above != ui.NO_NODE && decl.id[i] == ui.Id.child(decl.id[above.to_u64()], key) { return .Some(i) }
+    }
+    .None
+}

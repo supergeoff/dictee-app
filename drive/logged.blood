@@ -1,0 +1,27 @@
+/// The journal of the Drive requests: method, path, status, duration and size, nothing else.
+namespace drive
+
+/// Wraps the `Http` of the Drive client.
+pub layer net.Http.Logged: net.Http needs { net.Http, model.Log, model.Now } {
+    fn send(request: net.Request, body: net.Source, sent: i64 -> ()) -> net.Response fails { net.Trouble } {
+        let start = model.Now.nanos()
+        try {
+            let response = net.Http.send(request, body, sent)?
+            let ms = (model.Now.nanos() - start) / 1_000_000
+            let size = std.text.from_utf8_lossy(response.body.view_of()).len()
+            model.Log.add(.Drive, state.http_log_line(request.method, request.url, response.code, ms, size))
+            move response
+        } catch {
+            net.Trouble.NotSent { detail } => {
+                model.Log.add(.Drive, state.http_failure_line(request.method, request.url, detail))
+                fail net.Trouble.NotSent { detail: detail.clone() }
+            }
+            net.Trouble.NoResponse { detail } => {
+                model.Log.add(.Drive, state.http_failure_line(request.method, request.url, detail))
+                fail net.Trouble.NoResponse { detail: detail.clone() }
+            }
+            // A cancellation is not a failure.
+            net.Trouble.Cancelled => fail net.Trouble.Cancelled
+        }
+    }
+}

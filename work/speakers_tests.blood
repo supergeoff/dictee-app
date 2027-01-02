@@ -1,0 +1,119 @@
+namespace work
+
+priv const SAMPLE: str = "WEBVTT\n\nNOTE réunion A\n\n00:00:00.000 --> 00:00:02.000\n<v A>Bonjour</v>\n\n00:00:02.000 --> 00:00:04.000\n<v.loud B>Salut</v>\n\n00:00:04.000 --> 00:00:06.000\n<v A>Encore</v>\n\n00:00:06.000 --> 00:00:08.000\nSans voix\n\n00:00:08.000 --> 00:00:10.000\n<v Alice>Autre</v>\n"
+
+priv fn label(current: str, original: str) -> model.SpeakerLabel {
+    model.SpeakerLabel { current: current.clone(), original: .Some(original.clone()) }
+}
+
+priv fn unknown(current: str) -> model.SpeakerLabel { model.SpeakerLabel { current: current.clone(), original: .None } }
+
+priv fn to(from: model.SpeakerLabel, name: str) -> SpeakerRename { SpeakerRename { label: from.clone(), to: name.clone() } }
+
+priv fn labels(text: str) -> Vec<model.SpeakerLabel> fails { model.Failed } {
+    let bytes = std.bytes.of_str(text)
+    speaker_labels(bytes)?
+}
+
+priv fn renamed(text: str, renames: Vec<SpeakerRename>) -> str fails { model.Failed, std.Malformed } {
+    let bytes = std.bytes.of_str(text)
+    let out = rename_speakers_in_vtt(bytes, renames)?
+    std.text.from_utf8_slice(out)?
+}
+
+test "labels are distinct, in order of appearance" {
+    assert labels(SAMPLE)? == [label("A", "A"), label("B", "B"), label("Alice", "Alice")]
+    assert labels("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nTexte <v Y>x</v>\n\nNOTE\n<v Z>x\n")?.is_empty()
+    let source = "WEBVTT\n\n00:00.000 --> 00:01.000\n<v.spk-A Marie>\n\n00:01.000 --> 00:02.000\n<v.loud.spk-B_2 Paul D.>\n\n00:02.000 --> 00:03.000\n<v Élodie>\n\n00:03.000 --> 00:04.000\n<v Paul D.>\n"
+    assert labels(source)? == [label("Marie", "A"), label("Paul D.", "B_2"), unknown("Élodie"), unknown("Paul D.")]
+}
+
+test "each speaker starts at its first cue" {
+    let bytes = std.bytes.of_str(SAMPLE)
+    assert speaker_first_cue_starts(bytes)? == [
+        CueStart { label: label("A", "A"), start_ms: 0 },
+        CueStart { label: label("B", "B"), start_ms: 2000 },
+        CueStart { label: label("Alice", "Alice"), start_ms: 8000 },
+    ]
+    let broken = std.bytes.of_str("WEBVTT\n\nx --> y\n<v A>\n")
+    assert speaker_first_cue_starts(broken)?.is_empty()
+}
+
+test "a renamed tag keeps its origin and nothing else changes" {
+    let first = renamed(SAMPLE, [to(label("A", "A"), "Marie")])?
+    assert first == SAMPLE.replace("<v A>", "<v.spk-A Marie>")
+    assert renamed(SAMPLE, [to(label("B", "B"), "Marie")])?.contains("<v.loud.spk-B Marie>Salut</v>")
+    let second = renamed(first, [to(label("Marie", "A"), "Jo$1\\")])?
+    assert second == SAMPLE.replace("<v A>", "<v.spk-A Jo$1\\>")
+    assert renamed(SAMPLE, [])? == SAMPLE
+}
+
+test "going back to the origin restores the file, also after a merge" {
+    let merged = renamed(SAMPLE, [to(label("A", "A"), "Marie"), to(label("B", "B"), "Marie")])?
+    assert labels(merged)? == [label("Marie", "A"), label("Marie", "B"), label("Alice", "Alice")]
+    assert renamed(merged, [to(label("Marie", "A"), "A"), to(label("Marie", "B"), "B")])? == SAMPLE
+    let swapped = renamed(SAMPLE, [to(label("A", "A"), "B"), to(label("B", "B"), "A")])?
+    assert labels(swapped)? == [label("B", "A"), label("A", "B"), label("Alice", "Alice")]
+}
+
+test "an unknown origin gets no spk class" {
+    let source = "WEBVTT\n\n00:00.000 --> 00:01.000\n<v Élodie>Un\n"
+    assert renamed(source, [to(unknown("Élodie"), "Marie")])? == source.replace("Élodie", "Marie")
+}
+
+test "BOM, CRLF and CR keep their bytes" {
+    for ending in ["\r\n", "\r"] {
+        let source = "\u{FEFF}${SAMPLE.replace("\n", ending)}"
+        assert renamed(source, [to(label("A", "A"), "Marie")])? == source.replace("<v A>", "<v.spk-A Marie>")
+    }
+}
+
+test "the rewritten file is read again and bad bytes are refused" {
+    let bad: Vec<u8> = [0xC3, 0x28]
+    let got = try rename_speakers_in_vtt(bad, [])
+    assert got is .Err(model.Failed { message: "Le fichier n'est pas de l'UTF-8 valide.", .. })
+    let not_vtt = std.bytes.of_str("pas un vtt <v A>")
+    let other = try rename_speakers_in_vtt(not_vtt, [])
+    assert other is .Err(model.Failed { why: .Vtt, .. })
+}
+
+test "a name is trimmed and at most 40 code points" {
+    assert validate_speaker_name("  Marie ") == .Some("Marie")
+    for bad in ["", "   ", "a<b", "a>b", "a&b", "a\nb", "a\rb"] { assert validate_speaker_name(bad).is_none() }
+    let emojis = ""
+    for _ in 0..40 { emojis.push("😀") }
+    assert validate_speaker_name(emojis) == .Some(emojis.clone())
+    emojis.push("a")
+    assert validate_speaker_name(emojis).is_none()
+}
+
+priv fn name_of(name: str, last_used_at: i64) -> model.SpeakerName { model.SpeakerName { name: name.clone(), last_used_at } }
+
+test "the book compares without case nor accents" {
+    let book: Vec<model.SpeakerName> = [name_of("Paul", 20), name_of("Élodie", 10)]
+    assert use_speaker_name(book, "elodie", 30) == [name_of("elodie", 30), name_of("Paul", 20)]
+    assert use_speaker_name(book, "Marie", 30) == [name_of("Marie", 30), name_of("Paul", 20), name_of("Élodie", 10)]
+    // Decomposed, Greek final sigma and Hangul forms are equivalent too.
+    assert remove_speaker_name([name_of("E\u{301}lodie", 1)], "élodie").is_empty()
+    assert remove_speaker_name([name_of("ΟΔΟΣ", 1)], "οδος").is_empty()
+    assert remove_speaker_name([name_of("\u{AC00}", 1)], "\u{1100}\u{1161}").is_empty()
+}
+
+test "suggestions contain the query, the last used first" {
+    let book: Vec<model.SpeakerName> = [name_of("Paul", 5), name_of("Élodie", 10), name_of("Melody", 30)]
+    assert speaker_book_suggestions(book, "elo") == [name_of("Melody", 30), name_of("Élodie", 10)]
+    assert speaker_book_suggestions(book, "  ") == [name_of("Melody", 30), name_of("Élodie", 10), name_of("Paul", 5)]
+}
+
+test "renaming in the book merges a duplicate, removing drops all" {
+    let book: Vec<model.SpeakerName> = [name_of("Paul", 20), name_of("Marie", 30)]
+    assert rename_speaker_name(book, "paul", "Pierre") == [name_of("Pierre", 20), name_of("Marie", 30)]
+    assert rename_speaker_name(book, "Paul", "marie") == [name_of("marie", 30)]
+    assert rename_speaker_name(book, "absent", "x") == [name_of("Paul", 20), name_of("Marie", 30)]
+    assert remove_speaker_name(book, "PAUL") == [name_of("Marie", 30)]
+}
+
+test "the final sigma looks for a letter with case" {
+    assert speaker_book_suggestions([name_of("ΑΣ\u{AC00}", 1)], "ας").len() == 1
+    assert speaker_book_suggestions([name_of("ΑΣß", 1)], "ασ").len() == 1
+}

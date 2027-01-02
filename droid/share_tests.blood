@@ -1,0 +1,16 @@
+namespace droid
+
+test "only a file under export is shared" {
+    assert shared_part("/export/journal.txt") == .Some("journal.txt")
+    assert shared_part("/export/a/b.txt") == .Some("a/b.txt")
+    assert shared_part("/export/") is .None
+    assert shared_part("/export/../secret") is .None
+    assert shared_part("/export/a//b") is .None
+    assert shared_part("/files/journal.txt") is .None
+}
+
+test "the extension gives the type" {
+    assert extension("journal.txt") == "txt"
+    assert extension("a.b.md") == "md"
+    assert extension("journal") == ""
+}

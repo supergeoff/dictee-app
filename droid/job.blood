@@ -1,0 +1,96 @@
+/// The `JobScheduler`: one periodic job per task, and what it keeps between its runs.
+namespace droid
+
+priv const SCHEDULER: str = "android/app/job/JobScheduler"
+priv const BUILDER: str = "android/app/job/JobInfo$$Builder"
+priv const PERIOD_MS: i64 = 900_000
+/// Where WorkManager 2.10 puts its jobs from Android 14.
+priv const WORK_NAMESPACE: str = "androidx.work.systemjobscheduler"
+
+priv fn scheduler() -> Obj needs { Java } fails { Thrown } { system_service("jobscheduler")? }
+
+/// Every quarter of an hour with a network, kept through a restart of the phone. A pending job of this number
+/// is kept as it is. False when Android refuses.
+pub fn job_schedule(service: str, number: i32, local_id: str) -> bool needs { Java } fails { Thrown } {
+    let pending = obj(scheduler()?, "$SCHEDULER.getPendingJob(I)Landroid/app/job/JobInfo;", [.Int { v: number }])?
+    if !pending.is_null() { return true }
+    let name = Java.make("android/content/ComponentName(Landroid/content/Context;Ljava/lang/Class;)",
+        [.Obj { o: Java.app() }, .Obj { o: Java.class(service)? }])?
+    let builder = Java.make("$BUILDER(ILandroid/content/ComponentName;)", [.Int { v: number }, .Obj { o: name }])?
+    let extras = Java.make("android/os/PersistableBundle()", [])?
+    unit(extras, "android/os/BaseBundle.putString(Ljava/lang/String;Ljava/lang/String;)V",
+        [.Text { s: "localId" }, .Text { s: local_id.clone() }])?
+    let _ = obj(builder, "$BUILDER.setExtras(Landroid/os/PersistableBundle;)L$BUILDER;", [.Obj { o: extras }])?
+    // NETWORK_TYPE_ANY: a connected network.
+    let _ = obj(builder, "$BUILDER.setRequiredNetworkType(I)L$BUILDER;", [.Int { v: 1 }])?
+    let _ = obj(builder, "$BUILDER.setPeriodic(J)L$BUILDER;", [.Long { v: PERIOD_MS }])?
+    let _ = obj(builder, "$BUILDER.setPersisted(Z)L$BUILDER;", [.Bool { v: true }])?
+    let job = obj(builder, "$BUILDER.build()Landroid/app/job/JobInfo;", [])?
+    // RESULT_SUCCESS is 1.
+    int(scheduler()?, "$SCHEDULER.schedule(Landroid/app/job/JobInfo;)I", [.Obj { o: job }])? == 1
+}
+
+pub fn job_cancel(number: i32) needs { Java } fails { Thrown } {
+    unit(scheduler()?, "$SCHEDULER.cancel(I)V", [.Int { v: number }])?
+}
+
+/// The number and the `localId` of a run. None when they cannot be read: WorkManager leaves such a run without a word,
+/// and any other exception ends the process.
+pub fn job_named(params: Obj) -> Option<(i32, str)> needs { Java } {
+    scoped() { try { .Some(job_of(params)?) } catch { e => if e.class == "java.lang.NullPointerException" {
+        logged(e)
+        .None
+    } else { died(e) } } }
+}
+
+priv fn job_of(params: Obj) -> (i32, str) needs { Java } fails { Thrown } {
+    let number = int(params, "android/app/job/JobParameters.getJobId()I", [])?
+    let extras = obj(params, "android/app/job/JobParameters.getExtras()Landroid/os/PersistableBundle;", [])?
+    let id = text(extras, "android/os/BaseBundle.getString(Ljava/lang/String;)Ljava/lang/String;", [.Text { s: "localId" }])?
+    (number, id ?? "")
+}
+
+/// Ends a run. `retry` asks for the backoff of the scheduler.
+pub fn job_finish(job: Obj, params: Obj, retry: bool) needs { Java } fails { Thrown } {
+    unit(job, "android/app/job/JobService.jobFinished(Landroid/app/job/JobParameters;Z)V",
+        [.Obj { o: params }, .Bool { v: retry }])?
+}
+
+/// The jobs that WorkManager scheduled for version 0.13.1: their service is gone with the update.
+pub fn cancel_work_manager_jobs() needs { Java } fails { Thrown } {
+    if Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() >= 34 {
+        let named = obj(scheduler()?, "$SCHEDULER.forNamespace(Ljava/lang/String;)L$SCHEDULER;",
+            [.Text { s: WORK_NAMESPACE }])?
+        unit(named, "$SCHEDULER.cancelAll()V", [])?
+    }
+    let jobs = obj(scheduler()?, "$SCHEDULER.getAllPendingJobs()Ljava/util/List;", [])?
+    let old: Vec<i32> = []
+    for i in 0..int(jobs, "java/util/List.size()I", [])? {
+        let job = obj(jobs, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: i }])?
+        let service = obj(job, "android/app/job/JobInfo.getService()Landroid/content/ComponentName;", [])?
+        let name = text(service, "android/content/ComponentName.getClassName()Ljava/lang/String;", [])? ?? ""
+        if name.starts_with("androidx.work.") { old.push(int(job, "android/app/job/JobInfo.getId()I", [])?) }
+    }
+    for number in old { job_cancel(number)? }
+}
+
+priv fn attempts_file() -> Obj needs { Java } fails { Thrown } {
+    obj(Java.app(), "android/content/Context.getSharedPreferences(Ljava/lang/String;I)L$PREFS;",
+        [.Text { s: "resume-attempts" }, .Int { v: 0 }])?
+}
+
+/// How many runs of this task ended with a retry, as `runAttemptCount` of WorkManager.
+pub fn job_attempts(local_id: str) -> i32 needs { Java } fails { Thrown } {
+    int(attempts_file()?, "$PREFS.getInt(Ljava/lang/String;I)I", [.Text { s: local_id.clone() }, .Int { v: 0 }])?
+}
+
+/// Zero forgets the task.
+pub fn keep_job_attempts(local_id: str, count: i32) needs { Java } fails { Thrown } {
+    let editor = obj(attempts_file()?, "$PREFS.edit()L$EDITOR;", [])?
+    if count == 0 {
+        let _ = obj(editor, "$EDITOR.remove(Ljava/lang/String;)L$EDITOR;", [.Text { s: local_id.clone() }])?
+    } else {
+        let _ = obj(editor, "$EDITOR.putInt(Ljava/lang/String;I)L$EDITOR;", [.Text { s: local_id.clone() }, .Int { v: count }])?
+    }
+    let _ = bool(editor, "$EDITOR.commit()Z", [])?
+}

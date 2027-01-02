@@ -1,0 +1,101 @@
+namespace model
+
+@derive(std.Json, Eq)
+pub enum DisplayState {
+    Error { message: str }
+    Recovering { percent: i32 }
+    Sending
+    /// No percent when the server gives no progress.
+    Transcribing { percent: Option<i32> }
+    OnDrive
+    Ready
+    Recovered
+    OnBox
+}
+
+/// Work in progress, by recording name.
+@derive(std.Json, Eq)
+pub struct Busy {
+    pub recovering: Option<str> = .None
+    pub recovering_percent: i32 = 0
+    pub sending: Option<str> = .None
+    pub transcribing: Option<str> = .None
+    pub transcribing_percent: Option<i32> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Recording {
+    pub name: str
+    pub r#type: RecordType
+    pub size: i64
+    pub on_box: bool
+    pub phone_files: PhoneFiles
+    pub state: DisplayState
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum Step { Recover, Send, Transcribe }
+
+/// Last error of each step of a recording.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "UPPERCASE")
+pub struct StepErrors {
+    @std.Json(omit_empty)
+    pub recover: Option<str> = .None
+    @std.Json(omit_empty)
+    pub send: Option<str> = .None
+    @std.Json(omit_empty)
+    pub transcribe: Option<str> = .None
+}
+
+/// `.None` removes the error of the step.
+pub fn StepErrors.set(mut e: StepErrors, step: Step, move message: Option<str>) {
+    match step {
+        .Recover => { e.recover = message }
+        .Send => { e.send = message }
+        .Transcribe => { e.transcribe = message }
+    }
+}
+
+pub fn StepErrors.is_empty(e: StepErrors) -> bool { e.recover.is_none() && e.send.is_none() && e.transcribe.is_none() }
+
+@derive(std.Json, Eq, Copy)
+pub enum ProgressKind { Recovery, Send, Transcription, Synthesis }
+
+pub fn ProgressKind.label(k: ProgressKind) -> str {
+    match k {
+        .Recovery => "Récupération"
+        .Send => "Envoi"
+        .Transcription => "Transcription"
+        .Synthesis => "Synthèse"
+    }
+}
+
+/// Percent of an unknown progress: the bar is indeterminate.
+pub const UNKNOWN_PERCENT: i32 = -1
+
+/// File `index` out of `total`, `percent` of the current one.
+@derive(std.Json, Eq, Copy)
+pub struct Progress {
+    pub kind: ProgressKind
+    pub index: i32
+    pub total: i32
+    pub percent: i32
+}
+
+pub fn Progress.label(p: Progress) -> str {
+    let head = "${p.kind.label()} ${p.index}/${p.total}"
+    if p.percent == UNKNOWN_PERCENT { head } else { "$head · ${p.percent} %" }
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum LocationFilter { All, Box, Phone, Drive }
+
+pub fn LocationFilter.label(f: LocationFilter) -> str {
+    match f {
+        .All => "Tout"
+        .Box => "Boîtier"
+        .Phone => "Téléphone"
+        .Drive => "Drive"
+    }
+}

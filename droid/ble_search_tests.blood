@@ -1,0 +1,38 @@
+namespace droid.ble
+
+priv fn next_box(mut s: BoxSearch, timeout_ms: i64) -> Option<Found> needs { Radio, model.Now } {
+    try { s.next(timeout_ms)? } catch { model.Failed { .. } => .None }
+}
+
+test "a search needs an adapter and a scanner, tells each box once and counts all devices" {
+    provide { model.Now.Memory, Radio.Memory } {
+        RadioFake.adapter_is(.Off)
+        assert BoxSearch.start().is_none()
+        RadioFake.adapter_is(.On)
+        RadioFake.advertise(100, Heard { address: "1", name: .Some("Casque"), maker: false })
+        RadioFake.advertise(100, Heard { address: "2", name: .Some("MECHEN A"), maker: false })
+        RadioFake.advertise(100, Heard { address: "2", name: .Some("MECHEN A"), maker: false })
+        RadioFake.advertise(100, Heard { address: "3", name: .None, maker: true })
+        let .Some(s) = BoxSearch.start() else { assert false; return }
+        assert next_box(mut s, 15_000) == .Some(Found { name: "MECHEN A", address: "2" })
+        assert next_box(mut s, 15_000) == .Some(Found { name: "MECHEN", address: "3" })
+        let before = model.Now.ms()
+        assert next_box(mut s, 1_000) == .None
+        assert model.Now.ms() - before == 1_000
+        assert s.seen_count() == 3
+        s.stop()
+        assert RadioFake.calls().contains("stop scan")
+        // A new search tells the same boxes again.
+        RadioFake.advertise(1, Heard { address: "2", name: .Some("MECHEN A"), maker: false })
+        let .Some(again) = BoxSearch.start() else { assert false; return }
+        assert next_box(mut again, 100).is_some()
+        again.stop()
+    }
+}
+
+test "the connected boxes are the connected devices named as boxes" {
+    provide { model.Now.Memory, Radio.Memory } {
+        RadioFake.hold_devices([Found { name: "MECHEN", address: "1" }, Found { name: "Montre", address: "2" }])
+        assert connected_boxes() == [Found { name: "MECHEN", address: "1" }]
+    }
+}

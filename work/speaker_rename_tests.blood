@@ -1,0 +1,71 @@
+namespace work
+
+priv fn abc() -> Vec<model.SpeakerLabel> { [label("A", "A"), label("B", "B"), label("C", "C")] }
+
+test "the toast and the reason of unavailability" {
+    assert speaker_rename_message(.Done) == "VTT mis à jour. Le MD va être refait avec ces noms."
+    assert speaker_rename_message(.Refused { reason: "Aucun nom modifié." }) == "Aucun nom modifié."
+    assert speaker_rename_unavailable_reason(false).is_none()
+    assert speaker_rename_unavailable_reason(true) == .Some("Un traitement est en cours sur cet enregistrement.")
+}
+
+test "the shown origin and the first input" {
+    let unknown = model.SpeakerLabel { current: "Élodie", original: .None }
+    assert speaker_shown_origin(label("Marie", "A")) == "A"
+    assert speaker_shown_origin(unknown) == "Élodie"
+    assert speaker_initial_input(label("A", "A")) == ""
+    assert speaker_initial_input(label("Marie", "A")) == "Marie"
+    assert speaker_initial_input(unknown) == ""
+}
+
+test "blank or unchanged fields save nothing" {
+    let empty = speaker_rename_draft(abc(), [])
+    assert empty.renames.is_empty() && empty.invalid_labels.is_empty() && empty.merge_notices.is_empty()
+    assert !empty.can_save()
+    assert !speaker_rename_draft(abc(), [to(label("A", "A"), "  "), to(label("B", "B"), " B ")]).can_save()
+}
+
+test "names are trimmed and an invalid one blocks saving" {
+    let draft = speaker_rename_draft(abc(), [to(label("A", "A"), " Marie "), to(label("B", "B"), "a<b")])
+    assert draft.renames == [to(label("A", "A"), "Marie")]
+    assert draft.invalid_labels == [label("B", "B")]
+    assert !draft.can_save()
+}
+
+test "a cleared field goes back to the origin, else keeps the name" {
+    let named = label("Marie", "A")
+    assert speaker_rename_draft([named.clone()], [to(named, "")]).renames == [to(named, "A")]
+    let unknown = model.SpeakerLabel { current: "Élodie", original: .None }
+    assert speaker_rename_draft([unknown.clone()], [to(unknown, "")]).renames.is_empty()
+}
+
+test "speakers that end under one name are announced" {
+    let two = speaker_rename_draft(abc(), [to(label("A", "A"), "Marie"), to(label("B", "B"), "Marie")])
+    assert two.merge_notices == ["A et B seront fusionnés."]
+    let three = speaker_rename_draft(abc(), [to(label("A", "A"), "M"), to(label("B", "B"), "M"), to(label("C", "C"), "M")])
+    assert three.merge_notices == ["A, B et C seront fusionnés."]
+    assert speaker_rename_draft(abc(), [to(label("B", "B"), "A")]).merge_notices == ["A et B seront fusionnés."]
+    assert speaker_rename_draft(abc(), [to(label("A", "A"), "B"), to(label("B", "B"), "A")]).merge_notices.is_empty()
+}
+
+test "a merge already saved or with one origin is silent" {
+    let first = label("Marie", "A")
+    let second = label("Marie", "B")
+    assert speaker_rename_draft([first.clone(), second.clone()], [to(first, "Marie"), to(second, "Marie")]).merge_notices.is_empty()
+    assert speaker_rename_draft([label("A", "A"), label("B", "A")], [to(label("A", "A"), "B")]).merge_notices.is_empty()
+}
+
+test "suggestions hide the name already typed" {
+    let book: Vec<model.SpeakerName> = [
+        model.SpeakerName { name: "Marie", last_used_at: 2 },
+        model.SpeakerName { name: "Paul D.", last_used_at: 1 },
+    ]
+    assert speaker_suggestions(book, "").len() == 2
+    assert speaker_suggestions(book, " mar ").len() == 1
+    assert speaker_suggestions(book, "Marie").is_empty()
+}
+
+test "speakers who show one origin are not said to be merged" {
+    let labels = [label("A", "X"), label("B", "X")]
+    assert speaker_rename_draft(labels, [to(labels[0u64].clone(), "Z"), to(labels[1u64].clone(), "Z")]).merge_notices.is_empty()
+}

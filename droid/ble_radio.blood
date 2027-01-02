@@ -1,0 +1,83 @@
+/// What the link asks of Android, without any Java type. One connection and one search at a time.
+namespace droid.ble
+
+@derive(Eq, Copy, Show)
+pub enum Adapter { Absent, Off, On }
+
+/// The answer of `subscribe`: without the descriptor nothing is written.
+@derive(Eq, Copy, Show)
+pub enum Subscription { NoDescriptor, Started, Refused }
+
+pub enum Waited {
+    Got { event: GattEvent }
+    TimedOut
+    /// The task was cancelled.
+    Cancelled
+}
+
+pub enum Scanned {
+    Got { heard: Heard }
+    TimedOut
+    Cancelled
+}
+
+/// Which link is current, and what the screens may know of it. A callback of Android writes it.
+@derive(Copy)
+pub struct Cell {
+    pub status: model.LinkStatus = .Offline
+    /// The generation of the current link, 0 without one.
+    pub current: u64 = 0
+    /// The generation of the last link that dropped.
+    pub dropped: u64 = 0
+}
+
+/// Told once a link is cut or closed, even from the thread of a callback.
+pub linear struct Watch {
+    priv cell: std.sync.Shared<std.sync.Mutex<Cell>>
+    priv publisher: box.Publisher
+    priv generation: u64
+}
+
+pub fn Watch.new(move cell: std.sync.Shared<std.sync.Mutex<Cell>>, move publisher: box.Publisher, generation: u64) -> Watch {
+    Watch { cell: move cell, publisher: move publisher, generation }
+}
+
+/// The publication of this generation ends; the status falls only for the current link.
+pub fn Watch.report(w: Watch) {
+    w.publisher.close(w.generation)
+    std.sync.Shared.with_mutex(w.cell, { mut c =>
+        c.dropped = w.generation
+        if c.current == w.generation { c.status = .Offline }
+    })
+}
+
+pub fn Watch.release(move w: Watch) {
+    let Watch { cell, publisher, .. } = w
+    std.sync.Shared.release_mutex(move cell)
+    publisher.release()
+}
+
+pub shareable service Radio {
+    fn adapter() -> Adapter fails { model.Failed };
+    /// Opens a GATT connection; false when Android gives none. The watch is reported when the link drops.
+    fn connect(address: str, move watch: Watch) -> bool fails { model.Failed };
+    fn request_mtu(mtu: i32) -> bool fails { model.Failed };
+    fn discover() -> bool fails { model.Failed };
+    /// Those of every service, in the order of discovery.
+    fn characteristics() -> Vec<Characteristic> fails { model.Failed };
+    /// Local activation, then the write of the descriptor, of the characteristic at this position.
+    fn subscribe(at: u64) -> Subscription fails { model.Failed };
+    /// Without response.
+    fn write(at: u64, bytes: [u8]) -> bool fails { model.Failed };
+    fn wait(timeout_ms: i64) -> Waited;
+    /// A number with the digits of the language of the phone, as `String.format` writes it.
+    fn decimal(n: i32) -> str;
+    /// Disconnects and closes, then reports the watch. The message of a failure.
+    fn close() -> Option<str>;
+    /// False without a scanner or without the permission.
+    fn scan_start() -> bool;
+    fn scan_wait(timeout_ms: i64) -> Scanned;
+    fn scan_stop();
+    /// Every device connected over GATT, with a name; empty on any error.
+    fn connected() -> Vec<Found>;
+}

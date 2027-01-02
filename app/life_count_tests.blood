@@ -1,0 +1,80 @@
+/// Every request by hand is a work in progress until its follower ends.
+namespace app
+
+priv fn lc_run(cores: std.sync.Channel<app.Core>, both: std.sync.Channel<app.Flows>, job: app.FlowJob) needs { FlowMachine } {
+    let core = try { cores.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let flows = try { both.recv()? } catch { std.sync.ChannelClosed {} => {
+        core.release()
+        return
+    } }
+    fl_job(core, flows, job)
+    flows.release()
+    core.release()
+}
+
+/// The works counted each time the job stops at a call, which then goes on.
+priv fn lc_counted(core: app.Core, flows: app.Flows, job: app.FlowJob, calls: Vec<str>) -> Vec<i32> needs { FlowMachine, FlScript } {
+    let cores: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+    let both: std.sync.Channel<app.Flows> = std.sync.Channel.unbounded()
+    fl_core(cores, core.share())
+    fl_give(both, flows.share())
+    for call in calls { FlScript.say(call, "until $call seen") }
+    let out: Vec<i32> = []
+    scope {
+        let going = fork { lc_run(cores, both, job) }
+        for call in calls {
+            assert fl_await(call)
+            out.push(core.live.with({ mut v => v.works }))
+            FlScript.record("$call seen")
+        }
+        std.tasks.Task.join_ok(move going)
+    }
+    cores.close_drain({ move left => left.release() })
+    both.close_drain({ move left => left.release() })
+    out
+}
+
+test "taking up a suspended synthesis counts as a work until its follower ends" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/count-1")
+        FlScript.say("submit", "direct")
+        let id = ""
+        try {
+            id = flows.coordinator.start(.Some([FL_NAME.clone()]), .Missing, false)?[0].clone()
+            let _ = flows.coordinator.run_bounded(id)?
+            let _ = core.repo.update({ mut s =>
+                s.transcription_tasks[0].suspended = true
+                if s.transcription_tasks[0].synthesis is .Some(found) {
+                    s.transcription_tasks[0].synthesis = .Some(model.SynthesisWork { phase: .Suspended, ..found.clone() })
+                }
+            })
+        } catch { _ => { assert false } }
+        assert fl_count("complete") == 0
+        assert lc_counted(core, flows, .RetrySynthesis { id }, ["complete"]) == [1]
+        assert core.live.with({ mut v => v.works }) == 0
+        assert model.FolderFake.content("folder", "Call-$FL_NAME.md").is_some()
+        flows.release()
+        core.release()
+    }
+}
+
+/// While the VTT is written, then while the MD is made again.
+test "naming the speakers counts as a work until the follower of the new MD ends" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        let labels: Vec<model.SpeakerLabel> = []
+        try {
+            read_phone(core)?
+            labels = work.speaker_labels(std.bytes.of_str(FL_VTT).view_of())?
+        } catch { _ => { assert false } }
+        let flows = app.Flows.new(core, "/count-2")
+        let ask = app.FlowJob.Rename { name: FL_NAME.clone(), renames: [work.SpeakerRename { label: labels[0].clone(), to: "Alix" }] }
+        let works = lc_counted(core, flows, ask, ["promoted", "complete"])
+        assert works[0] == 1 && works[1] > 0
+        assert core.live.with({ mut v => v.works }) == 0
+        flows.release()
+        core.release()
+    }
+}

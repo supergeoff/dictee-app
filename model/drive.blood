@@ -1,0 +1,52 @@
+namespace model
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum DriveSendChoice { AllFiles, DocumentsOnly }
+
+/// No names means every sendable recording.
+@derive(std.Json, Eq)
+pub struct DriveSendRequest {
+    pub names: Option<Vec<str>>
+    pub formats: Vec<FileKind>
+    pub customize_formats: bool = false
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DriveDestination {
+    pub account: str
+    pub folder_id: str
+}
+
+/// Proof that this content of this file was sent to this destination.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DriveReceipt {
+    pub destination: DriveDestination
+    pub file_name: str
+    pub drive_file_id: str
+    pub sha256: str
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum DriveWriteAction { Skip, Create, Update, Conflict }
+
+@derive(std.Json, Eq)
+pub struct DriveSendSummary {
+    pub sendable: Vec<Recording>
+    pub missing_vtt: i32
+    pub missing_md: i32
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum FolderOrigin { Created, Picked }
+
+/// A Drive folder already used, offered again.
+@derive(std.Json, Eq)
+pub struct KnownFolder {
+    pub id: str
+    pub name: str
+    pub origin: FolderOrigin = .Created
+}

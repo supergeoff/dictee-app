@@ -1,0 +1,73 @@
+/// The sending from a confirmed request: folder, uploads, receipts and errors in the state.
+namespace drive
+
+/// Account, folder, receipts and recordings come from the confirmation. `Tokens` are those of
+/// `account`.
+@derive(std.Json, Eq)
+pub struct SendContext {
+    pub captured: model.LocalState
+    pub account: str
+    pub phone_folder: str
+    pub recordings: Vec<model.Recording>
+    pub request: model.DriveSendRequest
+    pub cache_dir: str
+}
+
+/// Returns the message to show, if any.
+pub fn send_recordings(repo: state.Repo, context: SendContext, on_progress: (str, model.Progress) -> ()) -> Option<str>
+needs { net.Http, Tokens, model.Folder, model.Log, model.Ids, model.Bell, std.sys.Fs, state.Disk, state.Alerts }
+fails { model.Failed } {
+    let captured = context.captured
+    let folder = try {
+        let (folder, resolved) = resolve_folder(captured)?
+        if captured.chosen_folder_id.is_none() {
+            let saved = repo.update({ mut s =>
+                if s.chosen_folder_id == captured.chosen_folder_id && s.drive_account == captured.drive_account {
+                    s.known_folders = resolved.known_folders.clone()
+                    s.chosen_folder_id = resolved.chosen_folder_id.clone()
+                }
+            })
+            if saved.is_err() { return .None }
+        }
+        folder
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            let message = if needs_renewal(e) { RENEW_MESSAGE.clone() } else { "Dossier Drive inaccessible : ${e.message}" }
+            model.Log.error(.Drive, message)
+            return .Some(message)
+        }
+    }
+    let order = SendOrder {
+        folder: folder.clone(),
+        phone_folder: context.phone_folder.clone(),
+        recordings: context.recordings.clone(),
+        formats: context.request.formats.clone(),
+        destination: model.DriveDestination { account: context.account.clone(), folder_id: folder.id.clone() },
+        receipts: captured.drive_receipts.clone(),
+        explicit_selection: context.request.names.is_some(),
+        cache_dir: context.cache_dir.clone(),
+    }
+    let outcome = send_job(order, on_progress, { result =>
+        if result is .Sent { receipt, .. } && receipt is .Some(proof) {
+            try {
+                let _ = repo.update_durably({ mut s => state.with_drive_receipt(mut s, proof) })?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e.clone())
+            }
+        } else {
+            Result.Ok(())
+        }
+    }, { destination, file_name =>
+        try {
+            let _ = repo.update_durably({ mut s => state.without_drive_receipt(mut s, destination, file_name) })?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e.clone())
+        }
+    })?
+    let _ = repo.update({ mut s => apply_send_outcome(mut s, outcome) })
+    if outcome is .Stopped { reason, .. } { return .Some(reason.clone()) }
+    .None
+}

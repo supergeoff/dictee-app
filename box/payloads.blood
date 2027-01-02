@@ -1,0 +1,93 @@
+/// Reading and building of the payloads. Integers are big-endian, names have 14 ASCII characters.
+namespace box
+
+pub const NAME_LENGTH: u64 = 14
+/// Status of the `0x0b` frame that ends a file.
+pub const FILE_END: i32 = 0x02
+
+@derive(std.Json, Eq)
+pub enum ListItem {
+    Item { entry: model.Entry }
+    End
+}
+
+/// First byte, or -1 for an empty payload.
+pub fn payload_status(payload: [u8]) -> i32 { if payload.len() == 0 { -1 } else { payload[0].to_i32() } }
+
+/// US-ASCII decoding: a byte above `0x7F` becomes U+FFFD.
+pub fn ascii_text(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b < 0x80 { out.push_byte(b) } else { out.push_str("\u{fffd}") }
+    }
+    out.to_str() ?? ""
+}
+
+/// Text field: only the trailing NULs are removed.
+pub fn ascii_field(bytes: [u8]) -> str {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == 0 { end -= 1 }
+    ascii_text(bytes[..end])
+}
+
+/// Payload of `0x03`: the identifier received with `0x02`, then a NUL.
+pub fn bind_request(identifier: [u8]) -> Vec<u8> {
+    let out = identifier.to_vec()
+    out.push(0)
+    out
+}
+
+pub fn time_request(t: model.DateTime) -> Vec<u8> {
+    [(t.date.year - 2000).to_u8(), t.date.month.to_u8(), t.date.day.to_u8(), t.hour.to_u8(), t.minute.to_u8(), t.second.to_u8()]
+}
+
+fn uint32(bytes: [u8], at: u64) -> i64 {
+    let n: i64 = 0
+    for i in at..at + 4 { n = n * 256 + bytes[i].to_i64() }
+    n
+}
+
+/// A listing entry, or the end of the list (the single byte `02`).
+pub fn list_item(payload: [u8]) -> ListItem fails { model.Failed } {
+    if payload.len() == 1 && payload[0] == 2 { return .End }
+    let flag_at = 1 + NAME_LENGTH + 4
+    if payload.len() < flag_at { fail model.Failed { why: .Protocol, message: "entrée de liste mal formée" } }
+    let flag: i32 = if payload.len() > flag_at { payload[flag_at].to_i32() } else { -1 }
+    .Item(model.Entry { name: ascii_field(payload[1..1 + NAME_LENGTH]), size: uint32(payload, 1 + NAME_LENGTH), flag })
+}
+
+/// Size announced by the answer to `0x0b`.
+pub fn file_size(payload: [u8]) -> Option<i64> { if payload.len() < 5 { .None } else { .Some(uint32(payload, 1)) } }
+
+priv fn wrong_name(name: str) -> model.Failed { model.Failed { why: .Other, message: "nom inattendu : $name" } }
+
+/// Payload of `0x0d`: the 14 non-null ASCII bytes of the name.
+pub fn delete_request(name: str) -> Vec<u8> fails { model.Failed } {
+    if name.len() != NAME_LENGTH { fail wrong_name(name) }
+    let out: Vec<u8> = []
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 || b > 0x7f { fail wrong_name(name) }
+        out.push(b)
+    }
+    out
+}
+
+/// Payload of `0x0b`: the name, then the start position. Non-ASCII characters become `?`.
+pub fn file_request(name: str, offset: i64) -> Vec<u8> fails { model.Failed } {
+    let out: Vec<u8> = []
+    for c in name.chars() {
+        let u: u32 = c
+        out.push(if u < 0x80 { u.to_u8() } else { '?' })
+    }
+    if out.len() != NAME_LENGTH { fail wrong_name(name) }
+    for shift in [24i64, 16, 8, 0] { out.push((offset >> shift).to_u8()) }
+    out
+}
+
+/// Name carried by `0x06`.
+pub fn new_record_name(payload: [u8]) -> Option<str> {
+    if payload.len() < 1 + NAME_LENGTH { .None } else { .Some(ascii_field(payload[1..1 + NAME_LENGTH])) }
+}
+
+pub fn is_mp3_header(bytes: [u8]) -> bool { bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0 }

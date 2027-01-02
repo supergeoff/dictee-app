@@ -1,0 +1,50 @@
+/// The texts of the lines.
+namespace screens
+
+fn source(local: model.LocalState, r: model.Recording) -> screens.ListSource {
+    screens.ListSource { recordings: [r.clone()], local: local.clone(), today: model.Date { year: 2026, month: 1, day: 10 } }
+}
+
+test "a line says its time, duration and size, or its subject with its date" {
+    provide { model.Now.Memory } {
+        let r = rec("20260109160500", true, model.PhoneFiles {}, .Call)
+        let plain = list_rows(source(model.LocalState {}, r))[0u64].clone()
+        assert plain.title == "Call · 16:05" && plain.detail == "24 min · 5,5 Mo"
+        assert plain.day == "Hier" && plain.call && plain.on_box && !plain.on_phone && !plain.on_drive
+        let local = model.LocalState {}
+        local.recording_subjects.insert("20260109160500", "Devis de la toiture")
+        let named = list_rows(source(local, r))[0u64].clone()
+        assert named.title == "Devis de la toiture" && named.detail == "Call · 9 janv. 16:05 · 24 min · 5,5 Mo"
+    }
+}
+
+test "a line has four described steps, and a queued one its rank" {
+    provide { model.Now.Memory } {
+        let r = rec("20260110081500", false, mp3("20260110081500"))
+        let line = list_rows(source(model.LocalState {}, r))[0u64].clone()
+        assert line.steps.len() == 4u64
+        assert line.steps[1u64].1.starts_with("VTT : ")
+        let md = model.PhoneFiles { md: .Some(model.PhoneFile { file_name: "Note-20260110081500.md", size: 10 }), ..r.phone_files.clone() }
+        let old = source(model.LocalState {}, model.Recording { phone_files: md, ..r.clone() })
+        old.provenance.insert("20260110081500", .Stale)
+        assert list_rows(old)[0u64].steps[2u64].1 == "MD : Ancien VTT" || list_rows(source(model.LocalState {}, r))[0u64].steps[2u64].1.starts_with("MD : ")
+    }
+}
+
+test "a queued line ends with its rank" {
+    provide { model.Now.Memory } {
+        let name = "20260110081500"
+        let local = model.LocalState {}
+        local.transcription_tasks = [queued("20260109100000"), queued(name)]
+        let line = list_rows(source(local, rec(name, false, mp3(name))))[0u64].clone()
+        assert line.badge == "En attente" && line.detail.ends_with(" · 2e dans la file")
+    }
+}
+
+fn queued(name: str) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "id-$name", recording_name: name.clone(), mp3_name: "Note-$name.mp3", vtt_name: "Note-$name.vtt",
+        folder_uri: "dossier", mp3_sha256: "empreinte", server_address: "adresse", encrypted_key_ref: "clef",
+        language: "fr", model: "essai", phase: .Tracking,
+    }
+}

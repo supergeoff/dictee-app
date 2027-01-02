@@ -1,0 +1,123 @@
+/// The one owner of the state: writes are serialised, a state is published only once saved.
+namespace state
+
+/// Where the state is kept.
+pub shareable service Disk {
+    fn load() -> model.LocalState fails { model.Failed };
+    fn save(state: model.LocalState) fails { model.Failed };
+}
+
+/// Told when a plain `update` could not be saved.
+pub shareable service Alerts {
+    fn save_failed(failure: model.Failed);
+}
+
+priv struct Published {
+    state: model.LocalState = model.LocalState {}
+    /// Why the last load failed. No change is applied while it is there.
+    problem: Option<model.Failed> = .None
+    revision: u64 = 0
+}
+
+/// A shared handle: `share` it for another task, `release` each one.
+pub linear struct Repo {
+    priv writing: std.sync.Shared<std.sync.Mutex<u64>>
+    priv published: std.sync.Shared<std.sync.Mutex<Published>>
+}
+
+/// Loads the state. A repository whose load failed exists too: see `problem` and `retry`.
+pub fn Repo.open() -> Repo needs { Disk } {
+    Repo {
+        writing: std.sync.Shared.new_mutex<u64>(0),
+        published: std.sync.Shared.new_mutex<Published>(load()),
+    }
+}
+
+priv fn load() -> Published needs { Disk } {
+    try {
+        Published { state: Disk.load()? }
+    } catch {
+        failure => Published { problem: .Some(failure) }
+    }
+}
+
+/// Why the state could not be loaded, or `.None`.
+pub fn Repo.problem(r: Repo) -> Option<model.Failed> {
+    std.sync.Shared.with_mutex(r.published, { mut p => p.problem.clone() })
+}
+
+/// Loads again after a failed load, without writing anything. False when there was no failure.
+pub fn Repo.retry(r: Repo) -> bool needs { Disk, model.Bell } {
+    std.sync.Shared.with_mutex(r.writing, { mut _n =>
+        if r.problem().is_none() { return false }
+        let next = load()
+        std.sync.Shared.with_mutex(r.published, { mut p =>
+            next.revision = p.revision + 1
+            p = move next
+        })
+        model.Bell.ring()
+        true
+    })
+}
+
+/// The last published state, the default one while the load has failed. It never waits for the disk.
+pub fn Repo.get(r: Repo) -> model.LocalState {
+    std.sync.Shared.with_mutex(r.published, { mut p => p.state.clone() })
+}
+
+/// Changes with each published state: a cheap way to see that `get` would answer something new.
+pub fn Repo.revision(r: Repo) -> u64 {
+    std.sync.Shared.with_mutex(r.published, { mut p => p.revision })
+}
+
+/// Changes a copy, saves it when it differs, then publishes it. A closure that fails changes nothing.
+/// A save that fails, or a state that was never loaded, is reported to `Alerts` and returned.
+/// The closure must not call the repository.
+pub fn Repo.update(r: Repo, change: (mut model.LocalState) -> () fails E) -> Result<model.LocalState, model.Failed>
+needs { Disk, Alerts, model.Bell } fails E {
+    let done = write(r, false, change)?
+    if done is .Err(failure) { Alerts.save_failed(failure) }
+    done
+}
+
+/// Like `update`, but always saves and fails when the save does, without telling `Alerts`.
+pub fn Repo.update_durably(r: Repo, change: (mut model.LocalState) -> () fails E) -> model.LocalState
+needs { Disk, model.Bell } fails { model.Failed, E } {
+    match move write(r, true, change)? {
+        .Ok(state) => state
+        .Err(failure) => fail failure.clone()
+    }
+}
+
+priv fn write(r: Repo, always: bool, change: (mut model.LocalState) -> () fails E) -> Result<model.LocalState, model.Failed>
+needs { Disk, model.Bell } fails E {
+    std.sync.Shared.with_mutex(r.writing, { mut count =>
+        if r.problem() is .Some(failure) { return Result.Err(failure.clone()) }
+        let old = r.get()
+        let next = old.clone()
+        change(mut next)?
+        if !always && next == old { return Result.Ok(move next) }
+        try {
+            Disk.save(next)?
+            std.sync.Shared.with_mutex(r.published, { mut p =>
+                p.state = next.clone()
+                p.revision += 1
+            })
+            count += 1
+            model.Bell.ring()
+            Result.Ok(next.clone())
+        } catch {
+            failure => Result.Err(failure)
+        }
+    })
+}
+
+pub fn Repo.share(r: Repo) -> Repo {
+    Repo { writing: r.writing.share(), published: r.published.share() }
+}
+
+pub fn Repo.release(move r: Repo) {
+    let Repo { writing, published } = r
+    std.sync.Shared.release_mutex(move writing)
+    std.sync.Shared.release_mutex(move published)
+}

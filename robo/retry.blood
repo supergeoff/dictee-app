@@ -1,0 +1,47 @@
+/// A state that cannot be read, repaired, then "Réessayer".
+namespace robo
+
+priv const RETRY_STATE: str = "{\"version\":10,\"phoneTreeUri\":\"content://inconnu/tree/perdu\",\"deviceAddress\":\"AA:BB:CC:00:11:22\",\"boxList\":[{\"name\":\"20260101120000\",\"size\":600,\"flag\":0}],\"driveSendChoice\":\"ALL_FILES\",\"driveSendFormats\":[\"VTT\"],\"driveReceipts\":[],\"boxStatus\":null,\"speakerNames\":[]}"
+
+fn put_state(text: str) needs { droid.Java } fails { droid.Thrown } {
+    let dir = droid.obj(droid.Java.app(), "android/content/Context.getFilesDir()Ljava/io/File;", [])?
+    let file = droid.Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: dir }, .Text { s: "state.json" }])?
+    let out = droid.Java.make("java/io/FileOutputStream(Ljava/io/File;)", [.Obj { o: file }])?
+    droid.unit(out, "java/io/FileOutputStream.write([B)V", [.Bytes { b: std.bytes.of_str(text) }])?
+    droid.unit(out, "java/io/FileOutputStream.close()V", [])?
+}
+
+fn journal_text(files: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(files, "journal")
+    let all = ""
+    if (try std.sys.Fs.list(dir)) is .Ok(found) {
+        for entry in found {
+            let one: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, entry.name))
+            all.push(one ?? "")
+        }
+    }
+    all
+}
+
+/// The foreground came before the end of the loading: the retry refreshes all the same.
+@export("Java_top_supergeoff_dictee_RoboRetry_retryRefreshes")
+pub fn retry_refreshes(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            until("premier moteur") { => !app.shown(first).version.is_empty() }
+            put_state("{")?
+            app.create(app.context(first), droid.Java.app())?
+            let second = droid.static_long(env, "engine")
+            // Before the engine has read anything.
+            app.post(second, .Activity { activity: 0, step: .Start })
+            until("échec") { => app.shown(second).initialization_error.is_some() }
+            put_state(RETRY_STATE)?
+            app.post(second, .Act { msg: .Retry })
+            until("liste") { => app.shown(second).recordings.len() == 1 }
+            let files = droid.files_dir()
+            until("lecture du dossier") { => journal_text(files).contains("Dossier du téléphone inaccessible") }
+            passed("RoboRetry.retryRefreshes")?
+        } catch { e => droid.died(e) } }
+    } }
+}

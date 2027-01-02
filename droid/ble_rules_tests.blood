@@ -1,0 +1,47 @@
+namespace droid.ble
+
+test "the role is the first whose mark is in the lowercase uuid, and the source is its first mark" {
+    assert role_of("0000B0B1-0000-1000-8000-00805f9b34fb") == .Some(.Write)
+    assert role_of("0011202a-x") == .Some(.Write)
+    assert role_of("x-e8a1") == .Some(.Write)
+    assert role_of("x-b0b2") == .Some(.Command)
+    assert role_of("x-b0b4") == .Some(.FileAudio)
+    assert role_of("x-0011201a") == .Some(.RecordAudio)
+    assert role_of("x-b0b1-b0b2") == .Some(.Write)
+    assert role_of("00002902-0000") == .None
+    assert source_of(.Command) == "0011203a"
+    assert source_of(.RecordAudio) == "0011201a"
+}
+
+test "a characteristic and its subscription are journaled in fixed width" {
+    let c = Characteristic { uuid: "abc-b0b2", handle: 12, properties: 0x10 }
+    assert characteristic_line(c) == "caractéristique abc-b0b2 handle 0x000c propriétés 0x10 rôle COMMAND"
+    assert characteristic_line(Characteristic { uuid: "abc", handle: 4096, properties: 2 }) == "caractéristique abc handle 0x1000 propriétés 0x02 rôle -"
+    assert subscribed_line(c, "133") == "notifications activées sur abc-b0b2 (handle 0x000c, statut 133)"
+    assert notifies(c)
+    assert !notifies(Characteristic { uuid: "abc", handle: 1, properties: 0x0c })
+}
+
+priv fn heard(address: str, name: str, maker: bool) -> Heard {
+    let given: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
+    Heard { address: address.clone(), name: given, maker }
+}
+
+test "a box is kept by name or maker data, told once, with a default name" {
+    let s = Search {}
+    assert s.take(heard("1", "Casque", false)) == .None
+    assert s.take(heard("2", "mechen", false)) == .None
+    assert s.take(heard("3", "MECHEN V05", false)) == .Some(Found { name: "MECHEN V05", address: "3" })
+    assert s.take(heard("3", "MECHEN V05", false)) == .None
+    assert s.take(heard("4", "", true)) == .Some(Found { name: "MECHEN", address: "4" })
+    assert s.take(heard("5", "Autre", true)) == .Some(Found { name: "Autre", address: "5" })
+    // An address refused first may be told later.
+    assert s.take(heard("1", "MECHEN", false)).is_some()
+    assert s.seen_count() == 5
+    assert MAKER_IDS[0] == 0x1116 && MAKER_IDS[1] == 0xA724
+}
+
+test "only connected devices named as boxes are kept" {
+    let kept = connected_only([Found { name: "Casque", address: "1" }, Found { name: "MECHEN V05", address: "2" }])
+    assert kept == [Found { name: "MECHEN V05", address: "2" }]
+}

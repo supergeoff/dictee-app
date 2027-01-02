@@ -1,0 +1,54 @@
+/// `state.json` on disk.
+namespace state
+
+priv fn not_published(detail: str) -> model.Failed {
+    model.Failed { why: .StateNotPublished, message: "Impossible de remplacer state.json", detail: detail.clone() }
+}
+
+/// Writes `state.json.tmp`, syncs it, then renames it over `state.json`. A failure leaves both as they are.
+priv fn replace(dir: str, path: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(json))?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// `dir` holds `state.json`. Loads and saves exclude each other.
+pub layer Disk.Live(dir: str): Disk needs { std.sys.Fs } {
+    let lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn load() -> model.LocalState fails { model.Failed } {
+        let path = std.path.join(dir, "state.json")
+        std.sync.Shared.with_mutex(lock, { mut _n =>
+            try {
+                let bytes = std.sys.Fs.read(path)?
+                decode_state(std.text.from_utf8_lossy(bytes))?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .NotFound { return model.LocalState {} }
+                    fail model.Failed { why: .Other, message: model.io_message(path, kind) }
+                }
+                _ => ?
+            }
+        })
+    }
+
+    fn save(state: model.LocalState) fails { model.Failed } {
+        let path = std.path.join(dir, "state.json")
+        std.sync.Shared.with_mutex(lock, { mut _n =>
+            let encoded = try encode_state(state)
+            let json = match move encoded {
+                .Ok(text) => text.clone()
+                .Err(e) => fail not_published(e.message)
+            }
+            try { replace(dir, path, json)? } catch {
+                std.sys.IoError { kind, path: at } => fail not_published(model.io_message(at, kind))
+            }
+        })
+    }
+}

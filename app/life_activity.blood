@@ -1,0 +1,16 @@
+/// What the end of an activity changes.
+namespace app
+
+/// The search sheet goes with its activity, so the app may open the link again.
+pub fn close_search(core: app.Core) needs { model.Bell } {
+    if core.live.with({ mut v => v.search.is_none() }) { return }
+    core.live.with({ mut v => v.search = .None })
+    end_search(core)
+}
+
+/// The pages that read something while they are open.
+pub fn close_pages(core: app.Core) needs { model.Bell } {
+    show_recording(core, .None)
+    leave_journal(core)
+    core.live.with({ mut v => v.folders_open = false })
+}

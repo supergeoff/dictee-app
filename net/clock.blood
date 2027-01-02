@@ -1,0 +1,20 @@
+/// Deadlines, cancellation and the pause between two tries.
+namespace net
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// `end` is the deadline of the exchange. `left` says whether the request may have left.
+priv fn guard(tok: std.tasks.CancelToken, end: Option<u64>, left: bool) needs { std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    if tok.is_cancelled() { fail Trouble.Cancelled }
+    if end is .Some(at) && now_ms() >= at { fail gave_up(left, TIMEOUT) }
+}
+
+priv fn gave_up(left: bool, detail: str) -> Trouble {
+    if left { Trouble.NoResponse { detail: detail.clone() } } else { Trouble.NotSent { detail: detail.clone() } }
+}
+
+/// Sleeps a little, longer each time in a row, up to 100 ms.
+priv fn pause(mut micros: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(micros * 1000))
+    micros = std.num.min(micros * 2, 100_000)
+}

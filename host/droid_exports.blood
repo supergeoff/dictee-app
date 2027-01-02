@@ -1,0 +1,33 @@
+/// The listener of the `MediaPlayer`, on the main thread. It only tells the engine.
+namespace host
+
+priv fn player_said(engine: u64, this: u64, what: droid.PlayerEvent) needs { droid.Java } {
+    let id = droid.id_of(droid.Obj.from_raw(this), "Player")
+    app.post(engine, .Heard { id, what: .Player { event: what } })
+}
+
+@export("Java_top_supergeoff_dictee_Player_onPrepared")
+pub fn player_prepared(env: u64, this: u64, _player: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { player_said(engine, this, .Prepared) }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Player_onCompletion")
+pub fn player_completed(env: u64, this: u64, _player: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { player_said(engine, this, .Completed) }
+    } }
+}
+
+/// True: the listener handled the error, so no completion follows.
+@export("Java_top_supergeoff_dictee_Player_onError")
+pub fn player_failed(env: u64, this: u64, _player: u64, what: i32, extra: i32) -> bool {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { player_said(engine, this, .Error { what, extra }) }
+    } }
+    true
+}

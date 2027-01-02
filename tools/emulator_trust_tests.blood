@@ -1,0 +1,16 @@
+namespace tools
+
+/// What the check says of two folders, the second of which has `label`.
+priv fn told(label: str) -> str needs { std.sys.Process } {
+    let good = "u:object_r:system_security_cacerts_file:s0"
+    let ls = "ls() { if [ $$2 = /b ]; then echo \"$label /b\"; else echo \"$good $$2\"; fi; }"
+    try { local("$ls; ${labelled("/a /b")}")? } catch { Broken { why } => return why }
+    ""
+}
+
+test "the folder of the certificates has their label, or the tool stops and says which one it has" {
+    provide { std.sys.Host } {
+        assert told("u:object_r:system_security_cacerts_file:s0") == ""
+        assert told("u:object_r:shell_data_file:s0").contains("étiquette SELinux inattendue : u:object_r:shell_data_file:s0 /b")
+    }
+}

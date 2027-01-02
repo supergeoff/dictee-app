@@ -1,0 +1,42 @@
+/// Local text sent as a vocabulary hint.
+namespace work
+
+priv const MAX_LINES: u64 = 500
+priv const MAX_CHARS: u64 = 20_000
+
+pub fn glossary_entries(text: str) -> Vec<str> {
+    [line.clone() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if !model.is_blank(line)]
+}
+
+pub fn glossary_append(text: str, input: str) -> str {
+    let lines = glossary_entries(text)
+    for line in glossary_entries(input) { lines.push(line.clone()) }
+    std.text.join(lines, "\n")
+}
+
+/// An index out of range leaves the text as it is.
+pub fn glossary_remove(text: str, index: i64) -> str {
+    let lines = glossary_entries(text)
+    if index < 0 || index.to_u64() >= lines.len() { return text.clone() }
+    std.text.join([lines[i].clone() for i in 0..lines.len() if i != index.to_u64()], "\n")
+}
+
+pub fn glossary_validation_error(text: str) -> Option<str> {
+    if glossary_entries(text).len() > MAX_LINES { return .Some("Le glossaire ne peut pas dépasser 500 lignes.") }
+    if std.text.char_count(text) > MAX_CHARS { return .Some("Le glossaire ne peut pas dépasser 20 000 caractères.") }
+    .None
+}
+
+/// A line of more than five words, or ended by a punctuation, may be ignored by a server.
+pub fn glossary_has_advisory(text: str) -> bool {
+    glossary_entries(text).any({ line =>
+        let value = model.trim(line)
+        std.text.split_whitespace(value).len() > 5 || value.ends_with(".") || value.ends_with("!") || value.ends_with("?")
+    })
+}
+
+pub const GLOSSARY_ADVISORY: str = "Certains services ignorent les lignes de plus de cinq mots ou terminées par un point, un point d’exclamation ou un point d’interrogation. Le texte reste transmis tel quel."
+
+pub fn glossary_counter(text: str) -> str {
+    "${glossary_entries(text).len()} / 500 lignes · ${std.text.char_count(text)} / 20 000 caractères"
+}

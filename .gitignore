@@ -1,7 +1,10 @@
-.gradle/
-.kotlin/
-build/
-local.properties
 .idea/
 *.iml
 captures/
+local.properties
+
+# Blood
+/.blood/
+/build/
+/host/vendor/
+/robo/shim_*.blood

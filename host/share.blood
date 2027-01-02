@@ -1,0 +1,95 @@
+/// The methods of `FileShare`, on a thread of Binder or the main one. A failure goes back to Java as it came.
+namespace host
+
+/// Another app may ask for a file before `Application.onCreate` has made the engine.
+priv fn made_engine(env: u64) -> u64 needs { std.Unsafe, jni.JniCall, std.sys.Clock } {
+    loop {
+        let engine = droid.static_long(env, "engine")
+        if engine != 0 { return engine }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Android creates the provider before `Application.onCreate`: there is no engine yet.
+@export("Java_top_supergeoff_dictee_FileShare_onCreate")
+pub fn share_create(_env: u64, _this: u64) -> bool { true }
+
+@export("Java_top_supergeoff_dictee_FileShare_getType")
+pub fn share_type(env: u64, _this: u64, uri: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = provide { std.sys.Clock.Live } { made_engine(env) }
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.string(droid.share_type(droid.Obj.from_raw(uri))?)?.raw() } catch { e => {
+                droid.raise_again(e)
+                0
+            } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_FileShare_query")
+pub fn share_query(env: u64, _this: u64, uri: u64, projection: u64, _selection: u64, _args: u64, _order: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = provide { std.sys.Clock.Live } { made_engine(env) }
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.share_query(droid.Obj.from_raw(uri), droid.Obj.from_raw(projection))?.raw() } catch { e => {
+                droid.raise_again(e)
+                0
+            } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_FileShare_openFile")
+pub fn share_open(env: u64, _this: u64, uri: u64, mode: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = provide { std.sys.Clock.Live } { made_engine(env) }
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.share_open(droid.Obj.from_raw(uri), droid.Obj.from_raw(mode))?.raw() } catch { e => {
+                droid.raise_again(e)
+                0
+            } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_FileShare_delete")
+pub fn share_delete(env: u64, _this: u64, uri: u64, _selection: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = provide { std.sys.Clock.Live } { made_engine(env) }
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.share_delete(droid.Obj.from_raw(uri))? } catch { e => {
+                droid.raise_again(e)
+                0
+            } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_FileShare_insert")
+pub fn share_insert(env: u64, _this: u64, _uri: u64, _values: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = provide { std.sys.Clock.Live } { made_engine(env) }
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.Java.raise("java/lang/UnsupportedOperationException", "No external inserts")?
+                0 } catch { e => {
+                droid.raise_again(e)
+                0
+            } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_FileShare_update")
+pub fn share_update(env: u64, _this: u64, _uri: u64, _values: u64, _selection: u64, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = provide { std.sys.Clock.Live } { made_engine(env) }
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.Java.raise("java/lang/UnsupportedOperationException", "No external updates")?
+                0 } catch { e => {
+                droid.raise_again(e)
+                0
+            } }
+        }
+    } }
+}

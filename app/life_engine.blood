@@ -1,0 +1,104 @@
+/// What the engine does for the life of the app: the periodic runs, the notifications and the service.
+namespace app
+
+/// The steps of the first start that Android alone knows of.
+fn leave_work_manager() needs { droid.Java } {
+    droid.scoped() { try { droid.cancel_work_manager_jobs()? } catch { e => droid.logged(e) } }
+}
+
+/// One run on its task: true to try again later. The attempts are those of the runs before; a run that
+/// Android stops counts none.
+fn resume_run(world: app.World, local_id: str, move stop: app.JobStop) -> bool
+needs { work.QueueEnv, model.Log, droid.Java } {
+    let attempt = droid.scoped() { try { droid.job_attempts(local_id)? } catch { e => { noted(e); 0 } } }
+    let watched = stop.share()
+    let retry = run_periodic(world.flows.coordinator, local_id, attempt, move stop)
+    if !watched.asked() {
+        droid.scoped() { try { droid.keep_job_attempts(local_id, next_attempts(attempt, retry))? } catch { e => noted(e) } }
+    }
+    watched.release()
+    retry
+}
+
+/// `onStartJob`. A job that names no task fails for good.
+fn job_started(mut e: Engine, job: droid.Obj, params: droid.Obj, id: i32, local_id: str)
+needs { Machine, LiveMachine, droid.Java } {
+    let .Some(run) = e.runs.add(id, local_id, job, params) else {
+        droid.scoped() { try { droid.job_cancel(id)? } catch { x => droid.logged(x) } }
+        chore(e.handle, .FinishJob { job, params, retry: false })
+        return
+    }
+    // Without the state, it waits for the end of the loading.
+    if e.world.is_some() { give_run(mut e, run, local_id) }
+}
+
+/// Gives a run to a task, or asks to try again when the state cannot be read.
+priv fn give_run(mut e: Engine, run: u64, local_id: str) needs { Machine, LiveMachine, droid.Java } {
+    let failed = problem(e).is_some()
+    if failed { job_done(mut e, run, true) }
+    else if e.world is .Some(world) {
+        let order = Order.Resume { world: world.share(), run, local_id: local_id.clone(), stop: e.runs.watch(run) }
+        hand(mut e, move order)
+    }
+}
+
+fn job_done(mut e: Engine, run: u64, retry: bool) needs { droid.Java } {
+    if e.runs.end(run) is .Some((job, params)) { chore(e.handle, .FinishJob { job, params, retry }) }
+}
+
+/// `onStopJob`: the run is cancelled, and the state keeps what it had reached.
+fn job_stopped(mut e: Engine, id: i32) needs { droid.Java } {
+    for (job, kept) in e.runs.stop(id) {
+        droid.Java.release(job)
+        droid.Java.release(kept)
+    }
+}
+
+/// Once the state is read: the reconciliation, then the runs that waited.
+fn take_up(mut e: Engine, client: droid.Obj) needs { Machine, LiveMachine, droid.Java } {
+    launch(mut e, .Core { job: .Reconcile })
+    // What the system answered to an activity made again with the process.
+    let early = std.mem.replace(mut e.early, [])
+    for answer in early { system_answered(mut e, client, answer) }
+    for (run, local_id) in e.runs.waiting() { give_run(mut e, run, local_id) }
+}
+
+/// The result of a task.
+fn show_result(notice: model.ProcessingResultNotice) needs { droid.Java } {
+    droid.scoped() { try { droid.result_notice(notice.task_id, notice.title, notice.text)? } catch { x => droid.logged(x) } }
+}
+
+/// The pages go with their activity, and a new one starts from the list. `left` activities are there: more
+/// means that another one still shows its pages.
+fn screens_left(mut e: Engine, left: u64) needs { Machine, droid.Java } {
+    if with(e.handle, { mut s => s.windows.len() }) > left { return }
+    let .Some(world) = e.world else { return }
+    close_search(world.core)
+    close_pages(world.core)
+    release_player(mut e.record)
+    e.record.keys = app.RecordKeys {}
+    e.dirty = true
+}
+
+/// Keeps the notification of the service at the progress shown, while something works.
+fn follow_service(mut e: Engine, shown: screens.Model) needs { droid.Java } {
+    let .Some(world) = e.world else { return }
+    if working(e) == 0 { return }
+    let tasks = world.core.repo.get().transcription_tasks.clone()
+    let text = service_text(shown.recovery, shown.send, shown.transcription, tasks.view_of())
+    if with(e.handle, { mut s => s.notice_text != text }) { chore(e.handle, .ServiceText { text: text.clone() }) }
+}
+
+fn service_heard(mut e: Engine, heard: app.ServiceEvent) needs { model.Log, droid.Java } {
+    match heard {
+        // A service started while nothing is left to do stops at once.
+        .Started { start_id } => {
+            e.start_id = .Some(start_id)
+            e.dirty = true
+            if working(e) == 0 { chore(e.handle, .StopService { start_id }) }
+        }
+        // The service is already stopped: the periodic jobs take over.
+        .TimedOut => if e.world is .Some(world) { stop_following(world.core) }
+        .Destroyed => e.start_id = .None
+    }
+}

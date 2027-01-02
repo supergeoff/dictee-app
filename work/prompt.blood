@@ -1,0 +1,75 @@
+/// Variables of the synthesis prompt and fingerprints of files.
+namespace work
+
+@derive(std.Json, Eq)
+pub struct PromptVariables {
+    pub r#type: str
+    pub date: str
+    pub duree: str
+    pub intervenants: str
+}
+
+priv const UNAVAILABLE: str = "Non disponible"
+
+/// The recording name gives the date, its size the duration.
+priv fn metadata_of(recording: model.Recording) -> model.PromptMetadata fails { model.Failed } {
+    let .Some(t) = model.DateTime.from_stamp(recording.name) else {
+        fail model.Failed { why: .Other, message: "Nom d'enregistrement sans date valide : ${recording.name}" }
+    }
+    model.PromptMetadata {
+        r#type: recording.r#type.label(),
+        date: "${model.padded(t.date.day, 2)}/${model.padded(t.date.month, 2)}/${model.padded(t.date.year, 4)} ${model.padded(t.hour, 2)}:${model.padded(t.minute, 2)}",
+        duree: if recording.size > 0 { records.format_duration(records.duration_seconds(recording.size)) } else { UNAVAILABLE },
+    }
+}
+
+/// The date and duration of the recording; the VTT gives the speakers.
+pub fn prompt_variables(recording: model.Recording, vtt: [u8]) -> PromptVariables fails { model.Failed } {
+    let speakers: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in parse_vtt(vtt)? {
+        if c.speaker is .Some(s) && seen.insert(s.clone()) { speakers.push(s.clone()) }
+    }
+    let metadata = metadata_of(recording)?
+    PromptVariables {
+        r#type: metadata.r#type,
+        date: metadata.date,
+        duree: metadata.duree,
+        intervenants: if speakers.is_empty() { UNAVAILABLE } else { std.text.join(speakers, ", ") },
+    }
+}
+
+/// One pass over the template: a value is never expanded again.
+pub fn render_prompt(template: str, values: PromptVariables) -> str {
+    let out = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    while at + 1 < template.len() {
+        if template.byte(at) != '{' || template.byte(at + 1) != '{' {
+            at += 1
+            continue
+        }
+        let rest = template[at..template.len()]
+        let found: (u64, str) = if rest.starts_with("{{type}}") {
+            (8, values.r#type.clone())
+        } else if rest.starts_with("{{date}}") {
+            (8, values.date.clone())
+        } else if rest.starts_with("{{duree}}") {
+            (9, values.duree.clone())
+        } else if rest.starts_with("{{intervenants}}") {
+            (16, values.intervenants.clone())
+        } else {
+            (0, "")
+        }
+        if found.0 == 0 {
+            at += 1
+            continue
+        }
+        out.push(template[done..at])
+        out.push(found.1)
+        at += found.0
+        done = at
+    }
+    out.push(template[done..template.len()])
+    out
+}

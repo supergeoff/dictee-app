@@ -1,0 +1,140 @@
+/// Admits recovery, sending and processing targets against the deletions of the phone.
+namespace records
+
+priv struct Admitted {
+    sending: bool
+    /// `.None`: a processing of everything.
+    names: Option<Vec<str>>
+}
+
+priv struct Guarded {
+    generations: Map<str, i64> = Map.new()
+    deleting: Vec<str> = []
+    admissions: Map<u64, Admitted> = Map.new()
+    count: u64 = 0
+}
+
+/// A shared handle: `share` it for another task, `release` each one.
+pub linear struct RecoveryDeletionGuard {
+    priv state: std.sync.Shared<std.sync.Mutex<Guarded>>
+}
+
+pub fn RecoveryDeletionGuard.new() -> RecoveryDeletionGuard {
+    RecoveryDeletionGuard { state: std.sync.Shared.new_mutex<Guarded>(Guarded {}) }
+}
+
+pub fn RecoveryDeletionGuard.share(g: RecoveryDeletionGuard) -> RecoveryDeletionGuard {
+    RecoveryDeletionGuard { state: g.state.share() }
+}
+
+pub fn RecoveryDeletionGuard.release(move g: RecoveryDeletionGuard) {
+    let RecoveryDeletionGuard { state } = g
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn aims_at(deleting: Vec<str>, names: [str]) -> bool {
+    for n in names {
+        if deleting.contains(n) { return true }
+    }
+    false
+}
+
+priv fn admit(mut g: Guarded, sending: bool, move names: Option<Vec<str>>) -> u64 {
+    g.count += 1
+    g.admissions.insert(g.count, Admitted { sending, names })
+    g.count
+}
+
+/// The admission to close, or `.None` when a deletion aims at these names (`.None` for all of them).
+pub fn RecoveryDeletionGuard.admit_processing(g: RecoveryDeletionGuard, names: Option<Vec<str>>) -> Option<u64> {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        let refused = if names is .Some(n) {
+            aims_at(s.deleting, n)
+        } else {
+            !s.deleting.is_empty()
+        }
+        if refused { Option<u64>.None } else { Option.Some(admit(mut s, false, names.clone())) }
+    })
+}
+
+pub fn RecoveryDeletionGuard.admit_send(g: RecoveryDeletionGuard, names: [str]) -> Option<u64> {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        if aims_at(s.deleting, names) {
+            Option<u64>.None
+        } else {
+            Option.Some(admit(mut s, true, .Some(names.to_vec())))
+        }
+    })
+}
+
+/// Closing twice does nothing.
+pub fn RecoveryDeletionGuard.close(g: RecoveryDeletionGuard, admission: u64) {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        let _ = s.admissions.shift_remove(admission)
+    })
+}
+
+/// The generation of each name, to tell later whether a deletion went by.
+pub fn RecoveryDeletionGuard.capture(g: RecoveryDeletionGuard, names: [str]) -> Option<Map<str, i64>> {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        if aims_at(s.deleting, names) {
+            Option<Map<str, i64>>.None
+        } else {
+            let token: Map<str, i64> = Map.new()
+            for n in names { token.insert(n.clone(), s.generations.get_cloned(n) ?? 0) }
+            Option.Some(move token)
+        }
+    })
+}
+
+pub fn RecoveryDeletionGuard.is_current(g: RecoveryDeletionGuard, token: Map<str, i64>, name: str) -> bool {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        let taken = token.get_cloned(name)
+        !s.deleting.contains(name) && taken is .Some(t) && t == (s.generations.get_cloned(name) ?? 0)
+    })
+}
+
+/// Reserves the names and gives those busy with a send or a processing.
+priv fn RecoveryDeletionGuard.reserve(g: RecoveryDeletionGuard, names: [str]) -> Vec<str> fails { model.Failed } {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        if !s.deleting.is_empty() { fail model.Failed { why: .Other, message: "Check failed." } }
+        for n in names {
+            if !s.deleting.contains(n) {
+                s.deleting.push(n.clone())
+                s.generations.insert(n.clone(), (s.generations.get_cloned(n) ?? 0) + 1)
+            }
+        }
+        let occupied: Vec<str> = []
+        let everything = false
+        for id in s.admissions.keys_view() {
+            let .Some(admitted) = s.admissions.get_view(id) else { continue }
+            if admitted.names is .Some(taken) {
+                for n in taken { occupied.push(n.clone()) }
+            } else if !admitted.sending {
+                everything = true
+            }
+        }
+        let busy: Vec<str> = [n.clone() for n in s.deleting if occupied.contains(n)]
+        if everything {
+            for n in s.deleting {
+                if !busy.contains(n) { busy.push(n.clone()) }
+            }
+        }
+        busy
+    })
+}
+
+priv fn RecoveryDeletionGuard.end_deletion(g: RecoveryDeletionGuard) {
+    std.sync.Shared.with_mutex(g.state, { mut s => s.deleting.clear() })
+}
+
+/// One deletion at a time. `block` receives the busy names; the reservation ends whatever it does.
+pub fn RecoveryDeletionGuard.with_deletion<R>(
+    g: RecoveryDeletionGuard,
+    names: [str],
+    block: Vec<str> -> R fails E,
+) -> R fails { model.Failed, E } {
+    let busy = g.reserve(names)?
+    defer g.end_deletion()
+    block(busy)?
+}

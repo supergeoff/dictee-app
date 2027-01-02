@@ -1,0 +1,9 @@
+/// The library of the APK. The view of `ui.android` calls it on its own thread.
+namespace host
+
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view"; }
+
+@export("JNI_OnLoad")
+pub fn on_load(vm: u64, _reserved: u64) -> i32 needs { Bridge } { Bridge.register(vm) }
+
+pub fn main() {}

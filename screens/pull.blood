@@ -1,0 +1,60 @@
+/// Pull to refresh, from the scroll gesture of a list: a distance, then the disc leaves.
+namespace screens
+
+/// How far the disc goes before a release refreshes: the finger goes twice as far.
+pub const PULL_DISTANCE: f32 = 80.0
+priv const PULL_SHARE: f32 = 0.5
+priv const DISC: f32 = 40.0
+
+pub struct Pull {
+    /// Whether a finger pulls.
+    pub armed: bool = false
+    /// The way of the finger since the list is at its top, in dp.
+    pub total: f32 = 0.0
+}
+
+/// `down` is how far the finger went down since the last event; returns whether to refresh. A list that reaches its
+/// top under the finger is pulled from there; what goes up again is taken off.
+pub fn Pull.step(mut p: screens.Pull, down: f32, began: bool, ended: bool, at_top: bool, refreshing: bool = false) -> bool {
+    if began {
+        p.armed = true
+        p.total = 0.0
+    }
+    if !p.armed { return false }
+    if !refreshing && (at_top || down < 0.0) { p.total = std.num.max<f32>(p.total + down, 0.0) }
+    if !ended { return false }
+    let asks = !refreshing && p.total * PULL_SHARE > PULL_DISTANCE
+    p.armed = false
+    p.total = 0.0
+    asks
+}
+
+/// Whether the disc, not the list, takes a move of the finger by `down`.
+pub fn Pull.holds(p: screens.Pull, down: f32) -> bool { p.armed && p.total > 0.0 && down < 0.0 }
+
+/// Where the disc is: 0 hidden above the list, 1 at the threshold and while the box is read.
+pub fn Pull.at(p: screens.Pull, refreshing: bool) -> f32 {
+    if refreshing { 1.0 } else { std.num.min<f32>(p.total * PULL_SHARE / PULL_DISTANCE, 1.0) }
+}
+
+/// The disc over the top of the list, which cuts it: its foot is at `at` times the threshold.
+pub fn pull_disc(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, at: f32, refreshing: bool) {
+    if at <= 0.0 { return }
+    // Room for the shadow under the disc.
+    let under: f32 = 16.0
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col(key, ui.Box { h: .Fixed { pt: at * PULL_DISTANCE + under }, justify: .End, align: .Center, style: clip,
+        pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: under } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.surface)), radius: DISC / 2.0, shadow_blur: RAISED_BLUR,
+            shadow_dy: RAISED_DY, shadow_alpha: RAISED_ALPHA })
+        v.row("disc", ui.Box { w: .Fixed { pt: DISC }, h: .Fixed { pt: DISC }, align: .Center, justify: .Center, style }) { mut v =>
+            if refreshing {
+                spinner(mut v, "turn", 16.0, k.t.text_secondary, -1, 2.5)
+                told_busy(mut v)
+            } else {
+                spinner(mut v, "turn", 16.0, k.t.text_secondary, (at * 80.0).to_i32(), 2.5)
+                told_progress(mut v, at)
+            }
+        }
+    }
+}

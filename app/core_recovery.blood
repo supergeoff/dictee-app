@@ -1,0 +1,186 @@
+/// The recovery of the recordings of the box into the phone folder.
+namespace app
+
+
+/// Starts the service, and asks for the notifications once per process.
+pub fn start_work(core: app.Core) needs { app.Phone } {
+    app.Phone.start_work()
+    if !app.Phone.needs_notification_permission() { return }
+    let first = core.live.with({ mut v =>
+        let first = !v.notification_asked
+        v.notification_asked = true
+        first
+    })
+    if first { app.Phone.ask(.NotificationPermission) }
+}
+
+/// `names` absent: everything missing. `process_after` chains the VTT and the MD.
+pub fn recover_ready(core: app.Core, names: Option<Vec<str>>, process_after: bool)
+needs { CoreMachine } fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    if core.live.with({ mut v => v.live.recovering }) { return }
+    let resume = app.Resume.Recover { names: names.clone(), process_after }
+    if !app.Phone.has_bluetooth() {
+        ask_bluetooth(core, move resume)
+    } else if core.repo.get().phone_tree_uri.is_none() {
+        core.live.update({ mut v => v.after_phone_folder = .Some(resume.clone()) })
+        app.Phone.ask(.PickPhoneFolder)
+    } else {
+        recover_now(core, names, process_after)?
+    }
+}
+
+/// The listed entries asked for, without those a transcription is reading.
+pub fn recovery_entries(core: app.Core, names: Option<Vec<str>>) -> Vec<model.Entry>
+needs { app.BoxHost, model.Log, model.Now } {
+    let wanted: Vec<str> = match move names.clone() {
+        .Some(asked) => asked.clone()
+        .None => [r.name.clone() for r in current_model(core).to_recover()]
+    }
+    let local = core.repo.get()
+    let in_use: Vec<str> = [t.recording_name.clone() for t in local.transcription_tasks if !t.phase.is_terminal()]
+    [e.clone() for e in local.box_list if wanted.contains(e.name) && !in_use.contains(e.name)]
+}
+
+priv fn recover_now(core: app.Core, names: Option<Vec<str>>, process_after: bool)
+needs { CoreMachine } fails { model.Failed } {
+    let local = core.repo.get()
+    let .Some(uri) = local.phone_tree_uri else { return }
+    let .Some(address) = local.device_address else { return }
+    let entries = recovery_entries(core, names)
+    if entries.is_empty() { return }
+    let wanted: Vec<str> = [e.name.clone() for e in entries]
+    let .Some(token) = core.deletion_guard.capture(wanted) else {
+        say(core, "Suppression en cours, récupération annulée.")
+        return
+    }
+    if !app.Phone.has_access(uri) {
+        say(core, PHONE_FOLDER_LOST)
+        return
+    }
+    let admitted = core.live.with({ mut v =>
+        if v.live.recovering { return false }
+        v.live.recovering = true
+        v.live.recovery_names = wanted.clone()
+        v.works += 1
+        true
+    })
+    if !admitted { return }
+    model.Bell.ring()
+    defer end_recovery(core)
+    start_work(core)
+    run_recovery_session(core, Recovery { address, uri, entries, token, process_after })?
+}
+
+priv fn end_recovery(core: app.Core) needs { model.Bell } {
+    core.live.update({ mut v =>
+        v.works -= 1
+        v.live.recovering = false
+        v.live.recovery = .None
+        v.live.recovery_name = .None
+        v.live.recovery_names = []
+    })
+}
+
+priv struct Recovery {
+    address: str
+    uri: str
+    entries: Vec<model.Entry>
+    token: Map<str, i64>
+    process_after: bool
+}
+
+/// A failed connection says the box is out of reach; a later failure marks the current recording.
+priv fn run_recovery_session(core: app.Core, r: Recovery) needs { CoreMachine } fails { model.Failed } {
+    let connected = std.sync.Atomic.new(false)
+    let outcome = records.with_recovery_finalization(
+        { => connected.load(.SeqCst) },
+        { => reconcile_automatic() },
+        { => try transfer(core, r, connected) },
+    )
+    match move outcome {
+        .Ok(results) => {
+            if !results.is_empty() && results[results.len() - 1] is .Failed { stops_queue, .. } && stops_queue {
+                app.BoxHost.disconnect()?
+            }
+        }
+        .Err(e) => {
+            if e.why == .Cancelled { fail e.clone() }
+            if e.why == .Guard {
+                say(core, e.message)
+                model.Log.error(.Fs, e.message)
+            } else if connected.load(.SeqCst) {
+                mark_recovery_failed(core, e.message, r.uri)?
+            } else {
+                say(core, OUT_OF_RANGE)
+            }
+        }
+    }
+    read_phone(core)?
+    if !core.gate.is_foreground() { app.BoxHost.disconnect()? }
+}
+
+priv fn guarded(cause: str) -> model.Failed {
+    model.Failed { why: .Guard, message: "Impossible de sécuriser la récupération : $cause" }
+}
+
+/// The whole queue under the transfer lock and one session of the box.
+priv fn transfer(core: app.Core, r: Recovery, connected: std.sync.Atomic<bool>) -> Vec<model.RecoveryResult>
+needs { CoreMachine } fails { model.Failed } {
+    core.safety.with_transfer_lock({ =>
+        if !(core.repo.get().device_address is .Some(now) && now == r.address) { fail guarded("Le boîtier a changé.") }
+        app.BoxHost.hold(r.address)?
+        connected.store(true, .SeqCst)
+        let done = try records.run_recovery(
+            r.entries.view_of(),
+            r.uri,
+            std.path.join(app.Phone.cache_dir(), "recovery"),
+            { name, progress => publish_recovery(core, name, progress) },
+            { _ => try read_phone(core) },
+            { entry => try before_recovery(core, r, entry) },
+            { result => try core.safety.finish_in(result, r.uri) },
+            { block => unlocked_recovery(core, block) },
+        )
+        let failure: Option<model.Failed> = if done is .Err(e) { .Some(e.clone()) } else { .None }
+        app.BoxHost.done(failure)
+        match move done {
+            .Ok(results) => results.clone()
+            .Err(e) => fail e.clone()
+        }
+    })?
+}
+
+/// The transfer lock is already held by the whole queue.
+priv fn unlocked_recovery(
+    _core: app.Core,
+    block: () -> Result<model.RecoveryResult, model.Failed>,
+) -> Result<model.RecoveryResult, model.Failed> { block() }
+
+priv fn before_recovery(core: app.Core, r: Recovery, entry: model.Entry) needs { CoreMachine } fails { model.Failed } {
+    let same_folder = core.repo.get().phone_tree_uri is .Some(now) && now == r.uri
+    let eligible = recovery_entries(core, .Some([entry.name.clone()])).contains(entry)
+    if !core.deletion_guard.is_current(r.token, entry.name) || !same_folder || !eligible {
+        fail guarded("La sélection ou le dossier a changé.")
+    }
+    core.safety.begin_in(entry.name, r.uri, r.process_after)?
+}
+
+/// Published only when the name or the label changes: the box notifies every 244 bytes or so.
+fn publish_recovery(core: app.Core, name: str, progress: model.Progress) needs { model.Bell } {
+    let same = core.live.with({ mut v =>
+        v.live.recovery_name is .Some(n) && n == name && v.live.recovery is .Some(p) && p.label() == progress.label()
+    })
+    if same { return }
+    core.live.update({ mut v =>
+        v.live.recovery = .Some(progress)
+        v.live.recovery_name = .Some(name.clone())
+    })
+}
+
+priv fn mark_recovery_failed(core: app.Core, reason: str, folder_uri: str)
+needs { CoreMachine } fails { model.Failed } {
+    let .Some(name) = core.live.with({ mut v => v.live.recovery_name.clone() }) else { return }
+    core.safety.with_transfer_lock({ =>
+        core.safety.finish_in(.Failed { name: name.clone(), reason: reason.clone(), stops_queue: true }, folder_uri)?
+    })?
+}

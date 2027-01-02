@@ -1,0 +1,30 @@
+namespace model
+
+test "a stamp is read strictly" {
+    let .Some(t) = DateTime.from_stamp("20261030160502") else { fail std.NotFound {} }
+    assert t == DateTime { date: Date { year: 2026, month: 10, day: 30 }, hour: 16, minute: 5, second: 2 }
+    assert DateTime.from_stamp("20240229000000").is_some()
+    assert DateTime.from_stamp("20260229000000").is_none()
+    assert DateTime.from_stamp("20261301000000").is_none()
+    assert DateTime.from_stamp("20261030240000").is_none()
+    assert DateTime.from_stamp("20261030160560").is_none()
+    assert DateTime.from_stamp("2026103016050").is_none()
+    assert DateTime.from_stamp("2026103016050a").is_none()
+}
+
+test "days, weekdays and French names" {
+    let d = Date { year: 2026, month: 10, day: 30 }
+    assert d.weekday() == 5
+    assert d.weekday_name() == "vendredi"
+    assert d.month_name() == "octobre"
+    assert d.short_month_name() == "oct."
+    assert d.plus_days(2) == Date { year: 2026, month: 11, day: 1 }
+    assert d.plus_days(-30) == Date { year: 2026, month: 9, day: 30 }
+    assert d.iso() == "2026-10-30"
+}
+
+test "milliseconds since the epoch, both ways" {
+    let .Some(t) = DateTime.from_stamp("20261030160502") else { fail std.NotFound {} }
+    assert DateTime.from_ms(t.to_ms()) == t
+    assert DateTime.from_ms(-1) == DateTime { date: Date { year: 1969, month: 12, day: 31 }, hour: 23, minute: 59, second: 59 }
+}

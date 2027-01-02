@@ -1,0 +1,264 @@
+/// A whole engine in memory: the fakes of the box, of Drive, of Android and of the queue.
+namespace app
+
+const CK_A: str = "20260101120000"
+const CK_B: str = "20260102120000"
+const CK_C: str = "20260103120000"
+const CK_BOX: str = "AA:BB:CC:00:11:22"
+
+struct CkBox {
+    entries: Vec<model.Entry> = []
+    status: model.LinkStatus = .None
+    fail_list: bool = false
+    fail_hold: bool = false
+    fail_close: bool = false
+    block: bool = false
+    waiting: bool = false
+    released: bool = false
+    calls: Vec<str> = []
+    /// What the box says to a write; without it the link is cut.
+    written: Option<Result<model.BoxSettingResult, model.Failed>> = .None
+}
+
+// A real wait: `fiber_sleep` returns at once in a native build.
+fn ck_pause() needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })
+}
+
+shareable service BoxFake {
+    fn entries(entries: Vec<model.Entry>);
+    fn out_of_range(on: bool);
+    fn refuse_close();
+    fn link(status: model.LinkStatus);
+    /// The next `list` or `hold` waits for `unblock`.
+    fn block_next();
+    /// Returns once a blocked call is waiting.
+    fn wait_blocked();
+    fn unblock();
+    fn box_calls() -> Vec<str>;
+    fn answer_write(answer: Result<model.BoxSettingResult, model.Failed>);
+}
+
+layer BoxHost.Memory: BoxHost, BoxFake needs { std.tasks.Tasks } {
+    let shelf: std.sync.Shared<std.sync.Mutex<CkBox>> = std.sync.Shared.new_mutex<CkBox>(CkBox {})
+    fn entries(entries: Vec<model.Entry>) { std.sync.Shared.with_mutex(shelf, { mut s => s.entries = entries.clone() }) }
+    fn out_of_range(on: bool) {
+        std.sync.Shared.with_mutex(shelf, { mut s =>
+            s.fail_list = on
+            s.fail_hold = on
+        })
+    }
+    fn refuse_close() { std.sync.Shared.with_mutex(shelf, { mut s => s.fail_close = true }) }
+    fn link(status: model.LinkStatus) { std.sync.Shared.with_mutex(shelf, { mut s => s.status = status }) }
+    fn block_next() { std.sync.Shared.with_mutex(shelf, { mut s => s.block = true }) }
+    fn wait_blocked() { while !std.sync.Shared.with_mutex(shelf, { mut s => s.waiting }) { ck_pause() } }
+    fn unblock() { std.sync.Shared.with_mutex(shelf, { mut s => s.released = true }) }
+    fn box_calls() -> Vec<str> { std.sync.Shared.with_mutex(shelf, { mut s => s.calls.clone() }) }
+    fn answer_write(answer: Result<model.BoxSettingResult, model.Failed>) {
+        std.sync.Shared.with_mutex(shelf, { mut s => s.written = .Some(answer.clone()) })
+    }
+
+    fn status() -> model.LinkStatus { std.sync.Shared.with_mutex(shelf, { mut s => s.status }) }
+    fn list(address: str) -> Vec<model.Entry> fails { model.Failed } {
+        let (blocked, failing, entries) = std.sync.Shared.with_mutex(shelf, { mut s =>
+            let blocked = s.block
+            s.block = false
+            s.calls.push("list")
+            (blocked, s.fail_list, s.entries.clone())
+        })
+        if blocked {
+            std.sync.Shared.with_mutex(shelf, { mut s => s.waiting = true })
+            while !std.sync.Shared.with_mutex(shelf, { mut s => s.released }) { ck_pause() }
+        }
+        if failing { fail model.Failed { why: .Session, message: "absent" } }
+        entries
+    }
+    fn write_setting(address: str, setting: model.BoxSetting) -> (model.BoxSettingResult, box.Publication)
+        fails { model.Failed } {
+        let written = std.sync.Shared.with_mutex(shelf, { mut s =>
+            s.calls.push("write")
+            s.written.clone()
+        })
+        let answer = written ?? .Err(model.Failed { why: .Session, message: "coupé" })
+        let result = answer?
+        (result, box.Publication { id: 7, reading: box.BoxReading { address: address.clone(), status: result.status } })
+    }
+    fn hold(address: str) fails { model.Failed } {
+        let (blocked, failing) = std.sync.Shared.with_mutex(shelf, { mut s =>
+            let blocked = s.block
+            s.block = false
+            s.calls.push("hold")
+            (blocked, s.fail_hold)
+        })
+        if blocked {
+            std.sync.Shared.with_mutex(shelf, { mut s => s.waiting = true })
+            while !std.sync.Shared.with_mutex(shelf, { mut s => s.released }) { ck_pause() }
+        }
+        if failing { fail model.Failed { why: .Session, message: "absent" } }
+    }
+    fn done(failure: Option<model.Failed>) {
+        std.sync.Shared.with_mutex(shelf, { mut s => s.calls.push("done") })
+    }
+    fn disconnect() fails { model.Failed } {
+        let refused = std.sync.Shared.with_mutex(shelf, { mut s =>
+            s.calls.push("close")
+            s.fail_close
+        })
+        if refused { fail model.Failed { why: .Session, message: "liaison bloquée" } }
+    }
+}
+
+struct CkCloud { entries: Vec<model.DriveFile> = [], granted: bool = true, trashed: Vec<str> = [], refuse: str = "" }
+
+shareable service CloudFake {
+    fn drive_files(entries: Vec<model.DriveFile>);
+    fn refuse_trash(id: str);
+    fn trashed() -> Vec<str>;
+}
+
+layer Cloud.Memory: Cloud, CloudFake {
+    let shelf: std.sync.Shared<std.sync.Mutex<CkCloud>> = std.sync.Shared.new_mutex<CkCloud>(CkCloud {})
+
+    fn drive_files(entries: Vec<model.DriveFile>) { std.sync.Shared.with_mutex(shelf, { mut s => s.entries = entries.clone() }) }
+    fn refuse_trash(id: str) { std.sync.Shared.with_mutex(shelf, { mut s => s.refuse = id.clone() }) }
+    fn trashed() -> Vec<str> { std.sync.Shared.with_mutex(shelf, { mut s => s.trashed.clone() }) }
+
+    fn authorize() -> bool fails { model.Failed } { std.sync.Shared.with_mutex(shelf, { mut s => s.granted }) }
+    fn list_entries(folder_id: str) -> Vec<model.DriveFile> fails { model.Failed } {
+        std.sync.Shared.with_mutex(shelf, { mut s => s.entries.clone() })
+    }
+    fn account_email() -> Option<str> fails { model.Failed } { .Some("someone@example.invalid") }
+    fn trash(file_id: str) fails { model.Failed } {
+        let refused = std.sync.Shared.with_mutex(shelf, { mut s =>
+            let refused = s.refuse == file_id
+            if !refused { s.trashed.push(file_id.clone()) }
+            refused
+        })
+        if refused { fail model.Failed { why: .Drive { code: 403 }, message: "refusé" } }
+    }
+}
+
+struct CkPhone {
+    bluetooth: bool = true
+    access: bool = true
+    refuse_keep: bool = false
+    asked: Vec<app.Request> = []
+    started: u64 = 0
+    released: Vec<str> = []
+}
+
+shareable service PhoneFake {
+    fn without_bluetooth();
+    fn grant_bluetooth();
+    fn lose_access();
+    fn refuse_keep();
+    fn asked() -> Vec<app.Request>;
+    /// How many times the service of the works was started.
+    fn started() -> u64;
+    fn released() -> Vec<str>;
+}
+
+layer Phone.Memory: Phone, PhoneFake {
+    let shelf: std.sync.Shared<std.sync.Mutex<CkPhone>> = std.sync.Shared.new_mutex<CkPhone>(CkPhone {})
+
+    fn without_bluetooth() { std.sync.Shared.with_mutex(shelf, { mut s => s.bluetooth = false }) }
+    fn grant_bluetooth() { std.sync.Shared.with_mutex(shelf, { mut s => s.bluetooth = true }) }
+    fn lose_access() { std.sync.Shared.with_mutex(shelf, { mut s => s.access = false }) }
+    fn refuse_keep() { std.sync.Shared.with_mutex(shelf, { mut s => s.refuse_keep = true }) }
+    fn asked() -> Vec<app.Request> { std.sync.Shared.with_mutex(shelf, { mut s => s.asked.clone() }) }
+    fn released() -> Vec<str> { std.sync.Shared.with_mutex(shelf, { mut s => s.released.clone() }) }
+    fn started() -> u64 { std.sync.Shared.with_mutex(shelf, { mut s => s.started }) }
+
+    fn has_bluetooth() -> bool { std.sync.Shared.with_mutex(shelf, { mut s => s.bluetooth }) }
+    fn ask(request: app.Request) { std.sync.Shared.with_mutex(shelf, { mut s => s.asked.push(request) }) }
+    fn start_work() { std.sync.Shared.with_mutex(shelf, { mut s => s.started += 1 }) }
+    fn needs_notification_permission() -> bool { true }
+    fn has_access(folder: str) -> bool { std.sync.Shared.with_mutex(shelf, { mut s => s.access }) }
+    fn keep_folder(folder: str) fails { model.Failed } {
+        if std.sync.Shared.with_mutex(shelf, { mut s => s.refuse_keep }) {
+            fail model.Failed { why: .Phone, message: "refus" }
+        }
+    }
+    fn release_folder(folder: str) { std.sync.Shared.with_mutex(shelf, { mut s => s.released.push(folder.clone()) }) }
+    fn cache_dir() -> str { "cache" }
+}
+
+struct CkQueue { broken: bool = false, calls: Vec<str> = [] }
+
+shareable service QueueFake {
+    fn break_tasks();
+    fn queue_calls() -> Vec<str>;
+}
+
+layer Processing.Memory: Processing, QueueFake {
+    let shelf: std.sync.Shared<std.sync.Mutex<CkQueue>> = std.sync.Shared.new_mutex<CkQueue>(CkQueue {})
+
+    fn break_tasks() { std.sync.Shared.with_mutex(shelf, { mut s => s.broken = true }) }
+    fn queue_calls() -> Vec<str> { std.sync.Shared.with_mutex(shelf, { mut s => s.calls.clone() }) }
+    fn reconcile_tasks() fails { model.Failed } {
+        let broken = std.sync.Shared.with_mutex(shelf, { mut s =>
+            s.calls.push("tasks")
+            s.broken
+        })
+        if broken { fail model.Failed { why: .Other, message: "disque" } }
+    }
+    fn reconcile_automatic() fails { model.Failed } { std.sync.Shared.with_mutex(shelf, { mut s => s.calls.push("automatic") }) }
+    fn resume_following() fails { model.Failed } { std.sync.Shared.with_mutex(shelf, { mut s => s.calls.push("resume") }) }
+}
+
+fn ck_entry(name: str, flag: i32 = 0) -> model.Entry { model.Entry { name: name.clone(), size: 600, flag } }
+
+/// An associated box, a folder and three recordings listed.
+fn ck_state() -> model.LocalState {
+    model.LocalState {
+        device_address: .Some(CK_BOX.clone())
+        phone_tree_uri: .Some("folder")
+        box_list: [ck_entry(CK_A), ck_entry(CK_B), ck_entry(CK_C)]
+    }
+}
+
+/// The core over this state, in the foreground.
+fn ck_core(local: model.LocalState) -> app.Core needs { state.Disk, state.DiskFake } {
+    state.DiskFake.put(local)
+    let core = app.Core.new(open_repo(), app.LiveCell.new())
+    core.gate.on_foreground()
+    core
+}
+
+fn ck_live(core: app.Core) -> app.Live { core.live.with({ mut v => v.live.clone() }) }
+
+fn ck_mp3() -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xf3]
+    for i in 2..600 { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// A whole transfer of the 600 bytes.
+fn ck_transfer() -> Vec<box.Event> {
+    let out: Vec<box.Event> = [box.reply(box.CMD_FILE, [0, 0, 0, 2, 88])]
+    for e in box.file_audio(ck_mp3()) { out.push(e.clone()) }
+    out.push(box.reply(box.CMD_FILE, [2]))
+    out
+}
+
+fn ck_cached(name: str) needs { model.FolderFake } {
+    model.FolderFake.put_private("cache/recovery/$name.mp3", ck_mp3())
+}
+
+/// A linear handle travels to a `fork` in a channel.
+fn ck_sent(core: app.Core) -> std.sync.Channel<app.Core> {
+    let channel: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+    give(channel, core.share())
+    channel.close()
+    channel
+}
+
+fn ck_run(channel: std.sync.Channel<app.Core>, job: app.CoreJob) needs { CoreMachine } {
+    let core = try { channel.recv()? } catch { std.sync.ChannelClosed {} => return }
+    run_core_job(core, job)
+    core.release()
+}
+
+fn ck_end(move channel: std.sync.Channel<app.Core>) {
+    channel.close_drain({ move left => left.release() })
+}

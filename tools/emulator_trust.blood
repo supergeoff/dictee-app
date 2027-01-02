@@ -1,0 +1,44 @@
+/// A throwaway authority for the fake servers, trusted by the emulator. Nothing of it enters the repository.
+namespace tools
+
+priv const TRUST: str = "d=/data/local/tmp/cacerts; a=/apex/com.android.conscrypt/cacerts; mkdir -p $$d; if ! mount | grep -q \" $$a \"; then cp $$a/* $$d/; for p in 1 $$(pidof zygote64) $$(pidof zygote); do nsenter --mount=/proc/$$p/ns/mnt -- mount --bind $$d $$a; done; fi; cp /data/local/tmp/essai.pem $$d/$$(cat /data/local/tmp/essai.name); chmod 644 $$d/*; chmod 755 $$d; chcon u:object_r:system_security_cacerts_file:s0 $$d $$d/*"
+
+/// Stops unless each of `folders` has the label of the certificates of Android. With the one of `/data/local/tmp`,
+/// a new application cannot list the folder and crashes in Conscrypt.
+fn labelled(folders: str) -> str {
+    "for f in $folders; do l=$$(ls -Zd $$f 2>&1); case \"$$l\" in \"u:object_r:system_security_cacerts_file:s0 \"*) ;; *) echo \"étiquette SELinux inattendue : $$l\" >&2; exit 1;; esac; done"
+}
+
+priv const MAKE: str = "cd build/emulator-server && : > mode && openssl ecparam -name prime256v1 -genkey -noout -out ca.key && printf 'basicConstraints=critical,CA:TRUE\\nkeyUsage=critical,keyCertSign,cRLSign\\n' > caext && openssl req -new -key ca.key -subj '/CN=Essai Dictee' -out ca.csr && openssl x509 -req -in ca.csr -signkey ca.key -sha256 -days 90 -extfile caext -out ca.pem && openssl ecparam -name prime256v1 -genkey -noout -out leaf.key && openssl req -new -key leaf.key -subj /CN=localhost -out leaf.csr && printf 'subjectAltName=DNS:localhost\\nextendedKeyUsage=serverAuth\\n' > ext && openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 -days 90 -extfile ext -outform der -out leaf.der && echo \"$$(openssl x509 -subject_hash_old -noout -in ca.pem).0\" > essai.name"
+
+fn local(script: str) needs { std.sys.Process } fails { Broken } {
+    let c = std.sys.command("sh")
+    c.args = ["-c", script.clone()]
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError {} => fail Broken { why: "sh ne se lance pas" } }
+    if out.status != .Code(0) { fail Broken { why: "échec local : ${out.stderr} ${out.stdout}" } }
+}
+
+/// Starts the fake servers on this machine and lets the emulator reach and trust them.
+pub fn start_servers(serial: str) needs { std.sys.Process } fails { Broken } {
+    local("mkdir -p build/emulator-server && if nc -z localhost 8443; then : > build/emulator-server/stop; nc -z localhost 8443; sleep 1; fi; mv -f build/emulator-server/stop build/emulator-server/stopped 2>/dev/null; true")?
+    local(MAKE)?
+    local("cd build/emulator-server && adb -s $serial push ca.pem /data/local/tmp/essai.pem && adb -s $serial push essai.name /data/local/tmp/essai.name")?
+    local("adb -s $serial shell '$TRUST; ${labelled("/data/local/tmp/cacerts /apex/com.android.conscrypt/cacerts")}'")?
+    local("adb -s $serial reverse tcp:8443 tcp:8443")?
+    local("nohup blood run tools.main -- serve build/emulator-server > build/emulator-server/server.log 2>&1 &")?
+    local("for i in $$(seq 60); do nc -z localhost 8443 && exit 0; sleep 1; done; exit 1")?
+}
+
+/// Asks the server to leave: the next connection ends its loop.
+pub fn stop_servers() needs { std.sys.Process } fails { Broken } {
+    local("touch build/emulator-server/stop; nc -z localhost 8443; true")?
+}
+
+/// How the fake servers answer from now on: "" normally, "401", "500", "slow" or "failed".
+pub fn server_mode(mode: str) needs { std.sys.Process } fails { Broken } {
+    local("echo '$mode' > build/emulator-server/mode")?
+}
+
+pub fn stop_servers_quietly() needs { std.sys.Process } {
+    let _ = try { stop_servers()? }
+}

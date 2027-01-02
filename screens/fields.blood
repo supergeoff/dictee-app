@@ -1,0 +1,148 @@
+/// Text fields over the native editor of `ui.android`. A field is known by its label, which must be unique on
+/// the page; its value lives here and pages read it with `value`.
+namespace screens
+
+pub struct FieldState {
+    pub name: str
+    pub editor: ui.android.Editor
+    /// What the Done key of the keyboard asks for.
+    pub submit: Option<screens.Act> = .None
+}
+
+pub struct Fields {
+    pub list: Vec<screens.FieldState> = []
+}
+
+/// What a field is when it first appears.
+pub struct FieldSetup {
+    pub name: str
+    pub value: str = ""
+    pub placeholder: str = ""
+    pub keyboard: ui.android.Keyboard = .Text
+    pub action: ui.android.ReturnKey = .Done
+    pub submit: Option<screens.Act> = .None
+}
+
+/// The field of this label, or the length of the list.
+pub fn Fields.index(f: screens.Fields, name: str) -> u64 {
+    for i in 0..f.list.len() {
+        if f.list[i].name == name { return i }
+    }
+    f.list.len()
+}
+
+/// Adds the field unless it is there: what was typed is kept.
+pub fn Fields.put(mut f: screens.Fields, move setup: screens.FieldSetup) {
+    if f.index(setup.name) < f.list.len() { return }
+    let editor = ui.android.Editor { placeholder: setup.placeholder.clone(), keyboard: setup.keyboard, action: setup.action }
+    // A field of several lines, the prompt, opens at its head.
+    let at = if setup.keyboard is .Message { 0u64 } else { setup.value.len }
+    editor.set(setup.value.clone(), at, at)
+    f.list.push(screens.FieldState { name: setup.name.clone(), editor, submit: setup.submit.clone() })
+}
+
+pub fn Fields.value(f: screens.Fields, name: str) -> str {
+    let i = f.index(name)
+    if i < f.list.len() { f.list[i].editor.value.clone() } else { "" }
+}
+
+/// Writes `value` with the caret at its end, at its head in a field of several lines; the same value changes nothing,
+/// the keyboard keeps its place.
+pub fn Fields.write(mut f: screens.Fields, name: str, value: str) {
+    let i = f.index(name)
+    if i == f.list.len() || f.list[i].editor.value == value { return }
+    let at = if f.list[i].editor.keyboard is .Message { 0u64 } else { value.len }
+    f.list[i].editor.set(value.clone(), at, at)
+}
+
+/// The space around the text of a field, border included. The border is taken off it but drawn over,
+/// so the text of the focused field moves by 1 dp.
+fn field_pad(focused: bool) -> ui.Insets { if focused { ui.Insets.xy(13.0, 9.0) } else { ui.Insets.xy(14.0, 10.0) } }
+
+/// The style of a field: its ground, its outline and the place of its text. `ui` draws a field as a button, so the
+/// field takes the touches of its whole frame.
+fn field_style(mut v: ui.View<screens.Act>, k: screens.Kit, focused: bool, pad: ui.Insets, ink: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(screens.color(ink)), font: k.font(screens.BODY),
+        bg: .Some(screens.color(if focused { k.t.field_focused } else { k.t.field })),
+        border: .Some(screens.color(if focused { k.t.primary } else { k.t.input })), border_w: if focused { 2.0 } else { 1.0 },
+        radius: screens.RADIUS, pad })
+}
+
+/// Draws the field `name`, outlined, 44 dp at least; `trailing`, `side` dp wide and high, lies over its right end and
+/// keeps its own touches. `room` is its width when its placeholder may not fit, 0 otherwise.
+pub fn field(mut v: ui.View<screens.Act>, k: screens.Kit, fields: screens.Fields, name: str, side: f32, trailing: |mut ui.View<screens.Act>|, room: f32 = 0.0) {
+    let i = fields.index(name)
+    if i == fields.list.len() { return }
+    let e = fields.list[i].editor
+    let focused = k.focused == name
+    let pad = field_pad(focused)
+    let line = k.line_box(screens.BODY)
+    // A placeholder too long for the `room` of the field wraps in it.
+    let hint_lines: u64 = if room > 0.0 && e.value == "" { line_count(mut v, e.placeholder, k.font(screens.BODY), room - pad.left - pad.right) } else { 1u64 }
+    let hint_height = line + (hint_lines - 1u64).to_f32() * k.font(screens.BODY).line_height
+    let whole = std.num.max<f32>(std.num.max<f32>(44.0, side), hint_height + 2.0 * pad.top)
+    let height = whole
+    // The native editor takes the place of the text: one line high, in the middle.
+    let rim = std.num.max<f32>((height - line) / 2.0, 0.0)
+    let inner = ui.Insets { left: pad.left, right: pad.right + side, top: rim, bottom: rim }
+    let style = field_style(mut v, k, focused, inner, if e.value == "" { k.t.text_secondary } else { k.t.text })
+    v.stack(name, ui.Box { h: .Fixed { pt: height } }) { mut v =>
+        let spec = ui.FieldSpec { h: .Fixed { pt: height }, font: .Some(k.font(screens.BODY)), style }
+        v.platform_field_with_hint(name, name, if hint_lines > 1u64 { "" } else { e.placeholder }, e.display(), e.selection, e.revision, false, spec)
+        if e.value == "" && e.placeholder != "" {
+            // The field is told by its name alone.
+            let around = std.num.max<f32>((height - hint_height) / 2.0, 0.0)
+            v.col("hint", ui.Box { h: .Fill, pad: ui.Insets { left: pad.left, right: pad.right + side, top: around, bottom: around } }) { mut v =>
+                if hint_lines > 1u64 { para(mut v, k, "text", e.placeholder, BODY, k.t.text_secondary) }
+                else { v.rect("text", ui.Box { h: .Fill }) }
+                v.describe_label(e.placeholder)
+            }
+        }
+        if side > 0.0 {
+            v.row("trailing", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(pad.right, 0.0) }) { mut v => trailing(mut v) }
+        }
+    }
+}
+
+/// The editor as the native view must paint it: the ink and size of the kit.
+pub fn native_editor(e: ui.android.Editor, k: screens.Kit) -> ui.android.Editor {
+    let type_ = k.font(screens.BODY)
+    ui.android.Editor { value: e.value.clone(), selection: e.selection, placeholder: e.placeholder.clone(),
+        revision: e.revision, keyboard: e.keyboard, action: e.action, no_cap_sentences: true, size: type_.size_pt, face: type_.face,
+        line_height: if e.keyboard is .Message { type_.line_height } else { k.line_box(screens.BODY) }, rgb: k.t.text & 0x00FFFFFFu32, hint_rgb: k.t.text_secondary & 0x00FFFFFFu32,
+        caret_rgb: .Some(k.t.primary & 0x00FFFFFFu32), height: e.height, max_height: e.max_height }
+}
+
+/// The accessibility label of the control `id`, or "".
+pub fn label_of(w: ui.Scene<screens.Act>, id: ui.Id) -> str {
+    if id.is_none() { return "" }
+    let .Some(node) = w.a11y.node(id) else { return "" }
+    let bytes = w.a11y.curr.name_bytes()
+    let at = node.label_at.to_u64()
+    let part = bytes[at..at + node.label_len.to_u64()]
+    std.text.from_utf8_slice(part) ?? ""
+}
+
+/// How many lines `text` takes in `room` points, for a page being drawn: a break at any space.
+fn line_count(mut v: ui.View<screens.Act>, text: str, font: ui.Font, room: f32) -> u64 {
+    let count: u64 = 0
+    let space = v.measure_text(" ", font)
+    for line in text.split("\n") {
+        count += 1u64
+        let used: f32 = 0.0
+        for word in line.split(" ") {
+            let wide = v.measure_text(word, font)
+            if used > 0.0 && used + wide > room {
+                count += 1u64
+                used = 0.0
+            }
+            // A word wider than the field is cut anywhere.
+            while wide > room && room > 0.0 {
+                count += 1u64
+                wide -= room
+            }
+            used += wide + space
+        }
+    }
+    count
+}

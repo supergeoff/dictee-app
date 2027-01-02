@@ -1,0 +1,70 @@
+/// One HTTP request, streamed. The layers come with the client.
+namespace net
+
+@derive(std.Json, Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Headers are sent in this order.
+@derive(std.Json, Eq)
+pub struct Request {
+    pub method: str
+    pub url: str
+    pub headers: Vec<Header> = []
+    /// Longest wait for the connection.
+    pub connect_ms: i64 = 30_000
+    /// Longest silence while reading.
+    pub idle_ms: i64 = 120_000
+    /// Deadline of the whole exchange, body included. None means no deadline.
+    pub total_ms: Option<i64> = .None
+    /// Which error statuses (300 and up) have their body read.
+    pub error_body: ErrorBody = .All
+    /// Redirects of a GET only.
+    pub follow_redirects: bool = false
+}
+
+/// A body that is not read is left empty. `Busy` is 429 and 5xx.
+@derive(std.Json, Eq, Copy)
+pub enum ErrorBody {
+    All
+    Busy
+    Never
+}
+
+/// A body, read by blocks of `BLOCK_BYTES`. A file is sent between `prefix` and `suffix` (multipart).
+/// `length` is the length of the file alone: without it the body is chunked.
+@derive(std.Json, Eq)
+pub enum Source {
+    None
+    Bytes { bytes: Vec<u8> }
+    File { folder: str, name: str, prefix: Vec<u8>, suffix: Vec<u8>, length: Option<i64> }
+    /// A file of the private directory.
+    Private { path: str, prefix: Vec<u8>, suffix: Vec<u8>, length: Option<i64> }
+}
+
+pub const BLOCK_BYTES: u64 = 65_536
+
+/// Any HTTP status is a response, 4xx and 5xx included.
+@derive(std.Json, Eq)
+pub struct Response {
+    pub code: i32
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+/// Why there is no response.
+@derive(std.Json, Eq)
+pub enum Trouble {
+    /// The request surely never left.
+    NotSent { detail: str }
+    /// It may have left: the answer is missing, cut or late.
+    NoResponse { detail: str }
+    Cancelled
+}
+
+/// Redirects are followed when the request asks. `sent` receives the total of file bytes written, after each block.
+pub shareable service Http {
+    fn send(request: Request, body: Source, sent: i64 -> ()) -> Response fails { Trouble };
+}

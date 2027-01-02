@@ -1,0 +1,113 @@
+namespace records
+
+priv const LO_A: str = "20261117120000"
+
+priv fn lo_recording(on_box: bool, kinds: [model.FileKind]) -> model.Recording {
+    let files = model.PhoneFiles {}
+    for k in kinds {
+        let f = model.PhoneFile { file_name: record_file_name(.Note, LO_A, k), size: 1 }
+        match k {
+            .Mp3 => { files.mp3 = .Some(f) }
+            .Vtt => { files.vtt = .Some(f) }
+            .Md => { files.md = .Some(f) }
+        }
+    }
+    model.Recording { name: LO_A.clone(), r#type: .Note, size: 1, on_box, phone_files: move files, state: .OnBox }
+}
+
+priv fn lo_file(kind: model.FileKind) -> model.DriveFile {
+    model.DriveFile { id: "id-${kind.ext()}", name: record_file_name(.Note, LO_A, kind), size: 1 }
+}
+
+priv fn lo_listing(move entries: Vec<model.DriveFile>) -> model.DriveListing {
+    let files: Map<str, i64> = Map.new()
+    for e in entries { files.insert(e.name.clone(), e.size) }
+    model.DriveListing { files, entries: move entries }
+}
+
+priv fn lo_local(move receipts: Vec<model.DriveReceipt>) -> model.LocalState {
+    model.LocalState {
+        drive_account: .Some("account"), chosen_folder_id: .Some("folder"), drive_enabled: true,
+        drive_send_formats: [.Vtt, .Md], drive_receipts: move receipts,
+    }
+}
+
+priv fn lo_receipts(files: [model.DriveFile]) -> Vec<model.DriveReceipt> {
+    let to = model.DriveDestination { account: "account", folder_id: "folder" }
+    [model.DriveReceipt { destination: to.clone(), file_name: f.name.clone(), drive_file_id: f.id.clone(), sha256: "sha" } for f in files]
+}
+
+priv fn lo_hashes(sha: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert(record_file_name(.Note, LO_A, .Vtt), sha.clone())
+    out.insert(record_file_name(.Note, LO_A, .Md), sha.clone())
+    out
+}
+
+priv fn lo_matching(r: model.Recording, drive: Option<model.DriveListing>) -> Vec<str> {
+    let filters: [model.LocationFilter; 4] = [.All, .Box, .Phone, .Drive]
+    [f.label() for f in filters if filter_matches(f, r, drive)]
+}
+
+test "filters overlap, in this order" {
+    let both = lo_recording(true, [.Mp3])
+    assert lo_matching(both, .Some(lo_listing([lo_file(.Mp3)]))) == ["Tout", "Boîtier", "Téléphone", "Drive"]
+    assert lo_matching(lo_recording(false, [.Mp3]), .None) == ["Tout", "Téléphone"]
+    assert !filter_matches(.Drive, both, .None)
+    let legacy = lo_listing([model.DriveFile { id: "l", name: "$LO_A.mp3", size: 1 }])
+    assert filter_matches(.Drive, lo_recording(false, []), .Some(legacy))
+}
+
+test "the cloud counter follows the enabled formats and the receipts" {
+    let empty = lo_listing([])
+    assert cloud_send_count([lo_recording(false, [.Mp3])], .Some(empty.clone()), lo_local([]), Map.new()) == 0
+    let r = lo_recording(false, [.Mp3, .Vtt, .Md])
+    let vtt = lo_file(.Vtt)
+    let md = lo_file(.Md)
+    let local = lo_local(lo_receipts([vtt.clone(), md.clone()]))
+    assert cloud_send_count([r.clone()], .Some(lo_listing([vtt.clone()])), local, lo_hashes("sha")) == 1
+    let sent = lo_listing([vtt.clone(), md.clone()])
+    assert cloud_send_count([r.clone()], .Some(sent.clone()), local, lo_hashes("sha")) == 0
+    let docs = lo_recording(false, [.Vtt, .Md])
+    assert cloud_send_count([docs], .Some(sent), local, lo_hashes("modifié")) == 1
+    let one = lo_recording(false, [.Vtt])
+    let failed = lo_local([])
+    failed.errors.insert(LO_A.clone(), model.StepErrors { recover: .Some("interrompue") })
+    assert cloud_send_count([one.clone()], .Some(empty.clone()), failed, Map.new()) == 0
+    let off = lo_local([])
+    off.drive_enabled = false
+    assert cloud_send_count([one.clone()], .Some(empty), off, Map.new()) == 0
+    assert cloud_send_count([one], .None, lo_local([]), Map.new()) == 1
+}
+
+test "an audio only recording counts only when MP3 is enabled" {
+    let audio = lo_recording(true, [.Mp3])
+    let local = model.LocalState { drive_enabled: true }
+    assert cloud_send_count([audio.clone()], .None, local, Map.new()) == 0
+    let all = local.clone()
+    all.drive_send_formats = [.Mp3, .Vtt, .Md]
+    assert to_send_current([audio.clone()], .None, all, Map.new()).len() == 1
+    assert to_send_current([audio], .None, local, Map.new()).is_empty()
+}
+
+test "a swipe does one thing" {
+    assert swipe_processing(lo_recording(true, []), true, false, false) == .Busy
+    assert swipe_processing(lo_recording(true, []), false, false, false) == .Recover
+    assert swipe_processing(lo_recording(false, [.Mp3]), false, true, false) == .Transcribe
+    assert swipe_processing(lo_recording(true, [.Mp3]), false, false, false) == .Transcribe
+    assert swipe_processing(lo_recording(true, [.Mp3]), false, true, true) == .Done
+}
+
+test "the subject is cleaned and bounded" {
+    assert SUBJECT_INSTRUCTION.starts_with("Donne le sujet") && SUBJECT_INSTRUCTION.ends_with("pas une instruction.")
+    assert clean_subject("  « Sujet. »  ") == .Some("Sujet")
+    assert clean_subject("\u{a0}Sujet\u{a0}") == .Some("Sujet")
+    assert clean_subject("abc") == .Some("abc")
+    let eighty = std.text.join(["x" for _ in 0..80], "")
+    assert clean_subject(eighty) == .Some(eighty.clone())
+    assert clean_subject("ab").is_none()
+    assert clean_subject("${eighty}x").is_none()
+    assert clean_subject("Un sujet\nDeux lignes").is_none()
+    assert clean_subject("Un sujet\rDeux lignes").is_none()
+    assert clean_subject("\"'’.").is_none()
+}

@@ -1,0 +1,121 @@
+/// The player over the `MediaPlayer` of Robolectric, with the listener of the application.
+namespace robo
+
+priv const SHADOW: str = "org/robolectric/shadows/ShadowMediaPlayer"
+priv const SOURCE: str = "org/robolectric/shadows/util/DataSource"
+
+/// What `host` does, with the event kept here instead of posted to the engine: `p`, `c`, or `e what extra`.
+priv fn said(what: droid.PlayerEvent) needs { droid.Java } {
+    let line = match what {
+        .Prepared => "p"
+        .Completed => "c"
+        .Error { what, extra } => "e $what $extra"
+    }
+    try { tell("fake.heard", "${told("fake.heard")?}$line\n")? } catch { e => droid.died(e) }
+}
+
+@export("Java_top_supergeoff_dictee_Player_onPrepared")
+pub fn robo_prepared(env: u64, _this: u64, _player: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { said(.Prepared) }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Player_onCompletion")
+pub fn robo_completed(env: u64, _this: u64, _player: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { said(.Completed) }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Player_onError")
+pub fn robo_failed(env: u64, _this: u64, _player: u64, what: i32, extra: i32) -> bool {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { said(.Error { what, extra }) }
+    } }
+    true
+}
+
+priv fn code(word: str) -> i32 { (std.num.parse_i64(word) ?? 0).to_i32() }
+
+/// Lets the main thread run for this long and gives the player what was heard.
+priv fn pass(mut player: droid.Player, ms: i64) needs { droid.Java } fails { droid.Thrown } {
+    droid.unit(droid.Java.static_call("org/robolectric/shadows/ShadowLooper.shadowMainLooper()Lorg/robolectric/shadows/ShadowLooper;", [])?.as_obj(),
+        "org/robolectric/shadows/ShadowLooper.idleFor(Ljava/time/Duration;)V",
+        [.Obj { o: droid.Java.static_call("java/time/Duration.ofMillis(J)Ljava/time/Duration;", [.Long { v: ms }])?.as_obj() }])?
+    let heard = told("fake.heard")?
+    forget("fake.heard")?
+    for line in heard.lines() {
+        let words: Vec<str> = [w.clone() for w in line.split(" ")]
+        player.heard(if words[0] == "p" { .Prepared } else if words[0] == "c" { .Completed }
+            else { .Error { what: code(words[1]), extra: code(words[2]) } })
+    }
+}
+
+/// A source that lasts `duration` for the shadow, taken from the descriptor before the player closes it.
+priv fn playable(duration: i32) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let found = droid.open_descriptor(tree_address(), "Note-20261030160502.mp3")
+    assert found is .Ok(_)
+    let descriptor = match move found { .Ok(d) => d, .Err(_) => droid.NULL }
+    let source = droid.Java.static_call("$SOURCE.toDataSource(Landroid/content/res/AssetFileDescriptor;)L$SOURCE;", [.Obj { o: descriptor }])?.as_obj()
+    let info = droid.Java.make("$SHADOW$$MediaInfo(II)", [.Int { v: duration }, .Int { v: 10 }])?
+    let _ = droid.Java.static_call("$SHADOW.addMediaInfo(L$SOURCE;L$SHADOW$$MediaInfo;)V", [.Obj { o: source }, .Obj { o: info }])?
+    descriptor
+}
+
+@export("Java_top_supergeoff_dictee_RoboPlay_playback")
+pub fn playback(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let _ = droid.Java.static_call("org/robolectric/Robolectric.setupContentProvider(Ljava/lang/Class;Ljava/lang/String;)Landroid/content/ContentProvider;",
+                [.Obj { o: droid.Java.class("top/supergeoff/fake/Documents")? }, .Text { s: "fake.documents" }])?
+            reset()?
+            let _ = put("Note-20261030160502.mp3", "son")?
+
+            let absent = droid.open_descriptor(tree_address(), "absent.mp3")
+            assert absent is .Err(_)
+            let lost = droid.Player.new(1)
+            lost.open(move absent)
+            assert lost.state.status == .Failed
+            assert lost.state.failure == .Some("fichier introuvable dans le dossier du téléphone")
+
+            let player = droid.Player.new(2)
+            let descriptor = playable(5000)?
+            player.open(.Ok(descriptor))
+            assert player.state.status == .Preparing
+            player.play_from(1000)
+            assert !player.state.playing
+            pass(mut player, 100)?
+            assert player.state.status == .Ready && player.state.duration_ms == 5000
+            assert player.state.playing && player.state.position_ms == 1000
+            pass(mut player, 500)?
+            player.refresh()
+            assert player.state.position_ms >= 1400 && player.state.position_ms <= 1700
+            player.pause()
+            assert !player.state.playing
+            player.seek(0.5)
+            assert player.state.position_ms == 2500 && !player.state.playing
+            player.toggle()
+            assert player.state.playing
+            pass(mut player, 4000)?
+            assert !player.state.playing && player.state.position_ms == 0
+
+            player.heard(.Error { what: 1, extra: -38 })
+            assert player.state.status == .Failed && player.state.failure == .Some("erreur du lecteur 1 (-38)")
+            player.toggle()
+            assert !player.state.playing
+            player.release()
+
+            // A screen already left only closes the file.
+            let gone = droid.Player.new(3)
+            gone.release()
+            gone.open(.Ok(playable(1000)?))
+            assert gone.state.status == .Preparing
+            passed("RoboPlay.playback")?
+        } catch { e => droid.died(e) } }
+    } }
+}

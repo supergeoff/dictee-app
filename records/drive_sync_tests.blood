@@ -1,0 +1,165 @@
+namespace records
+
+priv const DS_NAME: str = "20261030160502"
+priv const DS_VTT: str = "Call-20261030160502.vtt"
+
+priv fn ds_to() -> model.DriveDestination { model.DriveDestination { account: "compte@example.test", folder_id: "folder-1" } }
+
+priv fn ds_other() -> model.DriveDestination { model.DriveDestination { account: "other@example.test", folder_id: "folder-2" } }
+
+priv fn ds_file(id: str, name: str) -> model.DriveFile { model.DriveFile { id: id.clone(), name: name.clone(), size: 3 } }
+
+priv fn ds_receipt(to: model.DriveDestination, name: str, id: str, sha: str) -> model.DriveReceipt {
+    model.DriveReceipt { destination: to.clone(), file_name: name.clone(), drive_file_id: id.clone(), sha256: sha.clone() }
+}
+
+priv fn ds_vtt_action(sha: Option<str>, remote: [model.DriveFile], receipts: [model.DriveReceipt]) -> model.DriveWriteAction {
+    drive_action(DS_VTT, .Vtt, sha, ds_to(), remote, receipts)
+}
+
+priv fn ds_mp3_action(name: str, remote: [model.DriveFile]) -> model.DriveWriteAction {
+    drive_action(name, .Mp3, .Some("new-hash"), ds_to(), remote, [])
+}
+
+test "documents are created, updated, skipped or in conflict" {
+    assert ds_vtt_action(.Some("abc"), [], []) == .Create
+    let remote = [ds_file("remote-1", DS_VTT)]
+    assert ds_vtt_action(.Some("abc"), remote, []) == .Update
+    let proof = [ds_receipt(ds_to(), DS_VTT, "remote-1", "abc")]
+    assert ds_vtt_action(.Some("abc"), remote, proof) == .Skip
+    assert ds_vtt_action(.None, remote, proof) == .Update
+    assert ds_vtt_action(.Some("abd"), remote, proof) == .Update
+    assert ds_vtt_action(.Some("abc"), remote, [ds_receipt(ds_other(), DS_VTT, "remote-1", "abc")]) == .Update
+    assert ds_vtt_action(.Some("abc"), [], [ds_receipt(ds_to(), DS_VTT, "deleted", "abc")]) == .Create
+    assert ds_vtt_action(.Some("abc"), [ds_file("one", DS_VTT), ds_file("two", DS_VTT)], []) == .Conflict
+}
+
+test "an MP3 is never replaced, whatever its name" {
+    let call = "Call-$DS_NAME.mp3"
+    let note = "Note-$DS_NAME.mp3"
+    let legacy = "$DS_NAME.mp3"
+    assert ds_mp3_action(call, [ds_file("legacy", legacy)]) == .Skip
+    assert ds_mp3_action(note, [ds_file("call", call)]) == .Skip
+    assert ds_mp3_action(note, [ds_file("note", note), ds_file("call", call)]) == .Conflict
+    assert ds_mp3_action(note, [ds_file("call", call), ds_file("legacy", legacy)]) == .Conflict
+    assert ds_mp3_action(call, [ds_file("current", call)]) == .Skip
+}
+
+priv fn ds_recording(move files: model.PhoneFiles) -> model.Recording {
+    model.Recording { name: DS_NAME.clone(), r#type: .Call, size: 0, on_box: false, phone_files: move files, state: .OnBox }
+}
+
+test "absent documents need a receipt bound to destination and identity" {
+    let r = ds_recording(model.PhoneFiles {})
+    let docs = [ds_file("v", DS_VTT), ds_file("m", "Call-$DS_NAME.md")]
+    let proof = [ds_receipt(ds_to(), docs[0].name, "v", "hash"), ds_receipt(ds_to(), docs[1].name, "m", "hash")]
+    let both: [model.FileKind; 2] = [.Vtt, .Md]
+    let all: [model.FileKind; 3] = [.Mp3, .Vtt, .Md]
+    assert is_drive_complete(r, both, ds_to(), docs, Map.new(), proof)
+    assert !is_drive_complete(r, both, ds_to(), docs, Map.new(), [])
+    assert !is_drive_complete(r, both, ds_other(), docs, Map.new(), proof)
+    assert !is_drive_complete(r, both, ds_to(), [ds_file("different", docs[0].name), ds_file("different", docs[1].name)], Map.new(), proof)
+    let twice = [docs[0].clone(), docs[1].clone(), ds_file("duplicate", DS_VTT)]
+    assert !is_drive_complete(r, both, ds_to(), twice, Map.new(), proof)
+    assert !is_drive_complete(r, all, ds_to(), docs, Map.new(), proof)
+    let audio = [docs[0].clone(), docs[1].clone(), ds_file("audio", "$DS_NAME.mp3")]
+    assert is_drive_complete(r, all, ds_to(), audio, Map.new(), proof)
+    let local = ds_recording(model.PhoneFiles { vtt: .Some(model.PhoneFile { file_name: DS_VTT.clone(), size: 1 }) })
+    assert !is_drive_complete(local, both, ds_to(), docs, Map.new(), proof)
+    let blank = [ds_receipt(ds_to(), docs[0].name, "v", "  ")]
+    assert !has_confirmed_copy(DS_NAME, .Vtt, ds_to(), docs, blank)
+    assert has_confirmed_copy(DS_NAME, .Vtt, ds_to(), docs, proof)
+    let legacy = [ds_file("legacy", "$DS_NAME.mp3")]
+    assert has_confirmed_copy(DS_NAME, .Mp3, ds_to(), legacy, [ds_receipt(ds_to(), legacy[0].name, "legacy", "h")])
+}
+
+priv fn ds_documents(name: str) -> model.Recording {
+    model.Recording {
+        name: name.clone(), r#type: .Note, size: 4, on_box: false, state: .Ready,
+        phone_files: model.PhoneFiles {
+            vtt: .Some(model.PhoneFile { file_name: "Note-$name.vtt", size: 4 }),
+            md: .Some(model.PhoneFile { file_name: "Note-$name.md", size: 4 }),
+        },
+    }
+}
+
+priv fn ds_audio(name: str) -> model.Recording {
+    let r = ds_documents(name)
+    r.phone_files = model.PhoneFiles { mp3: .Some(model.PhoneFile { file_name: "Note-$name.mp3", size: 4 }) }
+    r
+}
+
+priv fn ds_remote() -> Vec<model.DriveFile> {
+    [ds_file("id0", "Note-$DS_NAME.vtt"), ds_file("id1", "Note-$DS_NAME.md")]
+}
+
+priv fn ds_proofs() -> Vec<model.DriveReceipt> {
+    [ds_receipt(ds_to(), "Note-$DS_NAME.vtt", "id0", "hash"), ds_receipt(ds_to(), "Note-$DS_NAME.md", "id1", "hash")]
+}
+
+priv fn ds_hashes(vtt: str, md: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert("Note-$DS_NAME.vtt", vtt.clone())
+    out.insert("Note-$DS_NAME.md", md.clone())
+    out
+}
+
+test "completion needs current receipts, and audio only when enabled" {
+    let both: [model.FileKind; 2] = [.Vtt, .Md]
+    let r = ds_documents(DS_NAME)
+    let h = ds_hashes("hash", "hash")
+    assert is_drive_complete(r, both, ds_to(), ds_remote(), h, ds_proofs())
+    assert !is_drive_complete(r, [.Mp3, .Vtt, .Md], ds_to(), ds_remote(), h, ds_proofs())
+    let no_vtt = r.clone()
+    no_vtt.phone_files.vtt = .None
+    assert is_drive_complete(no_vtt, both, ds_to(), ds_remote(), h, ds_proofs())
+    assert !is_drive_complete(r, both, ds_to(), ds_remote(), ds_hashes("changed", "hash"), ds_proofs())
+    assert !is_drive_complete(r, both, ds_to(), ds_remote(), h, [ds_proofs()[1].clone()])
+    let none: [model.FileKind; 0] = []
+    assert !is_drive_complete(r, none, ds_to(), ds_remote(), h, ds_proofs())
+    let vtt_only: [model.FileKind; 1] = [.Vtt]
+    assert is_drive_complete(r, vtt_only, ds_to(), ds_remote(), h, ds_proofs())
+}
+
+test "missing documents are counted on every candidate" {
+    let docs: [model.FileKind; 2] = [.Vtt, .Md]
+    let audio = ds_audio(DS_NAME)
+    let full = ds_documents("20261030160503")
+    let only = send_summary([audio.clone()], docs)
+    assert only.sendable.is_empty() && only.missing_vtt == 1 && only.missing_md == 1
+    let mixed = send_summary([audio.clone(), full.clone()], docs)
+    assert mixed.sendable.len() == 1 && mixed.missing_vtt == 1 && mixed.missing_md == 1
+    let local = model.LocalState { drive_send_formats: [.Vtt, .Md] }
+    let request = model.DriveSendRequest { names: .None, formats: [.Vtt, .Md] }
+    let a = dialog_summary([audio.clone()], .None, local, Map.new(), request, docs)
+    assert a.sendable.is_empty() && a.missing_vtt == 1 && a.missing_md == 1
+    let b = dialog_summary([audio.clone(), full.clone()], .None, local, Map.new(), request, docs)
+    assert b.sendable.len() == 1 && b.missing_vtt == 1 && b.missing_md == 1
+    let picked = model.DriveSendRequest { names: .Some([audio.name.clone()]), formats: [.Vtt, .Md] }
+    let c = dialog_summary([audio.clone(), full.clone()], .None, local, Map.new(), picked, docs)
+    assert c.sendable.is_empty() && c.missing_vtt == 1 && c.missing_md == 1
+    let newly = audio.clone()
+    newly.phone_files.vtt = .Some(model.PhoneFile { file_name: "Note-$DS_NAME.vtt", size: 4 })
+    let displayed: [str; 1] = [full.name.clone()]
+    let confirmed = confirmed_sendable([newly, full.clone()], .None, local, Map.new(), request, docs, displayed)
+    assert confirmed.len() == 1 && confirmed[0].name == full.name
+}
+
+test "the chosen formats control candidates and warnings" {
+    let local = model.LocalState {
+        drive_account: .Some("compte@example.test"), chosen_folder_id: .Some("folder-1"), drive_receipts: ds_proofs(),
+    }
+    let files: Map<str, i64> = Map.new()
+    for e in ds_remote() { files.insert(e.name.clone(), e.size) }
+    let listing = model.DriveListing { files, entries: ds_remote() }
+    let r = ds_documents(DS_NAME)
+    let request = model.DriveSendRequest { names: .None, formats: [.Vtt] }
+    let vtt: [model.FileKind; 1] = [.Vtt]
+    let md: [model.FileKind; 1] = [.Md]
+    let none: [model.FileKind; 0] = []
+    let changed = ds_hashes("hash", "changed")
+    assert dialog_summary([r.clone()], .Some(listing.clone()), local, ds_hashes("hash", "hash"), request, vtt).sendable.is_empty()
+    assert dialog_summary([r.clone()], .Some(listing.clone()), local, changed, request, vtt).sendable.is_empty()
+    assert dialog_summary([r.clone()], .Some(listing.clone()), local, changed, request, md).sendable.len() == 1
+    assert dialog_summary([r], .Some(listing), local, changed, request, none).sendable.is_empty()
+}

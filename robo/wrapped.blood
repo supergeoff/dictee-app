@@ -1,0 +1,43 @@
+/// The exceptions of Java that only wrap another one.
+namespace robo
+
+/// What this exception is read as, once a method of Java throws it.
+priv fn read_as(e: droid.Obj) -> droid.Thrown needs { droid.Java } {
+    let thrown = try droid.Java.static_call("org/robolectric/util/Util.sneakyThrow(Ljava/lang/Throwable;)Ljava/lang/RuntimeException;", [.Obj { o: e }])
+    if thrown is .Err(t) { t.clone() } else { droid.Thrown { class: "rien" } }
+}
+
+priv fn wrap(e: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.make("java/lang/reflect/InvocationTargetException(Ljava/lang/Throwable;)", [.Obj { o: e }])?
+}
+
+/// A class that only wraps shows the reason of its cause, through six of them at the most.
+@export("Java_top_supergeoff_dictee_RoboWrapped_reasonIsOfTheCause")
+pub fn wrapped_reasons(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let cause = droid.Java.make("java/io/IOException(Ljava/lang/String;)", [.Text { s: "disque plein" }])?
+            assert read_as(cause).root_reason() == "disque plein" && read_as(cause).root.is_none()
+            let missing = droid.Java.make("java/lang/NoClassDefFoundError(Ljava/lang/String;)", [.Text { s: "classe A" }])?
+            let _ = droid.obj(missing, "java/lang/Throwable.initCause(Ljava/lang/Throwable;)Ljava/lang/Throwable;", [.Obj { o: cause }])?
+            for e in [
+                wrap(cause)?
+                droid.Java.make("java/lang/ExceptionInInitializerError(Ljava/lang/Throwable;)", [.Obj { o: cause }])?
+                droid.Java.make("java/lang/ClassNotFoundException(Ljava/lang/String;Ljava/lang/Throwable;)", [.Text { s: "B" }, .Obj { o: cause }])?
+                missing
+            ] { assert read_as(e).root_reason() == "disque plein" }
+            assert read_as(missing).reason() == "classe A"
+
+            // Any other class keeps its own message, and one without a message gives its simple name.
+            let plain = droid.Java.make("java/lang/IllegalStateException(Ljava/lang/String;Ljava/lang/Throwable;)", [.Text { s: "dehors" }, .Obj { o: cause }])?
+            assert read_as(plain).root_reason() == "dehors"
+            assert read_as(wrap(droid.Java.make("java/io/EOFException()", [])?)?).root_reason() == "EOFException"
+            let deep = cause
+            for _ in 0..6 { deep = wrap(deep)? }
+            assert read_as(deep).root_reason() == "disque plein"
+            assert read_as(wrap(deep)?).root_reason() == "InvocationTargetException"
+            passed("RoboWrapped.reasonIsOfTheCause")?
+        } catch { e => droid.died(e) } }
+    } }
+}

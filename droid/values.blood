@@ -1,0 +1,33 @@
+/// Short forms of the calls of [Java].
+namespace droid
+
+/// Runs `f`, then forgets every reference it was given. Every thread that Java did not call needs one.
+pub fn scoped<T>(f: || -> T from {}) -> T needs { Java } {
+    Java.enter()
+    defer Java.leave()
+    f()
+}
+
+pub fn unit(target: Obj, member: str, args: Vec<Arg>) needs { Java } fails { Thrown } { let _ = Java.call(target, member, args)? }
+pub fn int(target: Obj, member: str, args: Vec<Arg>) -> i32 needs { Java } fails { Thrown } { Java.call(target, member, args)?.as_int() }
+pub fn long(target: Obj, member: str, args: Vec<Arg>) -> i64 needs { Java } fails { Thrown } { Java.call(target, member, args)?.as_long() }
+pub fn bool(target: Obj, member: str, args: Vec<Arg>) -> bool needs { Java } fails { Thrown } { Java.call(target, member, args)?.as_bool() }
+pub fn obj(target: Obj, member: str, args: Vec<Arg>) -> Obj needs { Java } fails { Thrown } { Java.call(target, member, args)?.as_obj() }
+pub fn text(target: Obj, member: str, args: Vec<Arg>) -> Option<str> needs { Java } fails { Thrown } {
+    let s = Java.call(target, member, args)?.as_obj()
+    if s.is_null() { .None } else { .Some(Java.text(s)) }
+}
+
+/// `String.format("%d")` with the language of the phone, which may have digits of its own.
+pub fn localized(n: i32) -> str needs { Java } fails { Thrown } {
+    let number = Java.static_call("java/lang/Integer.valueOf(I)Ljava/lang/Integer;", [.Int { v: n }])?.as_obj()
+    let args = Java.new_array("java/lang/Object", [number])?
+    Java.text(Java.static_call("java/lang/String.format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", [.Text { s: "%d" }, .Obj { o: args }])?.as_obj())
+}
+
+/// The descriptor already says the type: another one is a mistake of this package.
+pub fn Val.as_int(v: Val) -> i32 { if v is .Int { v: x } { x } else { assert false; 0 } }
+pub fn Val.as_long(v: Val) -> i64 { if v is .Long { v: x } { x } else { assert false; 0 } }
+pub fn Val.as_bool(v: Val) -> bool { if v is .Bool { v: x } { x } else { assert false; false } }
+pub fn Val.as_float(v: Val) -> f32 { if v is .Float { v: x } { x } else { assert false; 0.0 } }
+pub fn Val.as_obj(v: Val) -> Obj { if v is .Obj { o } { o } else { assert false; NULL } }

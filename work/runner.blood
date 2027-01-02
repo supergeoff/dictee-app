@@ -1,0 +1,154 @@
+/// Bounded interventions: the periodic job and the interactive follow-up of the same queue.
+namespace work
+
+pub const TRANSCRIPTION_TIMEOUT_MS: i64 = 9 * 60 * 1000
+priv const TRANSCRIPTION_POLL_MS: i64 = 5_000
+priv const MAX_MISSING_ATTEMPTS: i32 = 12
+
+@derive(std.Json, Eq, Copy)
+pub enum WorkerRun { Finished, Retry }
+
+@derive(std.Json, Eq, Copy)
+pub enum InteractiveRun { QueueEmpty, Handoff }
+
+/// `.None` after `timeout_ms`, sends and synthesis calls included. A timer cancels the scope of the
+/// intervention, which stays on this task because it holds the handles of the queue.
+priv fn bounded(c: Coordinator, local_id: str, timeout_ms: i64) -> Option<RunOutcome> needs { QueueEnv } fails { model.Failed } {
+    if timeout_ms <= 0 { return .None }
+    let result: Result<RunOutcome, model.Failed> = .Ok(.Resume)
+    let fired = false
+    let done = std.tasks.CancelSource.new()
+    scope {
+        let token = std.tasks.scope_token()
+        let waited = done.token()
+        let ns = timeout_ms.to_u64() * 1_000_000
+        let timer = fork {
+            if !waited.wait_timeout(ns) { token.cancel() }
+        }
+        result = try c.run_bounded(local_id)
+        fired = std.tasks.scope_token().is_cancelled()
+        done.cancel()
+        std.tasks.Task.join_ok(move timer)
+    }
+    done.close()
+    alive()?
+    if fired { return .None }
+    .Some(result?)
+}
+
+/// One run of the periodic job of a task. It starts no service.
+pub fn Coordinator.run_worker(c: Coordinator, local_id: str, attempt: i32, timeout_ms: i64) -> WorkerRun
+needs { QueueEnv } fails { model.Failed } {
+    let .Some(_) = bounded(c, local_id, timeout_ms)? else { return .Retry }
+    let .Some(task) = find_task(c, local_id) else {
+        if attempt < MAX_MISSING_ATTEMPTS { return .Retry }
+        Schedule.cancel(local_id)?
+        return .Finished
+    }
+    if task.phase.is_terminal() { Schedule.cancel(local_id)? }
+    .Finished
+}
+
+pub fn Coordinator.retire_if_terminal(c: Coordinator, local_id: str) needs { QueueEnv } fails { model.Failed } {
+    if find_task(c, local_id) is .Some(task) && task.phase.is_terminal() { Schedule.cancel(local_id)? }
+}
+
+priv fn active_of(tasks: [model.TranscriptionTask], excluded: Set<str>) -> Vec<model.TranscriptionTask> {
+    [t.clone() for t in tasks if !t.phase.is_terminal() && !t.suspended && !excluded.contains(t.local_id)]
+}
+
+/// The first by recording name.
+priv fn first_of(tasks: [model.TranscriptionTask]) -> Option<model.TranscriptionTask> {
+    let best: Option<model.TranscriptionTask> = .None
+    for t in tasks {
+        let better = if best is .Some(b) { std.text.cmp(t.recording_name, b.recording_name) == .Less } else { true }
+        if better { best = .Some(t.clone()) }
+    }
+    best
+}
+
+priv fn oldest(tasks: [model.TranscriptionTask], cancelling: bool) -> Option<model.TranscriptionTask> {
+    first_of([t.clone() for t in tasks if (t.phase == .CancelRequested) == cancelling].view_of())
+}
+
+/// Waits `millis`, or until the first active task changes.
+pub fn Coordinator.wait_for_change(c: Coordinator, task: model.TranscriptionTask, millis: i64, excluded: Set<str>)
+needs { model.Now, std.tasks.Tasks } fails { model.Failed } {
+    let end = model.Now.nanos() + millis.to_u64() * 1_000_000
+    let seen: Option<u64> = .None
+    while model.Now.nanos() < end {
+        // The state is only copied again once another one was published.
+        let revision = c.repo.revision()
+        if seen == .Some(revision) {
+            alive()?
+            nap(50_000_000)
+            continue
+        }
+        seen = .Some(revision)
+        let first = first_of(active_of(c.repo.get().transcription_tasks.view_of(), excluded).view_of())
+        if first != .Some(task.clone()) { return }
+        alive()?
+        nap(50_000_000)
+    }
+}
+
+/// Follows the durable queue until it is empty or a task is handed to the periodic job. A pending
+/// cancellation goes first. `wait` is `wait_for_change` in the application.
+pub fn Coordinator.run_interactive(
+    c: Coordinator,
+    mut excluded: Set<str>,
+    timeout_ms: i64,
+    wait: (model.TranscriptionTask, i64) -> Result<(), model.Failed>,
+) -> InteractiveRun needs { QueueEnv } fails { model.Failed } {
+    loop {
+        alive()?
+        let active = active_of(c.repo.get().transcription_tasks.view_of(), excluded)
+        let cancel = oldest(active.view_of(), true)
+        let next = oldest(active.view_of(), false)
+        if cancel is .Some(cancelling) {
+            if bounded(c, cancelling.local_id, timeout_ms)?.is_none() {
+                let _ = excluded.insert(cancelling.local_id)
+                return .Handoff
+            }
+            c.retire_if_terminal(cancelling.local_id)?
+            if next.is_none() {
+                let .Some(current) = find_task(c, cancelling.local_id) else { continue }
+                if current.phase != .CancelRequested { continue }
+                // Alone in the queue, a cancellation is tried again at a bounded pace.
+                wait(current, TRANSCRIPTION_POLL_MS)?
+                continue
+            }
+        }
+        let .Some(task) = next else { return .QueueEmpty }
+        let .Some(outcome) = bounded(c, task.local_id, timeout_ms)? else {
+            let _ = excluded.insert(task.local_id)
+            return .Handoff
+        }
+        c.retire_if_terminal(task.local_id)?
+        let found = find_task(c, task.local_id)
+        if found is .Some(current) {
+            if outcome == .Suspended && !current.suspended {
+                let _ = excluded.insert(task.local_id)
+                return .Handoff
+            }
+            if outcome == .Resume && !current.phase.is_terminal() && !current.suspended {
+                let delay = TRANSCRIPTION_POLL_MS
+                if current.phase == .Synthesizing && current.synthesis is .Some(work) && work.phase == .Ready
+                    && work.next_attempt_at_millis is .Some(at) {
+                    delay = std.num.max(at - model.Now.ms(), 1_000)
+                }
+                wait(current, delay)?
+            }
+        }
+    }
+}
+
+/// "Synthèse" replaces "Transcription" while the first active task is synthesizing.
+pub fn transcription_notification_label(progress: model.Progress, tasks: [model.TranscriptionTask]) -> str {
+    let first = first_of(active_of(tasks, Set.new()).view_of())
+    let label = progress.label()
+    if first is .Some(t) && t.phase == .Synthesizing && label.starts_with("Transcription") {
+        return "Synthèse${label[13..label.len()]}"
+    }
+    label
+}

@@ -1,0 +1,159 @@
+/// The sheet of one recording: what it keeps and what its controls do.
+namespace screens
+
+@derive(Copy, Eq)
+pub enum RecordTab { Synthesis, Transcript }
+
+pub enum RecordMsg {
+    Tab { tab: screens.RecordTab },
+    Menu { open: bool },
+    /// The confirmation of "Annuler la transcription" or "… la synthèse".
+    ConfirmCancel { open: bool },
+    /// The speakers dialog.
+    Speakers { open: bool },
+    /// A choice that closes its menu or dialog and goes to the engine.
+    Choose { ask: screens.Msg },
+    /// "✕" or a name of the book: what the field of a speaker now holds.
+    Name { field: str, value: str },
+    SaveSpeakers,
+    Seek { event: ui.DragEvent },
+    /// A screen reader sets the position, as a share of the duration.
+    SeekTo { ratio: f32 },
+}
+
+pub struct RecordModel {
+    /// The recording the engine was last told to show.
+    priv shown: Option<str> = .None
+    priv visit: u64 = 0u64
+    pub tab: screens.RecordTab = .Synthesis
+    pub menu: bool = false
+    pub confirm_cancel: bool = false
+    pub speakers: bool = false
+    /// Where the finger holds the position, from 0 to 1.
+    pub drag: Option<f32> = .None
+    /// The height the TextView of the synthesis measured, in dp.
+    pub document_height: f32 = 0.0
+    /// The deletion confirmed on this sheet takes files of the phone: the player leaves while it runs.
+    takes_phone: bool = false
+    /// The text of the synthesis and what it was made from: it is asked for at each event.
+    pub shown_text: model.MarkedText = model.MarkedText {}
+    priv shown_of: str = ""
+}
+
+pub fn record_update(mut s: screens.Shown, move msg: screens.RecordMsg) {
+    match msg {
+        .Tab { tab } => s.record.tab = tab,
+        .Menu { open } => s.record.menu = open,
+        .ConfirmCancel { open } => s.record.confirm_cancel = open,
+        .Speakers { open } => if open { open_speakers(mut s) } else { s.record.speakers = false },
+        .Choose { ask } => {
+            s.record.menu = false
+            s.record.confirm_cancel = false
+            s.sent.push(ask.clone())
+        }
+        .Name { field, value } => s.fields.write(field, value),
+        .SaveSpeakers => save_speakers(mut s),
+        .Seek { event } => seek(mut s, event),
+        .SeekTo { ratio } => seek_to(mut s, ratio),
+    }
+}
+
+priv fn seek(mut s: screens.Shown, e: ui.DragEvent) {
+    let .Some(view) = s.model.record else { return }
+    let .Some(player) = view.player else { return }
+    if player.status != .Ready { return }
+    let at = e.ratio_x()
+    match e.kind {
+        .Start => {}
+        // A finger that barely moved is a tap, which jumps on release only.
+        .Move => if s.record.drag is .Some(_) || std.f32.abs(e.dx) > screens.SLOP { s.record.drag = .Some(at) },
+        .End => {
+            s.record.drag = .None
+            seek_to(mut s, at)
+        }
+        _ => s.record.drag = .None,
+    }
+}
+
+priv fn seek_to(mut s: screens.Shown, ratio: f32) {
+    let .Some(view) = s.model.record else { return }
+    let .Some(player) = view.player else { return }
+    if player.status != .Ready { return }
+    let at = std.num.clamp<f32>(ratio, 0.0, 1.0)
+    s.sent.push(.PlayerSeek { ms: (at * player.duration_ms.to_f64().to_f32()).to_i32() })
+}
+
+/// The number the host writes for a position between 0 and 1 (Java `Float.toString`).
+pub fn progress_value(text: [u8]) -> Option<f32> {
+    try { .Some(std.num.parse_f64_bytes(text)?.to_f32()) } catch { std.Malformed { .. } => .None }
+}
+
+/// The view of the page on top, when the engine has sent it.
+pub fn record_shown_view(s: screens.Shown) -> Option<screens.RecordView> {
+    let top = s.nav.top()
+    if top.page != .Detail { return .None }
+    let .Some(view) = s.model.record else { return .None }
+    if view.name != top.name { return .None }
+    .Some(view.clone())
+}
+
+/// After every change of page or model: tells the engine which recording is open, leaves a recording that
+/// is gone, and forgets what a page left keeps [bug 6].
+pub fn record_sync(mut s: screens.Shown) {
+    let top = s.nav.top()
+    let open: Option<str> = if top.page == .Detail { .Some(top.name.clone()) } else { .None }
+    // The sheet of a recording stays open under the settings it pushed: only the player and the reads follow.
+    let held: Option<str> = .None
+    for e in s.nav.entries {
+        if e.page == .Detail { held = .Some(e.name.clone()) }
+    }
+    if held != s.record.shown {
+        s.record.shown = held.clone()
+        s.sent.push(.ShowRecording { name: held.clone() })
+    }
+    let visit: u64 = if open is .Some(_) { top.visit } else { 0u64 }
+    if visit != s.record.visit {
+        s.record.visit = visit
+        s.record.tab = .Synthesis
+        s.record.menu = false
+        s.record.confirm_cancel = false
+        s.record.speakers = false
+        s.record.drag = .None
+        s.record.takes_phone = false
+        s.record.document_height = 0.0
+    }
+    if s.model.record is .Some(view) && view.document is .Read { document } && document.markdown != s.record.shown_of {
+        s.record.shown_text = markdown_text(document.markdown)
+        s.record.shown_of = document.markdown.clone()
+    }
+    if open is .Some(name) && s.loaded && s.model.initialized && !s.model.rows_hold(name) {
+        if s.nav.pop(top.visit) { record_sync(mut s) }
+    }
+}
+
+priv fn Model.rows_hold(m: screens.Model, name: str) -> bool { m.recordings.any({ r => r.name == name }) }
+
+pub fn record_draw(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, at: screens.Entry) {
+    if record_shown_view(s) is .Some(view) { record_sheet(s, mut v, k, at, view) }
+    else { top_bar(mut v, k, "", .Back) { mut _v => } }
+}
+
+pub fn record_overlays(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let .Some(view) = record_shown_view(s) else { return }
+    if s.record.menu { record_menu(s, mut v, view) }
+    if s.record.confirm_cancel { cancel_dialog(mut v, k, view) }
+    if s.record.speakers { speakers_dialog(s, mut v, k, view) }
+}
+
+pub fn record_back(mut s: screens.Shown) -> bool {
+    if s.nav.top().page != .Detail { return false }
+    if s.record.menu { s.record.menu = false }
+    else if s.record.confirm_cancel { s.record.confirm_cancel = false }
+    else if s.record.speakers { s.record.speakers = false }
+    else { return false }
+    true
+}
+
+pub fn record_takes_back(s: screens.Shown) -> bool {
+    s.nav.top().page == .Detail && (s.record.menu || s.record.confirm_cancel || s.record.speakers)
+}

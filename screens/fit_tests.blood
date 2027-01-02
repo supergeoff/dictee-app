@@ -1,0 +1,50 @@
+/// Texts that fit never lose a letter, whatever the rounding of the widths around them.
+namespace screens
+
+/// The names of the one-line texts of a word broken in two, though it fits.
+priv fn torn(mut s: screens.Screen) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..s.surface.inner.window.slab.v.decl.len() {
+        let decl = s.surface.inner.window.slab.v.decl
+        if !(decl.kind[i] is .Text) { continue }
+        let at = decl.text_at[i].to_u64()
+        let said = std.text.from_utf8_slice(decl.bytes.view_of()[at..at + decl.text_len[i].to_u64()]) ?? ""
+        let font = decl.font[i]
+        let (room, high) = (s.surface.inner.window.slab.laid.target[i].w, s.surface.inner.window.slab.laid.target[i].h)
+        let whole = s.surface.inner.window.slab.v.measure_text(said, font)
+        if high > 1.8 * font.size_pt && !said.contains(" ") && !said.contains("\n") && room > whole - 0.05 { out.push("$said $room < $whole") }
+    }
+    out
+}
+
+test "no button, pill, tab or choice that fits loses a letter, from letters of 1 to 2" {
+    provide { ui.WindowHost } {
+        let all: Vec<str> = []
+        for step in 0..41u64 {
+            let scale = 1.0 + step.to_f64().to_f32() * 0.0251
+            for path in [["Journal"], ["Transcription"], ["Synthèse"]] {
+                let s = on_page(configured(), path)
+                enlarged(mut s, scale, 9_000_000_000u64)
+                for one in torn(mut s) { all.push("$scale $one") }
+            }
+            let others: Vec<screens.Screen> = []
+            others.push(opened(full()))
+            others.push(on_page(boxed(1i32), ["Boîtier"]))
+            others.push(on_page(drive_on(), ["Stockage et Google Drive"]))
+            others.push(open_sheet(sheet_model(), spoken()))
+            others.push(opened(sending([.Vtt])))
+            others.push(opened(screens.Model { deletion_request: .Some(plan(false)), ..full() }))
+            others.push(on_page(configured(), ["Synthèse", "Prompt et format"]))
+            others.push(tall(searching(screens.BoxSearch { phase: .Done })))
+            let menu_ = open_sheet(sheet_model(), spoken())
+            press(mut menu_, "Plus d'actions", 5_000_000_000u64)
+            others.push(move menu_)
+            for s in mut others {
+                enlarged(mut s, scale, 9_000_000_000u64)
+                for one in torn(mut s) { all.push("$scale $one") }
+            }
+        }
+        let _ = dbg(all.clone())
+        assert all.is_empty()
+    }
+}

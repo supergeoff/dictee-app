@@ -1,0 +1,46 @@
+namespace records
+
+priv fn rf_run(ready: bool, fails_with: Option<model.Why>, mut done: u64) fails { model.Failed } {
+    with_recovery_finalization(
+        { => ready },
+        { => done += 1 },
+        { =>
+            if fails_with is .Some(why) { fail model.Failed { why, message: "stop" } }
+        },
+    )?
+}
+
+test "reconciles after success, failure or cancellation, only when the condition holds" {
+    let done: u64 = 0
+    rf_run(true, .None, mut done)?
+    assert done == 1
+    assert (try rf_run(true, .Some(.Other), mut done)).is_err()
+    assert (try rf_run(true, .Some(.Cancelled), mut done)).is_err()
+    assert done == 3
+    rf_run(false, .None, mut done)?
+    assert done == 3
+}
+
+// The reconciliation waits, and the cancelled scope does not interrupt it.
+priv fn rf_cancelled(waited: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        token.cancel()
+        with_recovery_finalization<()>(
+            { => true },
+            { =>
+                let slept = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })
+                if slept.is_ok() { let _ = waited.fetch_add(1, std.sync.Ordering.SeqCst) }
+            },
+            { => },
+        )
+    }
+}
+
+test "the reconciliation of a cancelled task can still wait" {
+    provide { std.tasks.PoolTasks } {
+        let waited = std.sync.Atomic.new(0u64)
+        rf_cancelled(waited)
+        assert waited.load(std.sync.Ordering.SeqCst) == 1
+    }
+}

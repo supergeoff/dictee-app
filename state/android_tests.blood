@@ -1,0 +1,14 @@
+/// What Android reads differently from the desktop JVM.
+namespace state
+
+test "a host may not start with an underscore" {
+    assert is_valid_transcription_base_url("https://a_b/v1")
+    assert !is_valid_transcription_base_url("https://_a/v1")
+}
+test "the journal reads ASCII digits only" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        std.sys.Fs.make_dir_all("/j")?
+        std.sys.write_text("/j/journal-1970-01-01.txt", "\u{662}\u{660}:00:00 APP a\n")?
+        assert Journal.lines()?.is_empty()
+    }
+}

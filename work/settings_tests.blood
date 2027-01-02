@@ -1,0 +1,82 @@
+namespace work
+
+priv fn https_settings() -> model.TranscriptionSettings {
+    model.TranscriptionSettings { base_url: "https://example.invalid/v1" }
+}
+
+priv fn llm_settings() -> model.SynthesisSettings {
+    model.SynthesisSettings { base_url: "https://llm.invalid/v1", model: "m" }
+}
+
+test "a new key gets a new reference, an empty one keeps it, the state holds no secret" {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory } {
+        let repo = state.Repo.open()
+        defer repo.release()
+        let saving = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move saving)
+        save_transcription_settings(repo, saving, https_settings(), .Some("secret-one"))?
+        let first = state.DiskFake.stored().transcription_settings.credential_ref
+        assert first.is_some()
+        assert model.Keys.read(.Transcription, first ?? "")? == "secret-one"
+        save_transcription_settings(repo, saving, https_settings(), .Some(""))?
+        assert state.DiskFake.stored().transcription_settings.credential_ref == first
+        let bad = try save_transcription_settings(repo, saving, model.TranscriptionSettings { base_url: "https://user@example.invalid/v1" }, .None)
+        assert bad.is_err()
+        let long = try save_transcription_settings(repo, saving, model.TranscriptionSettings { glossary: "x".repeat(20_001) }, .None)
+        assert long.is_err()
+    }
+}
+
+test "the synthesis service keeps the prompt and the old key, the prompt must not be blank" {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory } {
+        let repo = state.Repo.open()
+        defer repo.release()
+        let saving = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move saving)
+        save_synthesis_prompt(repo, "Mine")?
+        save_synthesis_service(repo, saving, llm_settings(), .Some("k1"))?
+        let first = state.DiskFake.stored().synthesis_settings
+        assert first.prompt == "Mine" && first.credential_ref.is_some()
+        save_synthesis_service(repo, saving, llm_settings(), .None)?
+        assert state.DiskFake.stored().synthesis_settings.credential_ref == first.credential_ref
+        let blank = try save_synthesis_prompt(repo, "  ")
+        assert blank.is_err()
+        assert synthesis_test_key(repo, "typed")? == "typed"
+        assert synthesis_test_key(repo, "")? == "k1"
+    }
+}
+
+test "a synthesis save surely not published removes only the new key" {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory } {
+        let repo = state.Repo.open()
+        defer repo.release()
+        let saving = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move saving)
+        state.DiskFake.fail_with(.Some(model.Failed { why: .StateNotPublished, message: "no" }))
+        let done = try save_synthesis_service(repo, saving, llm_settings(), .Some("k1"))
+        match done {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.why == (model.Why.Synthesis { kind: .Credential }) }
+        }
+        assert state.DiskFake.stored().synthesis_settings.credential_ref.is_none()
+    }
+}
+
+test "a failed rotation drops the new key only when nothing was published, and no message holds the key" {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory } {
+        let repo = state.Repo.open()
+        defer repo.release()
+        let saving = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move saving)
+        save_synthesis_service(repo, saving, llm_settings(), .Some("old-secret"))?
+        for (why, kept) in [(model.Why.StateNotPublished, false), (model.Why.Other, true), (model.Why.Cancelled, true)] {
+            state.DiskFake.fail_with(.Some(model.Failed { why, message: "disk" }))
+            let done = try save_synthesis_service(repo, saving, llm_settings(), .Some("new-secret"))
+            if done is .Err(e) { assert !e.message.contains("secret") && !e.detail.contains("secret") } else { assert false }
+            state.DiskFake.fail_with(.None)
+            let new_ref = if kept { if why == .Other { "key-3" } else { "key-4" } } else { "key-2" }
+            assert (try model.Keys.read(.Synthesis, new_ref)).is_ok() == kept
+            assert synthesis_test_key(repo, "")? == "old-secret"
+        }
+    }
+}

@@ -1,0 +1,62 @@
+/// What stops a send between its dialog and its turn.
+namespace app
+
+test "a send whose folder changed is dropped in silence, one without an address is told" {
+    for (uri, account, said) in [("elsewhere", "someone@example.invalid", ""), ("folder", " ", "Adresse du compte Google indisponible, envoi annulé.")] {
+        provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        provide { state.Disk.Memory, model.Bell.Memory, model.Folder.Memory, model.Now.Walking, model.Ids.Memory, model.Keys.Memory, FlScript.Memory } {
+        provide { state.Journal.Live("/journal"), box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, net.Http.Memory } {
+        provide { work.Stt.Memory, work.Llm.Memory, work.Schedule.Memory, work.Told.Memory, app.Google.Memory, app.Scanner.Memory, app.Screenless.Memory } {
+            let local = fl_state()
+            local.drive_enabled = true
+            local.drive_account = .Some("someone@example.invalid")
+            local.drive_send_formats = [.Mp3]
+            let core = ck_core(local)
+            try { read_phone(core)? } catch { _ => { assert false } }
+            let asked = send(core, .None, false)
+            assert asked is .Some(_)
+            // Both hold the same file: only the rule stops the send.
+            model.FolderFake.put("elsewhere", "Call-$FL_NAME.mp3", ck_mp3())
+            let _ = core.repo.update({ mut s =>
+                s.phone_tree_uri = .Some(uri.clone())
+                s.drive_account = .Some(account.clone())
+            })
+            let flows = app.Flows.new(core, "/staged-7")
+            if asked is .Some(job) { fl_job(core, flows, job.clone()) }
+            assert core.repo.get().drive_receipts.is_empty()
+            assert (ck_live(core).message ?? "") == said
+            assert pr_log().is_empty()
+            assert core.live.with({ mut v => (v.works, v.live.sending) }) == (0, false)
+            flows.release()
+            core.release()
+        }
+        }
+        }
+        }
+    }
+}
+
+test "a send refused by a deletion is forgotten: the next press sends what it asks" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Folder.Memory, model.Now.Walking, model.Ids.Memory, model.Keys.Memory, FlScript.Memory } {
+    provide { state.Journal.Live("/journal"), box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, net.Http.Memory } {
+    provide { work.Stt.Memory, work.Llm.Memory, work.Schedule.Memory, work.Told.Memory, app.Google.Memory, app.Scanner.Memory, app.Screenless.Memory } {
+        let local = fl_state()
+        local.drive_enabled = true
+        local.drive_send_formats = [.Mp3]
+        let core = ck_core(local)
+        try { read_phone(core)? } catch { _ => { assert false } }
+        try {
+            core.deletion_guard.with_deletion([FL_NAME], { _ =>
+                assert send(core, .Some([FL_NAME]), false) is .None
+            })?
+        } catch { _ => { assert false } }
+        assert ck_live(core).message == .Some("Suppression en cours, envoi annulé.")
+        let asked = send(core, .None, false)
+        assert asked is .Some(.SendNow { request, .. }) && request.names is .None
+        core.release()
+    }
+    }
+    }
+    }
+}

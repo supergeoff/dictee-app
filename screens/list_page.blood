@@ -1,0 +1,197 @@
+/// The list of recordings: what it keeps, and what its controls do.
+namespace screens
+
+/// How long a snackbar stays (`SnackbarDuration.Short`).
+pub const NOTICE_NS: u64 = 4_000_000_000u64
+
+pub enum ListMsg {
+    Filter { filter: model.LocationFilter },
+    /// A long press: enters the selection with this line.
+    Start { name: str },
+    Toggle { name: str },
+    /// "Tout": the lines of the filter, added to the checked ones.
+    CheckAll { names: Vec<str> },
+    Close,
+    /// An action of the bar that closes the selection.
+    Done { msg: screens.Msg },
+    /// A box of the send dialog, with the formats it shows before the tap.
+    Format { kind: model.FileKind, shown: Vec<model.FileKind> },
+}
+
+pub struct ListModel {
+    /// Kept while the app runs.
+    pub filter: model.LocationFilter = .All
+    /// The checked recordings; empty outside the selection.
+    pub checked: Vec<str> = []
+    /// The choice of the send dialog, once touched.
+    pub formats: Option<Vec<model.FileKind>> = .None
+    priv request: Option<model.DriveSendRequest> = .None
+    priv confirmations: u64 = 0u64
+    /// Where the lines were scrolled when they were last drawn, and the height of the window: only what is
+    /// near is declared.
+    pub top: f32 = 0.0
+    pub height: f32 = 0.0
+    /// The texts of the lines that take more than one.
+    pub texts: Option<screens.ListTexts> = .None
+    /// The disc of pull to refresh.
+    pub pull: screens.Pull = screens.Pull {}
+    priv notice: Option<str> = .None
+    priv notice_since: Option<u64> = .None
+    priv notice_done: bool = false
+}
+
+pub fn list_update(mut s: screens.Shown, move msg: screens.ListMsg) {
+    match msg {
+        .Filter { filter } => s.list.filter = filter,
+        .Start { name } => if s.list.checked.is_empty() { s.list.checked.push(name.clone()) },
+        .Toggle { name } => {
+            if s.list.checked.contains(name) { s.list.checked = [n.clone() for n in s.list.checked if n != name] }
+            else { s.list.checked.push(name.clone()) }
+        }
+        .CheckAll { names } => for n in names {
+            if !s.list.checked.contains(n) { s.list.checked.push(n.clone()) }
+        },
+        .Close => s.list.checked.clear(),
+        .Done { msg: action } => {
+            // Only the sheet that confirms a deletion gives up its player.
+            if action is .ConfirmDeletion && s.nav.top().page == .Detail && s.model.deletion_request is .Some(plan) {
+                s.record.takes_phone = plan.targets.any({ t => t.phone })
+            }
+            s.list.checked.clear()
+            s.sent.push(action.clone())
+        }
+        .Format { kind, shown } => {
+            let kinds: [model.FileKind; 3] = [.Mp3, .Vtt, .Md]
+            s.list.formats = .Some([k for k in kinds if shown.contains(k) != (k == kind)])
+        }
+    }
+}
+
+/// Forgets what the new model no longer holds.
+pub fn list_shown(mut s: screens.Shown) {
+    let names = s.model.rows
+    let kept: Vec<str> = [n.clone() for n in s.list.checked if names.any({ r => r.name == n })]
+    s.list.checked = move kept
+    if s.model.send_confirmations != s.list.confirmations {
+        s.list.confirmations = s.model.send_confirmations
+        s.list.checked.clear()
+    }
+    if s.model.local.device_address is .None { s.list.checked.clear() }
+    if s.model.drive_send_request != s.list.request {
+        s.list.request = s.model.drive_send_request.clone()
+        s.list.formats = .None
+    }
+    if s.model.notice != s.list.notice {
+        s.list.notice = s.model.notice.clone()
+        s.list.notice_since = .None
+        s.list.notice_done = false
+    }
+}
+
+fn on_list(s: screens.Shown) -> bool {
+    s.nav.top().page == .Home && s.model.initialized && s.model.local.device_address is .Some(_)
+}
+
+/// The list and the recording show the notice, then let the engine forget it.
+priv fn notice_runs(s: screens.Shown) -> bool {
+    s.model.notice is .Some(_) && !s.list.notice_done && (on_list(s) || s.nav.top().page == .Detail)
+}
+
+/// The clock of the snackbar; returns whether it just ended.
+pub fn list_tick(mut s: screens.Shown) -> bool {
+    if !notice_runs(s) {
+        s.list.notice_since = .None
+        return false
+    }
+    let .Some(since) = s.list.notice_since else {
+        s.list.notice_since = .Some(s.now_ns)
+        return false
+    }
+    if s.now_ns < since + NOTICE_NS { return false }
+    notice_over(mut s)
+    true
+}
+
+/// The message has had its time, or a screen reader dismissed it.
+fn notice_over(mut s: screens.Shown) {
+    if !notice_runs(s) { return }
+    s.list.notice_done = true
+    s.sent.push(.NoticeShown)
+}
+
+pub fn list_animating(s: screens.Shown) -> bool {
+    notice_runs(s)
+}
+
+pub fn list_draw(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, at: screens.Entry) {
+    recordings_page(s, mut v, k, at)
+}
+
+priv fn deletion_shown(s: screens.Shown) -> bool {
+    s.model.deletion_request is .Some(_) && (s.nav.top().page == .Home || s.nav.top().page == .Detail)
+}
+
+/// Dialogs, sheets and menus of this page, over everything.
+pub fn list_overlays(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    if deletion_shown(s) { deletion_dialog(s, mut v, k) }
+    drive_send_dialog(s, mut v, k)
+    associate_sheet(s, mut v, k)
+}
+
+/// Takes the back for its own layer, such as a selection.
+pub fn list_back(mut s: screens.Shown) -> bool {
+    if s.model.search is .Some(_) {
+        s.sent.push(.CancelSearch)
+    } else if s.model.drive_send_request is .Some(_) {
+        s.sent.push(.CancelDriveSend)
+    } else if deletion_shown(s) {
+        // The dialog holds while the deletion runs.
+        if !s.model.deleting { s.sent.push(.CancelDeletion) }
+    } else if on_list(s) && !s.list.checked.is_empty() {
+        s.list.checked.clear()
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn list_dialog_open(s: screens.Shown) -> bool {
+    s.model.drive_send_request is .Some(_) || deletion_shown(s)
+}
+
+pub fn list_takes_back(s: screens.Shown) -> bool {
+    s.model.search is .Some(_) || list_dialog_open(s)
+        || (on_list(s) && !s.list.checked.is_empty())
+}
+
+/// Whether the lines slid too far from those declared.
+priv fn lines_moved(mut s: screens.Shown, w: ui.Scene<screens.Act>, width: f32, height: f32) -> bool {
+    let resized = s.list.height != height
+    s.list.height = height
+    if s.model.search is .Some(_) || s.model.drive_send_request is .Some(_) || deletion_shown(s) { return resized }
+    for part in [0.5f32, 0.65f32, 0.8f32, 0.35f32] {
+        let .Some(range) = w.scroll_range(width / 2.0, height * part) else { continue }
+        let top = w.scroll_of(ui.Id { bits: range.key })
+        if !resized && std.f32.abs(top - s.list.top) <= height / 2.0 { return false }
+        s.list.top = top
+        return true
+    }
+    resized
+}
+
+/// Keeps what only the laid out frame tells. Returns whether to draw again.
+pub fn list_laid(mut s: screens.Shown, mut w: ui.Scene<screens.Act>, width: f32, height: f32) -> bool {
+    if !on_list(s) { return false }
+    let grown = list_texts_laid(mut s, mut w.slab.v, width)
+    let moved = lines_moved(mut s, w, width, height) || grown
+    moved
+}
+
+/// Whether a pull started at `(x, y)` is on the list and finds it at its top.
+pub fn list_at_top(s: screens.Shown, w: ui.Scene<screens.Act>, x: f32, y: f32) -> bool {
+    if !on_list(s) || s.model.search is .Some(_) || s.model.drive_send_request is .Some(_) || deletion_shown(s) {
+        return false
+    }
+    let .Some(range) = w.scroll_range(x, y) else { return false }
+    w.scroll_of(ui.Id { bits: range.key }) <= 0.0
+}

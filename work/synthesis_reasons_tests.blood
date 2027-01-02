@@ -1,0 +1,53 @@
+namespace work
+
+test "the private synthesis says which access failed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/plain", "x")?
+        let blocked = try stage_synthesis("/plain/sub", "one", std.bytes.of_str("md"))
+        if blocked is .Err(e) { assert e.message == "Stockage privé inaccessible" } else { assert false }
+        std.sys.Fs.make_dir_all("/s/synthesis-one.md/inside")?
+        let unreadable = try staged_synthesis_sha256("/s", "one")
+        if unreadable is .Err(e) { assert e.message == "Synthèse privée inaccessible" } else { assert false }
+        let stuck = try discard_synthesis("/s", "one")
+        if stuck is .Err(e) { assert e.message == "Suppression de la synthèse privée impossible" } else { assert false }
+        std.sys.Fs.make_dir_all("/t/synthesis-two.9.tmp/inside")?
+        let kept = try discard_synthesis("/t", "two")
+        if kept is .Err(e) { assert e.message == "Suppression de la synthèse privée temporaire impossible" } else { assert false }
+    }
+}
+
+test "a VTT without names, and a VTT that cannot be read again, say so" {
+    provide { model.Folder.Memory } {
+        assert voices(std.bytes.of_str(QUEUE_VTT.replace("<v SPEAKER_00>", "")))? == "Non disponible"
+        model.FolderFake.put("f", "a.vtt", std.bytes.of_str("x"))
+        model.FolderFake.fail_next("open", model.Failed { why: .Other, message: "panne" })
+        let task = model.TranscriptionTask {
+            local_id: "l", recording_name: "n", mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "f", mp3_sha256: "h",
+            server_address: "u", encrypted_key_ref: "k", language: "fr", model: "m", phase: .Saving,
+        }
+        let read = try already_saved(task, std.bytes.of_str("x"))
+        if read is .Err(e) {
+            assert e.message == "Le VTT ou le dossier est inaccessible. Vérifie le dossier avant de relancer."
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a synthesis saved without its context is suspended with these words" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let (c, id) = at_synthesis("/tmp/blood-work-reasons")?
+        defer c.release()
+        put_work(c, { mut w =>
+            w.phase = .SavePending
+            w.context = .None
+        })?
+        let task = required_task(c, id)?
+        assert save_synthesis(c, task)? == .Suspended
+        assert reason() == .Some("Contexte de synthèse absent.")
+    }
+    }
+    }
+}

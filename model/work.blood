@@ -1,0 +1,47 @@
+/// Results of recovery and deletion.
+namespace model
+
+@derive(std.Json, Eq)
+pub enum RecoveryResult {
+    Ok { name: str, file_name: str, size: i64 }
+    Failed { name: str, reason: str, stops_queue: bool }
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum DeletionMode { Everywhere, FreeSpace }
+
+/// What to delete for one recording. `drive_files` is empty when Drive is not aimed at.
+@derive(std.Json, Eq)
+pub struct DeletionTarget {
+    pub name: str
+    pub box: bool
+    pub phone: bool
+    pub drive_files: Vec<DriveFile>
+}
+
+@derive(std.Json, Eq)
+pub struct UnifiedDeletionPlan {
+    pub mode: DeletionMode
+    pub targets: Vec<DeletionTarget>
+    pub blocked_names: Vec<str>
+    pub drive_skipped: bool
+    pub box_address: Option<str>
+    pub folder_uri: Option<str>
+    pub drive_unreadable: bool = false
+    pub phone_unreadable: bool = false
+    pub labels: Map<str, str> = Map.new()
+    pub mp3_lost_names: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct PhoneDeletionPlan {
+    pub folder_uri: str
+    pub recordings: Vec<Recording>
+    pub blocked_names: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct PhoneDeletionResult {
+    pub deleted: Vec<str>
+    pub failures: Map<str, str>
+}

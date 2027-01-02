@@ -1,0 +1,208 @@
+/// Requests of processing, asked for or automatic.
+namespace work
+
+priv fn active_names(tasks: [model.TranscriptionTask]) -> Vec<str> {
+    [t.recording_name.clone() for t in tasks if !t.phase.is_terminal()]
+}
+
+priv fn ids_of(tasks: [model.TranscriptionTask]) -> Vec<str> { [t.local_id.clone() for t in tasks] }
+
+/// Creates the tasks of a request. `resume` also wakes the suspended transcription of its one recording.
+pub fn Coordinator.start(c: Coordinator, names: Option<Vec<str>>, request: model.RequestedWork, resume: bool) -> Vec<str>
+needs { QueueEnv } fails { model.Failed } {
+    let single = if names is .Some(n) { n.len() == 1 } else { false }
+    if resume && !(request == .Missing && single) { fail model.Failed { why: .Other, message: "La reprise ne concerne qu'un enregistrement manquant" } }
+    let source: model.Source = if request == .RedoMd { .Llm } else { .Stt }
+    let ids: Vec<str> = []
+    if resume && names is .Some(n) { ids = resume_suspended(c, n)? }
+    let created = c.safety.with_transfer_lock_watched(
+        LOCK_WAIT_LOG_MS,
+        { => model.Log.add(source, "en attente d'un transfert en cours") },
+        { => start_locked(c, names, request, source)? },
+    )?
+    for id in created { ids.push(id.clone()) }
+    ids
+}
+
+/// The queue lock, with a line when it was long to get.
+priv fn wait_queue(c: Coordinator, source: model.Source) needs { model.Now, model.Log } fails { model.Failed } {
+    let started = model.Now.ms()
+    if !try_permit(c.queue) {
+        wait_permit(c.queue)?
+        if model.Now.ms() - started > LOCK_WAIT_LOG_MS { model.Log.add(source, "en attente d'une transcription en cours") }
+    }
+}
+
+priv fn start_locked(c: Coordinator, names: Option<Vec<str>>, request: model.RequestedWork, source: model.Source) -> Vec<str>
+needs { QueueEnv } fails { model.Failed } {
+    let active: Vec<str> = []
+    {
+        wait_queue(c, source)?
+        defer free_permit(c.queue)
+        active = active_names(c.repo.get().transcription_tasks)
+    }
+    let local = c.repo.get()
+    let .Some(folder) = local.phone_tree_uri else { fail model.Failed { why: .Phone, message: PHONE_FOLDER_LOST } }
+    let prepared = prepare_tasks(folder, local.transcription_settings, local.errors, names, local.synthesis_settings, request, active)?
+    let fresh: Vec<model.TranscriptionTask> = [t.clone() for t in prepared if !active.contains(t.recording_name)]
+    fresh.sort_by({ a, b => std.text.cmp(a.recording_name, b.recording_name) })
+    alive()?
+    commit_prepared(c, fresh)?
+}
+
+priv fn commit_prepared(c: Coordinator, tasks: Vec<model.TranscriptionTask>) -> Vec<str> needs { QueueEnv } fails { model.Failed } {
+    wait_queue(c, .Stt)?
+    defer free_permit(c.queue)
+    let running: Vec<model.TranscriptionTask> = [t.clone() for t in c.repo.get().transcription_tasks if !t.phase.is_terminal()]
+    let taken = active_names(running)
+    let kept: Vec<model.TranscriptionTask> = [t.clone() for t in tasks if !taken.contains(t.recording_name)]
+    for t in kept { Schedule.enqueue(t.local_id)? }
+    if !kept.is_empty() {
+        let _ = c.repo.update_durably({ mut s => for t in kept { s.transcription_tasks.push(t.clone()) } })?
+        let ranked = running
+        for t in kept { ranked.push(t.clone()) }
+        ranked.sort_by({ a, b => records.queue_order(a, b) })
+        for t in kept {
+            let rank: u64 = 0
+            for i in 0..ranked.len() {
+                if ranked[i].local_id == t.local_id {
+                    rank = i + 1
+                    break
+                }
+            }
+            note(source_of(t), t, "tâche créée, ${rank}e dans la file")
+        }
+        Told.launch()
+    }
+    ids_of(kept)
+}
+
+priv fn resumable(task: model.TranscriptionTask) -> bool {
+    task.suspended && task.phase is .Pending | .Tracking | .Saving
+}
+
+priv fn resume_suspended(c: Coordinator, names: [str]) -> Vec<str> needs { QueueEnv } fails { model.Failed } {
+    wait_permit(c.queue)?
+    defer free_permit(c.queue)
+    let tasks: Vec<model.TranscriptionTask> = [
+        t.clone() for t in c.repo.get().transcription_tasks
+        if resumable(t) && !records.is_local_transcription_abandon(t) && names.any({ n => n == t.recording_name })
+    ]
+    if tasks.is_empty() { return [] }
+    for t in tasks { Schedule.enqueue(t.local_id)? }
+    let ids = ids_of(tasks)
+    let _ = c.repo.update_durably({ mut s =>
+        for t in mut s.transcription_tasks {
+            if ids.contains(t.local_id) && resumable(t) {
+                t.suspended = false
+                t.suspension_reason = .None
+                t.submit_attempts = 0
+                t.next_attempt_at_millis = .None
+            }
+        }
+    })?
+    Told.launch()
+    ids
+}
+
+/// Consumes the intention in the write that adds its task, before scheduling it.
+pub fn Coordinator.start_automatic(c: Coordinator, request_id: str) -> Vec<str> needs { QueueEnv } fails { model.Failed } {
+    c.safety.with_transfer_lock({ => start_automatic_locked(c, request_id)? })?
+}
+
+priv fn pending_request(s: model.LocalState, id: str) -> Option<model.AutomaticProcessingRequest> {
+    for r in s.automatic_processing_requests {
+        if r.id == id && r.phase != .Recovering { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn set_waiting(mut s: model.LocalState, id: str, reason: str) {
+    for r in mut s.automatic_processing_requests {
+        if r.id != id || r.phase == .Recovering { continue }
+        r.phase = .WaitingSettings
+        r.reason = .Some(reason.clone())
+    }
+}
+
+priv fn mark_waiting(c: Coordinator, id: str, reason: str) needs { state.Disk, model.Bell } fails { model.Failed } {
+    let _ = c.repo.update_durably({ mut s => set_waiting(mut s, id, reason) })?
+}
+
+priv fn duplicates(s: model.LocalState, request: model.AutomaticProcessingRequest) -> bool {
+    s.transcription_tasks.any({ t =>
+        t.local_id == request.id
+            || !t.phase.is_terminal() && t.folder_uri == request.folder_uri && t.recording_name == request.recording_name
+    })
+}
+
+priv struct Commit {
+    ids: Vec<str> = []
+    retry: bool = false
+}
+
+priv fn start_automatic_locked(c: Coordinator, request_id: str) -> Vec<str> needs { QueueEnv } fails { model.Failed } {
+    let local = c.repo.get()
+    let .Some(request) = pending_request(local, request_id) else { return [] }
+    if local.phone_tree_uri != .Some(request.folder_uri.clone()) {
+        mark_waiting(c, request_id, FOLDER_CHANGED)?
+        return []
+    }
+    let skip = duplicates(local, request)
+    loop {
+        let prepared: Option<AutomaticPreparation> = .None
+        if !skip {
+            let now = c.repo.get()
+            let attempt = try prepare_automatic(request.folder_uri, now.transcription_settings, now.errors,
+                request.recording_name, now.synthesis_settings)
+            match attempt {
+                .Ok(found) => { prepared = .Some(found) }
+                .Err(e) => {
+                    if e.why != .Address && e.why != .Key { fail e }
+                    mark_waiting(c, request_id, e.message)?
+                    return []
+                }
+            }
+            alive()?
+        }
+        let done = commit_automatic(c, request_id, prepared)?
+        if !done.retry { return done.ids }
+        skip = false
+    }
+}
+
+priv fn commit_automatic(c: Coordinator, request_id: str, prepared: Option<AutomaticPreparation>) -> Commit
+needs { QueueEnv } fails { model.Failed } {
+    wait_permit(c.queue)?
+    defer free_permit(c.queue)
+    let added: Option<str> = .None
+    let retry = false
+    let _ = c.repo.update_durably({ mut s =>
+        if pending_request(s, request_id) is .Some(pending) {
+            if s.phone_tree_uri != .Some(pending.folder_uri.clone()) {
+                set_waiting(mut s, request_id, FOLDER_CHANGED)
+            } else {
+                let duplicate = duplicates(s, pending)
+                let excluded = if prepared is .Some(.Excluded { .. }) { true } else { false }
+                if !duplicate && prepared.is_none() {
+                    retry = true
+                } else if duplicate || !excluded {
+                    if !duplicate && prepared is .Some(.Prepared { task }) {
+                        let mine = task.clone()
+                        mine.local_id = request_id.clone()
+                        added = .Some(mine.local_id.clone())
+                        s.transcription_tasks.push(mine)
+                    }
+                    s.automatic_processing_requests = [r.clone() for r in s.automatic_processing_requests if r.id != request_id]
+                }
+            }
+        }
+    })?
+    if added is .Some(id) {
+        Schedule.enqueue(id)?
+        Told.launch()
+    }
+    let ids: Vec<str> = []
+    if added is .Some(id) { ids.push(id) }
+    Commit { ids, retry }
+}
