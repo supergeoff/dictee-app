@@ -165,6 +165,15 @@ test "release tests, builds, checks and leaves the APK and its notes" {
     }
 }
 
+test "the notes of 0.15.0 say what it changes" {
+    provide { std.sys.Host } {
+        let o = played([], given(), "", "", "0.15.0")
+        assert o.status == 0
+        assert o.notes.contains("${colons(SHA)}.\n\n- Les écrans sont dessinés avec le design system Stack UI")
+        assert o.notes.contains("Blood 0.0.30.")
+    }
+}
+
 /// The publication belongs to the workflow: neither a tag, nor the remote, nor `gh`.
 test "release neither tags, pushes nor asks the remote" {
     provide { std.sys.Host } {
@@ -264,7 +273,7 @@ test "Dependabot proposes the updates of the actions every week" {
 test "versions of build-tools and fingerprints read as the script did" {
     assert newer("35.0.0", "34.0.9") && !newer("9.0.0", "10.0.0")
     assert colons("0a1b") == "0A:1B"
-    assert is_version("0.14.0") && !is_version("1.2.x")
+    assert is_version("0.15.0") && !is_version("1.2.x")
 }
 
 test "a build that leaves no APK says which and publishes nothing" {

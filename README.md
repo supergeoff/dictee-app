@@ -10,7 +10,7 @@ L'application réunit les enregistrements du boîtier, du téléphone et de Driv
 
 ## État
 
-La version actuelle est la 0.14.0. La récupération par Bluetooth, le stockage dans un dossier du téléphone, l'envoi vers Google Drive, l'écoute, le journal, la transcription en VTT et la synthèse en MD sont disponibles. [docs/specification.md](docs/specification.md) décrit le produit.
+La version actuelle est la 0.15.0. La récupération par Bluetooth, le stockage dans un dossier du téléphone, l'envoi vers Google Drive, l'écoute, le journal, la transcription en VTT et la synthèse en MD sont disponibles. [docs/specification.md](docs/specification.md) décrit le produit.
 
 ## Matériel
 

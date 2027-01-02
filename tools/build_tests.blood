@@ -9,7 +9,7 @@ test "the manifest of the APK" {
     provide { std.sys.Host } {
         let manifest = read("Test", "app/AndroidManifest.xml")?
         assert has(manifest, [
-            "package=\"top.supergeoff.dictee\"", "android:versionCode=\"29\"", "android:versionName=\"0.14.0\"",
+            "package=\"top.supergeoff.dictee\"", "android:versionCode=\"30\"", "android:versionName=\"0.15.0\"",
             "android:name=\"android.hardware.bluetooth_le\" android:required=\"true\"",
             "BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\"", "allowBackup=\"false\"", "@string/app_name",
             "@mipmap/ic_launcher", "Theme.DeviceDefault.Light.NoActionBar", "connectedDevice|dataSync",
