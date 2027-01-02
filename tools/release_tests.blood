@@ -190,7 +190,7 @@ test "the workflow publishes at a v* tag only, what release left" {
         assert flow.contains("if: github.ref_type == 'tag'\n        env:\n          GH_TOKEN:")
         // Blood comes from one release, checked against a fingerprint written here.
         assert flow.contains("releases/download/v0.0.28/") && flow.contains("6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b")
-        assert flow.contains("sha256sum -c") && !flow.contains("HEAD") && !flow.contains("latest/download") && !flow.contains("gradlew")
+        assert flow.contains("sha256sum -c") && !flow.contains("HEAD") && !flow.contains("latest/download")
     }
 }
 
@@ -230,7 +230,7 @@ test "without the certificate of a signer, the message shows what apksigner said
 }
 
 /// Dependabot moves the fingerprints: the test asks for one, not for a given one.
-test "the actions of the release are pinned by commit, and Gradle caches nothing" {
+test "the actions of the release are pinned by commit, and nothing is cached" {
     provide { std.sys.Host } {
         let flow = read("Test", ".github/workflows/release.yml")?
         let seen: u64 = 0

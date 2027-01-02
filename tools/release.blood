@@ -93,7 +93,7 @@ pub fn newer(a: str, b: str) -> bool {
 /// `apksigner` of the highest build-tools that is not a preview.
 priv fn find_apksigner() -> str needs { Machine } fails { Refused } {
     let sdk = named_sdk()
-    if sdk.is_empty() { fail Refused { message: "SDK Android introuvable : définissez ANDROID_HOME ou sdk.dir dans local.properties." } }
+    if sdk.is_empty() { fail Refused { message: "SDK Android introuvable : définissez ANDROID_HOME." } }
     let listed = quiet("ls", ["-1", "$sdk/build-tools"])?
     if !ok(listed) { fail Refused { message: "Le dossier $sdk/build-tools n'existe pas." } }
     let best = ""
