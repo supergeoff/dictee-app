@@ -8,8 +8,6 @@ extern service Page {
     fn open(snapshot: [u8]) -> u64 = "blood_android_open"
     fn close(handle: u64) -> bool = "blood_android_close"
     fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32 = "blood_android_event"
-    /// Not zero when the last export of this thread trapped, which only returns to its caller.
-    fn trapped() -> u32 = "blood_last_trap_code"
 }
 
 @export("Java_org_bloodlang_ui_BloodView_open")
@@ -48,9 +46,9 @@ pub fn view_event(env: u64, _class: u64, token: i64, kind: i32, mods: i32, a: i3
             if kind == 265 && a == app.VIEW_HELLO && token != 1 {
                 let bytes = droid.Java.bytes(droid.Obj.from_raw(text))
                 let whole = false
-                provide { Page } {
+                provide { Page, Trap } {
                     let _ = Page.event(token.to_u64(), kind.to_u32(), 0u32, a, b, 0u64, false, bytes.view_of())
-                    whole = Page.trapped() == 0u32
+                    whole = Trap.code() == 0u32
                 }
                 if whole { put_property("robo.hellos", "${hellos_read()?}+")? }
             }

@@ -1,43 +1,7 @@
-/// The whole application over Robolectric: its engine, activity, service and file sharing.
+/// The journal shared as a file, and the state that the Bundle of the activity carries.
 namespace robo
 
 priv const RESOLVER: str = "android/content/ContentResolver"
-
-@export("Java_top_supergeoff_dictee_RoboLife_activityShows")
-pub fn life_activity_shows(env: u64, _this: u64) {
-    provide { std.Unsafe } { provide { jni.JniCall } {
-        let engine = droid.static_long(env, "engine")
-        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
-            let (_, activity) = component("Activity", "MainActivity", "setup")?
-            assert app.number_of(engine, activity) == 1
-            assert !app.shown(engine).dark
-            passed("RoboLife.activityShows")?
-        } catch { e => droid.died(e) } }
-    } }
-}
-
-@export("Java_top_supergeoff_dictee_RoboLife_serviceStartsAndStops")
-pub fn life_service(env: u64, _this: u64) {
-    provide { std.Unsafe } { provide { jni.JniCall } {
-        let engine = droid.static_long(env, "engine")
-        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
-            let (controller, service) = component("Service", "WorkService", "create")?
-            let channel = droid.obj(droid.system_service("notification")?,
-                "android/app/NotificationManager.getNotificationChannel(Ljava/lang/String;)Landroid/app/NotificationChannel;", [.Text { s: "work" }])?
-            // IMPORTANCE_LOW.
-            assert droid.int(channel, "android/app/NotificationChannel.getImportance()I", [])? == 2
-            // START_NOT_STICKY.
-            assert droid.int(service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I",
-                [.Obj { o: droid.NULL }, .Int { v: 0 }, .Int { v: 1 }])? == 2
-            let seen = droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Service;)Lorg/robolectric/shadows/ShadowService;",
-                [.Obj { o: service }])?.as_obj()
-            // Nothing is left to do: the engine stops it.
-            until("arrêt") { => try { droid.bool(seen, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])? } catch { e => droid.died(e) } }
-            let _ = droid.obj(controller, "org/robolectric/android/controller/ServiceController.destroy()Lorg/robolectric/android/controller/ServiceController;", [])?
-            passed("RoboLife.serviceStartsAndStops")?
-        } catch { e => droid.died(e) } }
-    } }
-}
 
 @export("Java_top_supergeoff_dictee_RoboLife_journalIsShared")
 pub fn life_share(env: u64, _this: u64) {

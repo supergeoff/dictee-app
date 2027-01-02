@@ -61,9 +61,11 @@ Le parcours d'émulateur, `blood run tools.main -- emulator <apk>`, attend un é
 
 ## Tests
 
-- Pendant le développement : `blood test <paquet>` sur ce qui change, puis `blood test --skip-tag verify`.
-- Avant la production : le tag `v*` rejoue une seule fois les tests rapides.
+- Pendant le développement : `blood test <paquet>` sur ce qui change, puis `blood test --skip-tag verify` et `blood run tools.main -- robolectric`.
+- Avant la production : le tag `v*` rejoue une seule fois les tests rapides et les tests Robolectric.
 - Sur une pull request, seul le contrôle de sécurité `securite` tourne. Aucun test n'y est rejoué, ni ailleurs.
+
+Les tests Robolectric couvrent, au-dessus d'un Android simulé, ce que seul Android peut casser : l'activité et sa recréation, le service, le Bluetooth, les notifications, les permissions, le Keystore, le retour, TalkBack, les réglages d'une version précédente et le son. `blood run tools.main -- robolectric` les lance, et `blood run tools.main -- robolectric <module>` ne joue que les fichiers de `robo/` dont le nom commence ainsi. Ils sont rejoués au tag `v*`, et un échec empêche la publication.
 
 `--skip-tag verify` laisse de côté les tests qui explorent ou rejouent les modèles `pkg/verify`, que `blood test --tag verify` lance.
 
