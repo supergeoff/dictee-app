@@ -77,14 +77,14 @@ fn sample_rows(mut v: ui.View<screens.Act>, k: screens.Kit) {
         pull_disc(mut v, k, "r", 1.0, true)
     }
     row_of(mut v, "icons") { mut v =>
-        let all: [screens.Icon; 23] = [.Add, .Back, .Call, .Check, .Chevron, .Close, .Cloud, .Copy, .Download, .File, .Folder,
-            .Info, .Mic, .More, .Note, .Open, .Pause, .Play, .Recorder, .Search, .Settings, .Trash, .Upload]
+        let all: [screens.Icon; 22] = [.Add, .Back, .Call, .Check, .Chevron, .Close, .Cloud, .Copy, .Download, .File, .Folder,
+            .Mic, .More, .Note, .Open, .Pause, .Play, .Recorder, .Search, .Settings, .Trash, .Upload]
         v.col("grid", ui.Box { gap: 6.0 }) { mut v =>
             for line in 0..2u64 {
                 v.row_ix(line, ui.Box { gap: 6.0 }) { mut v =>
                     for i in 0..12u64 {
                         let at = line * 12u64 + i
-                        if at < 23u64 {
+                        if at < 22u64 {
                             v.col_ix(i, ui.Box { w: .Hug }) { mut v => icon(mut v, "i", all[at], 24.0, k.stack.palette.foreground) }
                         }
                     }
