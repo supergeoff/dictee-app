@@ -1,0 +1,123 @@
+/// What to write on Drive.
+namespace records
+
+/// Recordings the dialog would send, and the missing documents among the candidates.
+pub fn dialog_summary(
+    recordings: [model.Recording],
+    drive: Option<model.DriveListing>,
+    local: model.LocalState,
+    hashes: Map<str, str>,
+    request: model.DriveSendRequest,
+    formats: [model.FileKind],
+) -> model.DriveSendSummary {
+    let eligible = send_candidates(recordings, drive, local, formats, hashes)
+    let all: [model.FileKind; 3] = [.Mp3, .Vtt, .Md]
+    let warnings = send_candidates(recordings, drive, local, all, hashes)
+    let summary = send_summary(within(warnings, request.names), formats)
+    summary.sendable = within(eligible, request.names)
+    summary
+}
+
+priv fn within(list: [model.Recording], names: Option<Vec<str>>) -> Vec<model.Recording> {
+    let .Some(wanted) = names else { return list.to_vec() }
+    [r.clone() for r in list if wanted.contains(r.name)]
+}
+
+pub fn confirmed_sendable(
+    recordings: [model.Recording],
+    drive: Option<model.DriveListing>,
+    local: model.LocalState,
+    hashes: Map<str, str>,
+    request: model.DriveSendRequest,
+    formats: [model.FileKind],
+    displayed: [str],
+) -> Vec<model.Recording> {
+    within(dialog_summary(recordings, drive, local, hashes, request, formats).sendable, .Some(displayed.to_vec()))
+}
+
+pub fn send_summary(recordings: [model.Recording], formats: [model.FileKind]) -> model.DriveSendSummary {
+    let sendable: Vec<model.Recording> = []
+    let missing_vtt: i32 = 0
+    let missing_md: i32 = 0
+    for r in recordings {
+        if formats.any({ k => r.phone_files.has(k) }) { sendable.push(r.clone()) }
+        if formats.any({ k => k == .Vtt }) && r.phone_files.vtt.is_none() { missing_vtt += 1 }
+        if formats.any({ k => k == .Md }) && r.phone_files.md.is_none() { missing_md += 1 }
+    }
+    model.DriveSendSummary { sendable, missing_vtt, missing_md }
+}
+
+/// Every enabled format is already on Drive, as proven for this destination.
+pub fn is_drive_complete(
+    recording: model.Recording,
+    formats: [model.FileKind],
+    destination: model.DriveDestination,
+    remote: [model.DriveFile],
+    hashes: Map<str, str>,
+    receipts: [model.DriveReceipt],
+) -> bool {
+    if formats.is_empty() { return false }
+    for kind in formats {
+        let complete = if kind == .Mp3 {
+            let name = record_file_name(recording.r#type, recording.name, kind)
+            drive_action(name, kind, .None, destination, remote, receipts) == .Skip
+        } else if recording.phone_files.get(kind) is .Some(file) {
+            if hashes.get_cloned(file.file_name) is .Some(sha) {
+                drive_action(file.file_name, kind, .Some(sha.clone()), destination, remote, receipts) == .Skip
+            } else {
+                false
+            }
+        } else {
+            has_confirmed_copy(recording.name, kind, destination, remote, receipts)
+        }
+        if !complete { return false }
+    }
+    true
+}
+
+/// Exactly one remote file of this recording and kind, with a receipt for this destination.
+pub fn has_confirmed_copy(
+    recording_name: str,
+    kind: model.FileKind,
+    destination: model.DriveDestination,
+    remote: [model.DriveFile],
+    receipts: [model.DriveReceipt],
+) -> bool {
+    let current: Vec<model.DriveFile> = []
+    for entry in remote {
+        let same = if parse_file_name(entry.name) is .Some(p) {
+            p.name == recording_name && p.kind == kind
+        } else {
+            false
+        }
+        if same || kind == .Mp3 && legacy_mp3(entry.name) is .Some(n) && n == recording_name { current.push(entry.clone()) }
+    }
+    if current.len() != 1 { return false }
+    receipts.any({ p =>
+        p.destination == destination && p.file_name == current[0].name && p.drive_file_id == current[0].id && !model.is_blank(p.sha256)
+    })
+}
+
+/// An MP3 is never replaced; a document is skipped only when a receipt proves this content.
+pub fn drive_action(
+    file_name: str,
+    kind: model.FileKind,
+    sha256: Option<str>,
+    destination: model.DriveDestination,
+    remote: [model.DriveFile],
+    receipts: [model.DriveReceipt],
+) -> model.DriveWriteAction {
+    let names: Vec<str> = [file_name.clone()]
+    if kind == .Mp3 && parse_file_name(file_name) is .Some(p) && p.kind == .Mp3 {
+        names = ["${p.name}.mp3", record_file_name(.Note, p.name, .Mp3), record_file_name(.Call, p.name, .Mp3)]
+    }
+    let matching: Vec<model.DriveFile> = [e.clone() for e in remote if names.contains(e.name)]
+    if matching.len() > 1 { return .Conflict }
+    if matching.is_empty() { return .Create }
+    if kind == .Mp3 { return .Skip }
+    let .Some(sha) = sha256 else { return .Update }
+    let current = receipts.any({ p =>
+        p.destination == destination && p.file_name == file_name && p.drive_file_id == matching[0].id && p.sha256 == sha
+    })
+    if current { .Skip } else { .Update }
+}

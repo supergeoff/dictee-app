@@ -1,0 +1,131 @@
+/// The announced length and the redirects.
+namespace net
+
+priv fn sent_file(content: str, length: i64) -> (Result<Response, Trouble>, str) 
+needs { Http, model.FolderFake, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    model.FolderFake.put("f", "a", std.bytes.of_str(content).view_of())
+    let source = Source.File { folder: "f", name: "a", prefix: [], suffix: [], length: .Some(length) }
+    let (result, seen, _) = run(local("PUT"), source, [piece(ok("got"))])?
+    (result, seen.clone())
+}
+
+test "a file longer or shorter than announced fails without a whole body on the wire" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let (longer, nothing) = sent_file("0123456789", 4)?
+            assert body_of(longer) == "trouble: NoResponse $CHANGED_FILE"
+            assert !nothing.contains("0123")
+            let (short, partial) = sent_file("abc", 5)?
+            assert body_of(short) == "trouble: NoResponse $CHANGED_FILE"
+            assert partial.ends_with("\r\n\r\nabc")
+            let (exact, whole) = sent_file("abcd", 4)?
+            assert body_of(exact) == "got" && whole.ends_with("\r\n\r\nabcd")
+            let long = ""
+            for _ in 0u64..65_537u64 { long.push("a") }
+            let (over, held) = sent_file(long, 65_536)?
+            assert body_of(over) == "trouble: NoResponse $CHANGED_FILE"
+            assert !held.contains("aaa")
+        }
+    }
+}
+
+test "a location is read from the page that gave it, and only a GET is redirected" {
+    let request = Request { method: "GET", url: "https://h.example:8/a/b?x=1" }
+    let from = parse_url(request.url)?
+    for (method, code, location, wanted) in [
+        ("GET", 300i32, "http://o/x", ""),
+        ("GET", 301i32, "//o/x", "https://o/x"),
+        ("GET", 302i32, "/x?y=/z", "https://h.example:8/x?y=/z"),
+        ("GET", 303i32, "c", "https://h.example:8/a/c"),
+        ("GET", 307i32, "../c/./d/..", "https://h.example:8/c/"),
+        ("GET", 308i32, "?q", "https://h.example:8/a/b?q"),
+        ("GET", 304i32, "/b", ""),
+        ("GET", 299i32, "/b", ""),
+        ("POST", 302i32, "/b", ""),
+        ("PUT", 308i32, "/b", ""),
+    ] {
+        let asked = request.clone()
+        asked.method = method.clone()
+        let response = Response { code, headers: [Header { name: "location", value: location.clone() }], body: [] }
+        match redirect(asked, from, response) {
+            .Some((url, _)) => assert url == wanted
+            .None => assert wanted == ""
+        }
+    }
+    assert same_origin(parse_url("http://H/a")?, parse_url("http://h:80/b")?)
+    assert !same_origin(parse_url("http://h/a")?, parse_url("http://i/a")?)
+}
+
+priv fn redirect_often(listener: std.os.Fd, times: u64) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..times {
+        let _ = serve(listener, [piece("HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n")])
+    }
+}
+
+test "at most twenty redirects are followed" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let request = Request { method: "GET", url: "http://127.0.0.1:$port/", follow_redirects: true, idle_ms: 5_000 }
+            let result = scope {
+                let server = fork { redirect_often(listener, 21) }
+                let result = try { Http.send(request, .None, { _ => () })? }
+                std.tasks.Task.join_ok(move server)
+                result
+            }
+            assert body_of(result) == "trouble: NoResponse Trop de redirections."
+        }
+    }
+}
+
+priv fn serve_two(listener: std.os.Fd, first: [Piece], second: [Piece]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    let seen = serve(listener, first)
+    seen.append_move(serve(listener, second))
+    seen
+}
+
+test "a followed request keeps its headers, but not Authorization on another origin" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let request = Request {
+                method: "GET",
+                url: "http://127.0.0.1:$port/a",
+                headers: [Header { name: "Authorization", value: "Bearer k" }, Header { name: "X-Two", value: "2" }],
+                follow_redirects: true,
+                idle_ms: 5_000,
+            }
+            let away = "HTTP/1.1 302 Found\r\nLocation: http://localhost:$port/b\r\nContent-Length: 0\r\n\r\n"
+            let (result, raw) = scope {
+                let server = fork { serve_two(listener, [piece(away)], [piece(ok("done"))]) }
+                let result = try { Http.send(request, .None, { _ => () })? }
+                (result, std.tasks.Task.join_ok(move server))
+            }
+            assert body_of(result) == "done"
+            let text = std.bytes.to_str(raw.view_of()) ?? ""
+            let second: Option<u64> = try text.find("GET /b ")
+            let .Some(at) = second else {
+                assert false
+                return
+            }
+            assert text[..at].contains("Authorization") && !text[at..].contains("Authorization") && text[at..].contains("X-Two: 2")
+        }
+    }
+}
+
+test "a read error of the phone file keeps its reason" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            model.FolderFake.fail_next("read", model.Failed { why: .Other, message: "read failed: EIO (I/O error)" })
+            let (result, _) = sent_file("abc", 3)?
+            assert body_of(result) == "trouble: NoResponse read failed: EIO (I/O error)"
+        }
+    }
+}
+
+test "only a lone `chunked` is read as a transfer encoding" {
+    let head = Head { code: 204, headers: [Header { name: "Transfer-Encoding", value: "gzip, chunked" }] }
+    assert framing_of(head) is .Unreadable
+}

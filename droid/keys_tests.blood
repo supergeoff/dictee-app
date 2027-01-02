@@ -1,0 +1,8 @@
+namespace droid
+
+test "each kind keeps the alias and the preferences of version 0.13.1" {
+    assert key_place(.Transcription).alias == "transcription-credentials-v1"
+    assert key_place(.Transcription).preferences == "transcription-credentials"
+    assert key_place(.Synthesis).alias == "synthesis-credentials-v1"
+    assert key_place(.Synthesis).preferences == "synthesis-credentials"
+}

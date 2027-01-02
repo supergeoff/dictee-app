@@ -1,0 +1,313 @@
+/// The synthesis of one task: recovery, subject, call, stage and MD.
+namespace work
+
+priv const EXHAUSTED: str = "Trois tentatives ont échoué. Relance manuellement la synthèse."
+priv const INCONSISTENT: str = "État de synthèse incohérent. Crée une nouvelle synthèse."
+priv const WRITE_FAILED: str = "Écriture de la synthèse impossible ou fichier modifié. Vérifie le dossier."
+priv const CALL_POLL_NS: i64 = 20_000_000
+
+priv struct ModelCall {
+    context: model.SynthesisContext
+    vtt: Vec<u8>
+    subject: bool
+}
+
+/// What became of a call that a cancellation can stop.
+priv enum CallEnd {
+    NotRegistered
+    Stopped
+    Done { value: Result<Option<Vec<u8>>, model.Failed> }
+}
+
+priv fn suspend_synthesis(c: Coordinator, local_id: str, reason: str) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let _ = update_task(c, local_id, { mut t =>
+        if t.phase == .Synthesizing {
+            t.suspended = true
+            t.suspension_reason = .Some(reason.clone())
+            if t.synthesis is .Some(w) {
+                let work = w.clone()
+                work.phase = .Suspended
+                work.suspension_reason = .Some(reason.clone())
+                t.synthesis = .Some(work)
+            }
+        }
+    })?
+    .Suspended
+}
+
+/// Changes the synthesis work of a task, when it has one.
+priv fn edit_work(c: Coordinator, local_id: str, change: (mut model.SynthesisWork) -> ()) -> model.TranscriptionTask
+needs { QueueEnv } fails { model.Failed } {
+    update_task(c, local_id, { mut t =>
+        if t.synthesis is .Some(w) {
+            let work = w.clone()
+            change(mut work)
+            t.synthesis = .Some(work)
+        }
+    })?
+}
+
+priv fn retry_later(c: Coordinator, task: model.TranscriptionTask, attempt: i32) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let delay = delay_after(attempt)
+    note(.Llm, task, "nouvelle tentative dans ${delay / 1000} s")
+    let due = model.Now.ms() + delay
+    let _ = edit_work(c, task.local_id, { mut w =>
+        w.phase = .Ready
+        w.next_attempt_at_millis = .Some(due)
+    })?
+    .Resume
+}
+
+/// Registers the call so that a cancellation stops it, then runs it beside a watch of that cancellation.
+priv fn stoppable(c: Coordinator, local_id: str, call: ModelCall) -> CallEnd
+needs { QueueEnv } fails { model.Failed } {
+    {
+        hold_guard(c)
+        defer free_permit(c.guard)
+        if required_task(c, local_id)?.phase != .Synthesizing { return .NotRegistered }
+        std.sync.Shared.with_mutex(c.calls, { mut calls =>
+            let _ = calls.stopped.remove(local_id)
+            let _ = calls.running.insert(local_id.clone())
+        })
+    }
+    defer forget_call(c, local_id)
+    let watched = c.calls.share()
+    defer std.sync.Shared.release_mutex(move watched)
+    let finished = race {
+        CallEnd.Done { value: try perform_call(call) },
+        {
+            while !is_stopped(watched, local_id) && !std.tasks.scope_cancelled() {
+                // A cancelled sleep means the call ended and the race stops its watch.
+                let slept = try std.tasks.sleep(std.time.Duration { ns: CALL_POLL_NS })
+                if slept is .Err(_) { break }
+            }
+            CallEnd.Stopped
+        },
+    }
+    if is_stopped(watched, local_id) { return .Stopped }
+    finished
+}
+
+priv fn is_stopped(watched: std.sync.Shared<std.sync.Mutex<Calls>>, local_id: str) -> bool {
+    std.sync.Shared.with_mutex(watched, { mut calls => calls.stopped.contains(local_id) })
+}
+
+priv fn forget_call(c: Coordinator, local_id: str) {
+    std.sync.Shared.with_mutex(c.calls, { mut calls =>
+        let _ = calls.running.remove(local_id)
+        let _ = calls.stopped.remove(local_id)
+    })
+}
+
+priv fn synthesize(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let id = task.local_id
+    let .Some(found) = task.synthesis else { return .Suspended }
+    let work = found
+    if work.context.is_none() {
+        let _ = update_task(c, id, { mut t =>
+            let next = work.clone()
+            next.phase = .Suspended
+            next.suspension_reason = .Some("Configure la synthèse puis crée explicitement un travail MD.")
+            t.phase = .Completed
+            t.synthesis = .Some(next)
+        })?
+        return .Finished
+    }
+    if work.phase == .Suspended { return .Suspended }
+    if work.phase == .SavePending { return save_synthesis(c, task)? }
+    if work.staged_sha256.is_some() { return suspend_synthesis(c, id, INCONSISTENT)? }
+    if work.phase == .Calling { return resume_call(c, task, work)? }
+    if work.phase == .WaitingVtt && work.attempts != 0 { return suspend_synthesis(c, id, INCONSISTENT)? }
+    if work.next_attempt_at_millis is .Some(at) && model.Now.ms() < at { return .Resume }
+    let read = try read_file(task.folder_uri, task.vtt_name)
+    alive()?
+    let bytes: Vec<u8> = []
+    match read {
+        .Ok(content) => { bytes = content }
+        .Err(e) => {
+            if e.why == .Cancelled { fail e }
+            return suspend_synthesis(c, id, "Le VTT ou le dossier est inaccessible.")?
+        }
+    }
+    let hash = model.sha256_hex(bytes.view_of())
+    let .Some(frozen) = work.context else { return .Suspended }
+    let context = frozen.clone()
+    if work.phase == .WaitingVtt {
+        let .Ok(speakers) = try voices(bytes.view_of()) else { return suspend_synthesis(c, id, "Le VTT est invalide.")? }
+        context = resolved_context(context, hash, speakers)
+        work.context = .Some(context.clone())
+        work.phase = .Ready
+        let _ = update_task(c, id, { mut t => t.synthesis = .Some(work.clone()) })?
+    }
+    if context.vtt_sha256 != .Some(hash) || model.is_blank(context.system_prompt ?? "") {
+        return suspend_synthesis(c, id, "Le VTT a changé ou le contexte est invalide. Crée une nouvelle synthèse.")?
+    }
+    request_subject(c, task, context, bytes)?
+    if required_task(c, id)?.phase != .Synthesizing { return .Finished }
+    let key = try model.Keys.read(.Synthesis, context.credential_ref)
+    alive()?
+    let accessible = if key is .Ok(secret) { !model.is_blank(secret) } else { false }
+    if !accessible { return suspend_synthesis(c, id, "Clé de synthèse inaccessible. Vérifie les réglages.")? }
+    let attempt = work.attempts + 1
+    if attempt > 3 { return suspend_synthesis(c, id, EXHAUSTED)? }
+    let due = model.Now.ms() + delay_after(attempt)
+    let calling = update_task(c, id, { mut t =>
+        if t.phase == .Synthesizing {
+            let next = work.clone()
+            next.phase = .Calling
+            next.attempts = attempt
+            next.next_attempt_at_millis = .Some(due)
+            t.synthesis = .Some(next)
+        }
+    })?
+    if calling.phase != .Synthesizing { return .Finished }
+    note(.Llm, task, "appel envoyé, tentative $attempt/3")
+    call_model(c, task, context, bytes, attempt)?
+}
+
+/// Found in `Calling`: the call was interrupted.
+priv fn resume_call(c: Coordinator, task: model.TranscriptionTask, work: model.SynthesisWork) -> RunOutcome
+needs { QueueEnv } fails { model.Failed } {
+    let id = task.local_id
+    let found: Result<Option<str>, model.Failed> = .Ok(.None)
+    {
+        hold_guard(c)
+        defer free_permit(c.guard)
+        found = try staged_synthesis_sha256(c.storage, id)
+    }
+    let recovered: Option<str> = .None
+    match found {
+        .Ok(hash) => { recovered = hash }
+        .Err(e) => {
+            if e.why != .Phone { fail e }
+            return suspend_synthesis(c, id, "Synthèse temporaire inaccessible.")?
+        }
+    }
+    if recovered is .Some(hash) {
+        let saved = edit_work(c, id, { mut w =>
+            w.phase = .SavePending
+            w.staged_sha256 = .Some(hash.clone())
+            w.next_attempt_at_millis = .None
+        })?
+        return save_synthesis(c, saved)?
+    }
+    if work.attempts >= 3 { return suspend_synthesis(c, id, EXHAUSTED)? }
+    retry_later(c, task, work.attempts)?
+}
+
+priv fn call_model(c: Coordinator, task: model.TranscriptionTask, context: model.SynthesisContext, bytes: Vec<u8>, attempt: i32) -> RunOutcome
+needs { QueueEnv } fails { model.Failed } {
+    let id = task.local_id
+    let started = model.Now.ms()
+    let outcome = stoppable(c, id, ModelCall { context: context.clone(), vtt: bytes.clone(), subject: false })?
+    if std.tasks.scope_cancelled() { fail interrupted() }
+    let result: Vec<u8> = []
+    match outcome {
+        .Done { value } => match value {
+            .Ok(answer) => if answer is .Some(md) { result = md }
+            .Err(e) => return call_failure(c, task, attempt, e)?
+        }
+        .NotRegistered => return .Finished
+        .Stopped => {
+            if required_task(c, id)?.phase == .Cancelled { return .Finished }
+            fail interrupted()
+        }
+    }
+    note(.Llm, task, "réponse 200 en ${(model.Now.ms() - started) / 1000} s (${result.len()} o)")
+    let staged = try stage_result(c, id, result)
+    match staged {
+        .Ok(kept) => if !kept { return .Finished }
+        .Err(e) => {
+            if e.why == .Cancelled { fail e }
+            return suspend_synthesis(c, id, "Impossible d'enregistrer la synthèse temporaire.")?
+        }
+    }
+    save_synthesis(c, required_task(c, id)?)?
+}
+
+priv fn call_failure(c: Coordinator, task: model.TranscriptionTask, attempt: i32, e: model.Failed) -> RunOutcome
+needs { QueueEnv } fails { model.Failed } {
+    let id = task.local_id
+    match e.why {
+        .Cancelled => {
+            if required_task(c, id)?.phase == .Cancelled { return .Finished }
+            fail e.clone()
+        }
+        .Synthesis { kind } => {
+            if kind == .Credential { let _ = edit_work(c, id, { mut w => w.attempts = std.num.max(attempt - 1, 0) })? }
+            if kind != .Transient || attempt >= 3 { return suspend_synthesis(c, id, e.message)? }
+            retry_later(c, task, attempt)?
+        }
+        _ => {
+            if attempt >= 3 { return suspend_synthesis(c, id, EXHAUSTED)? }
+            retry_later(c, task, attempt)?
+        }
+    }
+}
+
+/// Stages the answer and records its fingerprint under the cancellation guard.
+priv fn stage_result(c: Coordinator, id: str, result: Vec<u8>) -> bool needs { QueueEnv } fails { model.Failed } {
+    hold_guard(c)
+    defer free_permit(c.guard)
+    if required_task(c, id)?.phase != .Synthesizing { return false }
+    let digest = stage_synthesis(c.storage, id, result.view_of())?
+    let written = c.repo.update({ mut s =>
+        for t in mut s.transcription_tasks {
+            if t.local_id != id || t.phase != .Synthesizing { continue }
+            if t.synthesis is .Some(w) {
+                let work = w.clone()
+                work.phase = .SavePending
+                work.staged_sha256 = .Some(digest.clone())
+                work.next_attempt_at_millis = .None
+                t.synthesis = .Some(work)
+            }
+        }
+    })
+    written?
+    true
+}
+
+priv fn request_subject(c: Coordinator, task: model.TranscriptionTask, context: model.SynthesisContext, bytes: Vec<u8>)
+needs { QueueEnv } fails { model.Failed } {
+    let id = task.local_id
+    let local = c.repo.get()
+    let .Some(current) = task_in(local, id) else { return }
+    if current.subject_attempted || local.recording_subjects.contains(task.recording_name) { return }
+    let marked = update_task(c, id, { mut t => if t.phase == .Synthesizing { t.subject_attempted = true } })?
+    if !marked.subject_attempted || marked.phase != .Synthesizing { return }
+    note(.Llm, task, "sujet demandé")
+    let outcome = stoppable(c, id, ModelCall { context: context.clone(), vtt: bytes.clone(), subject: true })?
+    if std.tasks.scope_cancelled() { fail interrupted() }
+    let subject: Option<str> = .None
+    match outcome {
+        .Done { value } => match value {
+            .Ok(found) => if found is .Some(words) { subject = .Some(std.text.from_utf8_lossy(words.view_of())) }
+            .Err(e) => if e.why == .Cancelled {
+                if required_task(c, id)?.phase == .Cancelled { return }
+                fail e
+            }
+        }
+        .NotRegistered => ()
+        .Stopped => {
+            if required_task(c, id)?.phase == .Cancelled { return }
+            fail interrupted()
+        }
+    }
+    let .Some(words) = subject else {
+        note(.Llm, task, "sujet indisponible")
+        return
+    }
+    let _ = c.repo.update_durably({ mut s =>
+        if s.transcription_tasks.any({ t => t.local_id == id && t.phase == .Synthesizing }) {
+            s.recording_subjects.insert(task.recording_name.clone(), words.clone())
+        }
+    })?
+    note(.Llm, task, "sujet enregistré")
+}
+
+/// The subject travels as bytes so that both calls share one watch.
+priv fn perform_call(call: ModelCall) -> Option<Vec<u8>> needs { Llm } fails { model.Failed } {
+    if !call.subject { return .Some(Llm.complete(call.context, call.vtt.view_of())?) }
+    let .Some(words) = Llm.subject(call.context, call.vtt.view_of())? else { return .None }
+    .Some(std.bytes.of_str(words))
+}

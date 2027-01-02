@@ -1,0 +1,19 @@
+/// The application: its engine, its service and its life cycle. Its manifest and its resources are here.
+Package {
+    name: "app"
+    deps: [
+        Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "drive", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "box", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "records", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "state", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "work", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "screens", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "droid", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["@indirect"]
+    }
+}

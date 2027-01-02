@@ -1,0 +1,23 @@
+/// What the small objects made by the app hear from Android, with what each one carries. An `Obj` here is a kept
+/// reference: whoever takes the event releases it.
+namespace droid
+
+pub enum Heard {
+    /// What the listener of a `MediaPlayer` heard.
+    Player { event: PlayerEvent }
+    GattConnection { status: i32, state: i32 }
+    GattMtu { mtu: i32, status: i32 }
+    GattServices { status: i32 }
+    /// A descriptor or a characteristic was written.
+    GattWritten { status: i32 }
+    GattChanged { value: Vec<u8> }
+    ScanResult { result: Obj }
+    ScanFailed { code: i32 }
+}
+
+pub fn Heard.drop_kept(move heard: Heard) needs { Java } {
+    match heard {
+        .ScanResult { result } => Java.release(result)
+        _ => {}
+    }
+}

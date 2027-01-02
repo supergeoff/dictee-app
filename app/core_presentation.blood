@@ -1,0 +1,31 @@
+/// The badge of a row of the list, and what its MD was made from.
+namespace app
+
+/// Synthesis counts as configured with a real and valid address, a model, a prompt and a key.
+fn synthesis_configured(s: model.SynthesisSettings) -> bool {
+    s.base_url != "/v1" && state.is_valid_synthesis_base_url(s.base_url) && !model.is_blank(s.model)
+        && !model.is_blank(s.prompt) && s.credential_ref is .Some(key) && !model.is_blank(key)
+}
+
+/// What is known of the making of this MD of the chosen folder.
+fn provenance_of(local: model.LocalState, md: str) -> Option<model.SynthesisProvenance> {
+    let .Some(folder) = local.phone_tree_uri else { return .None }
+    for p in local.synthesis_provenance {
+        if p.folder_uri == folder && p.md_name == md { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The status of each recording with an MD, from the hashes of the last reading of the folder.
+fn provenances(recordings: [model.Recording], local: model.LocalState, hashes: Map<str, str>)
+-> Map<str, model.ProvenanceStatus> {
+    let out: Map<str, model.ProvenanceStatus> = Map.new()
+    let .Some(folder) = local.phone_tree_uri else { return out }
+    for r in recordings {
+        let .Some(md) = r.phone_files.md else { continue }
+        let vtt: Option<str> = if r.phone_files.vtt is .Some(f) { hashes.get_cloned(f.file_name) } else { .None }
+        out.insert(r.name.clone(),
+            work.provenance_status(provenance_of(local, md.file_name), folder, vtt, hashes.get_cloned(md.file_name)))
+    }
+    out
+}

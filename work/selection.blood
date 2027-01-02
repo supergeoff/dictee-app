@@ -1,0 +1,150 @@
+/// What a processing request says: the journal and the message of the exclusions.
+namespace work
+
+@derive(std.Json, Eq)
+pub struct JournalEvent {
+    pub source: model.Source
+    pub name: Option<str>
+    pub message: str
+}
+
+priv fn exclusion_reason(reason: model.TranscriptionExclusion) -> str {
+    match reason {
+        .MissingMp3 => "MP3 absent sur le téléphone"
+        .RecoveryFailed => "récupération en échec"
+        .AlreadyActive => "tâche déjà active"
+        .MissingVtt => "VTT absent"
+    }
+}
+
+priv fn stem_of(file_name: str) -> str {
+    let end = file_name.len()
+    while end > 0 {
+        end -= 1
+        if file_name.byte(end) == '.' { return file_name[0..end].clone() }
+    }
+    file_name.clone()
+}
+
+priv fn recording_named(list: [model.Recording], name: str) -> Option<model.Recording> {
+    let found: Option<model.Recording> = .None
+    for r in list {
+        if r.name == name { found = .Some(r.clone()) }
+    }
+    found
+}
+
+/// The "received" or "refused" line of each recording of a request. LLM when its VTT exists, else STT.
+pub fn request_journal_events(
+    recordings: [model.Recording],
+    names: Option<Vec<str>>,
+    errors: Map<str, model.StepErrors>,
+    active: [str],
+    request: model.RequestedWork,
+) -> Vec<JournalEvent> fails { model.Failed } {
+    let chosen = records.select_files(recordings, names, errors, active, request)?
+    let all: Vec<str> = [p.recording.name.clone() for p in chosen.plans]
+    let excluded_names: Vec<str> = []
+    chosen.excluded.for_each({ name, _ => excluded_names.push(name.clone()) })
+    for n in excluded_names {
+        if !all.contains(n) { all.push(n.clone()) }
+    }
+    all.sort()
+    let label = match request {
+        .Missing => "demande reçue (fichiers manquants)"
+        .RedoMd => "demande reçue (MD à refaire)"
+        .RedoVttAndMd => "demande reçue (VTT et MD à refaire)"
+    }
+    let out: Vec<JournalEvent> = []
+    for name in all {
+        let found = recording_named(recordings, name)
+        let source: model.Source = .Stt
+        let base = name.clone()
+        if found is .Some(r) {
+            if r.phone_files.vtt.is_some() { source = .Llm }
+            if r.phone_files.mp3 is .Some(f) {
+                base = stem_of(f.file_name)
+            } else if r.phone_files.vtt is .Some(f) {
+                base = stem_of(f.file_name)
+            } else if r.phone_files.md is .Some(f) {
+                base = stem_of(f.file_name)
+            }
+        }
+        let message = if chosen.excluded.get_cloned(name) is .Some(reason) {
+            "demande écartée, ${exclusion_reason(reason)}"
+        } else {
+            label
+        }
+        out.push(JournalEvent { source, name: .Some(base), message })
+    }
+    out
+}
+
+priv fn listed(prefix: str, names: Vec<str>) -> str {
+    let sorted = names.clone()
+    sorted.sort()
+    "$prefix : ${std.text.join(sorted, ", ")}."
+}
+
+/// The exclusions announced for a selection. A redo counts only its own exclusions.
+pub fn synthesis_selection_message(
+    recordings: [model.Recording],
+    selected: Option<Vec<str>>,
+    errors: Map<str, model.StepErrors>,
+    active: [str],
+    request: model.RequestedWork,
+) -> Option<str> fails { model.Failed } {
+    let .Some(chosen_names) = selected else {
+        if records.to_transcribe(recordings, .None, errors, active).candidates.is_empty() {
+            return .Some("Aucun VTT ou MD à créer pour les enregistrements exploitables.")
+        }
+        return .None
+    }
+    let excluded = records.select_files(recordings, .Some(chosen_names.clone()), errors, active, request)?.excluded
+    let missing: Vec<str> = []
+    excluded.for_each({ name, reason => if reason == .MissingMp3 || reason == .RecoveryFailed { missing.push(name.clone()) } })
+    let running: Vec<str> = []
+    for name in chosen_names {
+        if active.any({ a => a == name }) && !running.contains(name) { running.push(name.clone()) }
+    }
+    let complete: Vec<str> = []
+    if request == .Missing {
+        for r in recordings {
+            if chosen_names.contains(r.name) && !running.contains(r.name) && r.phone_files.vtt.is_some() && r.phone_files.md.is_some() {
+                complete.push(r.name.clone())
+            }
+        }
+    }
+    let nothing = records.to_transcribe(recordings, .Some(chosen_names.clone()), errors, active).candidates.is_empty()
+    let parts: Vec<str> = []
+    if !missing.is_empty() { parts.push(listed("Sans MP3 exploitable sur le téléphone", missing)) }
+    if !running.is_empty() { parts.push(listed("Déjà en cours", running)) }
+    if nothing && !complete.is_empty() { parts.push(listed("VTT et MD déjà présents", complete)) }
+    let text = std.text.join(parts, " ")
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub const UNCONFIGURED_SYNTHESIS_TOAST: str = "Réglages de synthèse à compléter. Ouvre Réglages, rubrique Synthèse."
+
+/// After a request that created no task: the journal lines of the recordings that only waited for a MD.
+pub fn unconfigured_synthesis_lines(
+    recordings: [model.Recording],
+    names: Option<Vec<str>>,
+    errors: Map<str, model.StepErrors>,
+    active: [str],
+    request: model.RequestedWork,
+) -> Vec<str> fails { model.Failed } {
+    if request == .RedoVttAndMd { return [] }
+    let chosen = records.select_files(recordings, names, errors, active, request)?
+    let out: Vec<str> = []
+    for p in chosen.plans {
+        if p.make_vtt || !p.make_md { continue }
+        let base = if p.recording.phone_files.mp3 is .Some(f) { without_mp3(f.file_name) } else { p.recording.name }
+        out.push("$base : réglages de synthèse à compléter")
+    }
+    out
+}
+
+priv fn without_mp3(name: str) -> str {
+    if name.ends_with(".mp3") { name[0..name.len() - 4].clone() } else { name }
+}

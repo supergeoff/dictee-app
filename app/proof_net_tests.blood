@@ -1,0 +1,12 @@
+/// The client of the app refuses http: it has no network exception.
+namespace app
+
+test "an http address is refused before any connection" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, net.Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { net.Http.Live([], false, "") } {
+            let request = net.Request { method: "GET", url: "http://127.0.0.1:1/v1", connect_ms: 1_000 }
+            let sent = try { net.Http.send(request, .None, { _ => () })? }
+            assert sent is .Err(.NotSent { detail }) && detail.starts_with("Adresse http refusée")
+        }
+    }
+}

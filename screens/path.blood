@@ -1,0 +1,233 @@
+/// SVG path data to polylines, then strokes or triangles (ear clipping, holes bridged, even-odd).
+namespace screens
+
+/// From the viewport to the box: turn about (256, 256) by `turn` degrees, move, then scale.
+@derive(Copy)
+pub struct Place {
+    pub s: f32
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub turn: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Vertex {
+    pub x: f32
+    pub y: f32
+}
+
+pub struct Line {
+    pub points: Vec<screens.Vertex>
+    pub closed: bool
+}
+
+priv const STEPS: u64 = 4u64
+
+priv fn placed(p: screens.Place, x: f32, y: f32) -> screens.Vertex {
+    let px = x
+    let py = y
+    if p.turn != 0.0 {
+        let a = p.turn * std.f32.TAU / 360.0
+        let (ox, oy) = (x - 256.0, y - 256.0)
+        px = 256.0 + ox * std.f32.cos(a) - oy * std.f32.sin(a)
+        py = 256.0 + ox * std.f32.sin(a) + oy * std.f32.cos(a)
+    }
+    screens.Vertex { x: (px + p.dx) * p.s, y: (py + p.dy) * p.s }
+}
+
+priv fn keep(mut out: Vec<screens.Line>, mut points: Vec<screens.Vertex>, closed: bool) {
+    if closed && points.len() > 1u64 {
+        let first = points[0u64]
+        let last = points[points.len() - 1u64]
+        if std.f32.abs(first.x - last.x) + std.f32.abs(first.y - last.y) < 0.001 { points.truncate(points.len() - 1u64) }
+    }
+    if points.len() > 1u64 { out.push(screens.Line { points: points.clone(), closed }) }
+    points.clear()
+}
+
+/// The subpaths of `data` as polylines.
+pub fn flatten(data: str, place: screens.Place) -> Vec<screens.Line> {
+    let out: Vec<screens.Line> = []
+    let points: Vec<screens.Vertex> = []
+    let (cx, cy) = (0.0f32, 0.0f32)
+    let (sx, sy) = (0.0f32, 0.0f32)
+    for segment in screens.path_segments(data) {
+        match segment {
+            .Move { x, y } => {
+                keep(mut out, mut points, false)
+                cx = x.to_f32(); cy = y.to_f32(); sx = cx; sy = cy
+                points.push(placed(place, cx, cy))
+            }
+            .Line { x, y } => {
+                if points.len() == 0u64 { points.push(placed(place, cx, cy)) }
+                cx = x.to_f32(); cy = y.to_f32()
+                points.push(placed(place, cx, cy))
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                if points.len() == 0u64 { points.push(placed(place, cx, cy)) }
+                for i in 1..STEPS + 1u64 {
+                    let t = i.to_f32() / STEPS.to_f32()
+                    let u = 1.0 - t
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    points.push(placed(place, a * cx + b * c1x.to_f32() + c * c2x.to_f32() + d * x.to_f32(),
+                        a * cy + b * c1y.to_f32() + c * c2y.to_f32() + d * y.to_f32()))
+                }
+                cx = x.to_f32(); cy = y.to_f32()
+            }
+            .Close => {
+                keep(mut out, mut points, true)
+                cx = sx; cy = sy
+            }
+        }
+    }
+    keep(mut out, mut points, false)
+    out
+}
+
+pub fn stroke_lines(mut c: ui.canvas.Ctx, lines: [screens.Line], width: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    for l in lines {
+        let n = l.points.len()
+        let segments = if l.closed { n } else { n - 1u64 }
+        for i in 0..segments {
+            let a = l.points[i]
+            let b = l.points[(i + 1u64) % n]
+            c.line(ui.canvas.Pt.new(a.x, a.y), ui.canvas.Pt.new(b.x, b.y), st)
+        }
+    }
+}
+
+priv fn cross(o: screens.Vertex, a: screens.Vertex, b: screens.Vertex) -> f32 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+priv fn area(p: [screens.Vertex]) -> f32 {
+    let sum = 0.0f32
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1u64) % p.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum / 2.0
+}
+
+priv fn within(at: screens.Vertex, p: [screens.Vertex]) -> bool {
+    let inside = false
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1u64) % p.len()]
+        if (a.y > at.y) != (b.y > at.y) && at.x < a.x + (at.y - a.y) * (b.x - a.x) / (b.y - a.y) { inside = !inside }
+    }
+    inside
+}
+
+/// A polygon as indices into the vertices; `next` says which pairs are edges of the outline.
+priv struct Mesh {
+    at: Vec<screens.Vertex> = []
+    next: Vec<u64> = []
+}
+
+/// Adds a contour wound as asked and returns its indices.
+priv fn add(mut m: screens.Mesh, p: [screens.Vertex], positive: bool) -> Vec<u64> {
+    let base = m.at.len()
+    let n = p.len()
+    let flip = (area(p) > 0.0) != positive
+    let ids: Vec<u64> = []
+    for i in 0..n {
+        m.at.push(p[if flip { n - 1u64 - i } else { i }])
+        m.next.push(base + (i + 1u64) % n)
+        ids.push(base + i)
+    }
+    ids
+}
+
+priv fn crosses(a: screens.Vertex, b: screens.Vertex, c: screens.Vertex, d: screens.Vertex) -> bool {
+    cross(a, b, c) * cross(a, b, d) < -0.000001 && cross(c, d, a) * cross(c, d, b) < -0.000001
+}
+
+/// Joins a hole to its outline by the shortest segment that crosses neither.
+priv fn bridge(m: screens.Mesh, ring: [u64], hole: [u64]) -> Vec<u64> {
+    let best = 1.0e30f32
+    let (from, to) = (0u64, 0u64)
+    for i in 0..ring.len() {
+        for j in 0..hole.len() {
+            let a = m.at[ring[i]]
+            let b = m.at[hole[j]]
+            let d = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)
+            if d >= best { continue }
+            let clear = for e in 0..m.at.len() {
+                if crosses(a, b, m.at[e], m.at[m.next[e]]) { break false }
+            } else { true }
+            if clear {
+                best = d
+                from = i
+                to = j
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..from + 1u64 { out.push(ring[i]) }
+    for j in 0..hole.len() + 1u64 { out.push(hole[(to + j) % hole.len()]) }
+    for i in from..ring.len() { out.push(ring[i]) }
+    out
+}
+
+priv fn is_ear(m: screens.Mesh, ring: [u64], i: u64) -> bool {
+    let n = ring.len()
+    let a = m.at[ring[(i + n - 1u64) % n]]
+    let b = m.at[ring[i]]
+    let c = m.at[ring[(i + 1u64) % n]]
+    if cross(a, b, c) <= 0.0 { return false }
+    for j in 0..n {
+        let p = m.at[ring[j]]
+        let corner = (p.x == a.x && p.y == a.y) || (p.x == b.x && p.y == b.y) || (p.x == c.x && p.y == c.y)
+        if !corner && cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0 { return false }
+    }
+    true
+}
+
+priv fn inner(m: screens.Mesh, from: u64, to: u64) -> bool { m.next[from] != to && m.next[to] != from }
+
+priv fn pt(m: screens.Mesh, i: u64) -> ui.canvas.Pt { ui.canvas.Pt.new(m.at[i].x, m.at[i].y) }
+
+/// The edges inside the shape are flagged so that no seam shows between two triangles.
+priv fn emit(mut c: ui.canvas.Ctx, m: screens.Mesh, a: u64, b: u64, d: u64, ink: ui.Color) {
+    let flags = (if inner(m, a, b) { ui.engine.TRI_SHARP_AB } else { 0u32 })
+        | (if inner(m, b, d) { ui.engine.TRI_SHARP_BC } else { 0u32 })
+        | (if inner(m, d, a) { ui.engine.TRI_SHARP_CA } else { 0u32 })
+    c.tri_solid(pt(m, a), pt(m, b), pt(m, d), ink, flags)
+}
+
+priv fn clip_ears(mut c: ui.canvas.Ctx, m: screens.Mesh, mut ring: Vec<u64>, ink: ui.Color) {
+    while ring.len() > 2u64 {
+        let n = ring.len()
+        let ear = for i in 0..n { if is_ear(m, ring.view_of(), i) { break i } } else { n }
+        // A degenerate rest: drop its flattest corner.
+        let i = if ear < n { ear } else { 0u64 }
+        if ear < n { emit(mut c, m, ring[(i + n - 1u64) % n], ring[i], ring[(i + 1u64) % n], ink) }
+        try { let _ = ring.remove(i)? } catch { std.NotFound => return }
+    }
+}
+
+/// Fills the closed shape of `lines`: a contour inside an odd number of others is a hole.
+pub fn fill_lines(mut c: ui.canvas.Ctx, lines: [screens.Line], ink: ui.Color) {
+    let depth: Vec<u64> = []
+    for i in 0..lines.len() {
+        let d = 0u64
+        for j in 0..lines.len() {
+            if i != j && within(lines[i].points[0u64], lines[j].points.view_of()) { d += 1u64 }
+        }
+        depth.push(d)
+    }
+    for i in 0..lines.len() {
+        if depth[i] % 2u64 != 0u64 { continue }
+        let m = screens.Mesh {}
+        let ring = add(mut m, lines[i].points.view_of(), true)
+        for h in 0..lines.len() {
+            if depth[h] != depth[i] + 1u64 || !within(lines[h].points[0u64], lines[i].points.view_of()) { continue }
+            let hole = add(mut m, lines[h].points.view_of(), false)
+            ring = bridge(m, ring.view_of(), hole.view_of())
+        }
+        clip_ears(mut c, m, mut ring, ink)
+    }
+}

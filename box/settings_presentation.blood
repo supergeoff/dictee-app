@@ -1,0 +1,87 @@
+/// Pure rules of the box section of the settings.
+namespace box
+
+@derive(std.Json, Eq)
+pub struct NoiseChoice {
+    pub value: model.NoiseReduction
+    pub label: str
+}
+
+@derive(std.Json, Eq)
+pub struct DurationChoice {
+    pub value: model.SegmentDuration
+    pub label: str
+}
+
+@derive(std.Json, Eq)
+pub struct BacklightChoice {
+    pub value: bool
+    pub label: str
+}
+
+pub fn settings_editable(link: model.LinkStatus, fresh: bool, busy: bool, has_status: bool) -> bool {
+    link == .Connected && fresh && !busy && has_status
+}
+
+pub fn settings_status_text(has_status: bool, fresh: bool) -> Option<str> {
+    if !has_status { .Some("Non lu") } else if !fresh { .Some("Dernières valeurs lues") } else { .None }
+}
+
+pub fn noise_choices() -> Vec<NoiseChoice> {
+    [
+        NoiseChoice { value: .Desactive, label: "Coupée" },
+        NoiseChoice { value: .Faible, label: "Faible" },
+        NoiseChoice { value: .Moyen, label: "Moyenne" },
+        NoiseChoice { value: .Eleve, label: "Élevée" },
+    ]
+}
+
+pub fn duration_choices() -> Vec<DurationChoice> {
+    let all: Vec<model.SegmentDuration> = [.Minutes30, .Heure1, .Heures2, .Heures3]
+    [DurationChoice { value: d, label: d.label() } for d in all]
+}
+
+pub fn backlight_choices() -> Vec<BacklightChoice> {
+    [BacklightChoice { value: false, label: "Désactivé" }, BacklightChoice { value: true, label: "Activé" }]
+}
+
+/// No active choice for an undocumented value.
+pub fn noise_choice(raw: i32) -> Option<model.NoiseReduction> {
+    for c in noise_choices() {
+        if c.value.raw() == raw { return .Some(c.value) }
+    }
+    .None
+}
+
+pub fn duration_choice(raw: i32) -> Option<model.SegmentDuration> {
+    for c in duration_choices() {
+        if c.value.raw() == raw { return .Some(c.value) }
+    }
+    .None
+}
+
+pub fn backlight_choice(raw: i32) -> Option<bool> {
+    match raw {
+        0 => .Some(false)
+        1 => .Some(true)
+        _ => .None
+    }
+}
+
+pub fn battery_label(percent: i32) -> str { "$percent %" }
+
+/// Digits grouped by three with a space.
+priv fn grouped(value: i64) -> str {
+    let digits = "$value"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(" ") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn storage_label(status: model.BoxStatus) -> str {
+    if status.free_mb > status.total_mb { return "Stockage inconnu" }
+    "${grouped(status.total_mb - status.free_mb)} Mo utilisés sur ${grouped(status.total_mb)} Mo"
+}

@@ -1,0 +1,57 @@
+/// The rules of the background life: the text of the service, the number of a job and its attempts. No Android.
+namespace app
+
+pub const PREPARING: str = "Préparation…"
+
+/// One line for each progress there is: recovery, send, transcription.
+pub fn service_text(recovery: Option<model.Progress>, send: Option<model.Progress>,
+    transcription: Option<model.Progress>, tasks: [model.TranscriptionTask]) -> str {
+    let lines: Vec<str> = []
+    if recovery is .Some(p) { lines.push(p.label()) }
+    if send is .Some(p) { lines.push(p.label()) }
+    if transcription is .Some(p) { lines.push(work.transcription_notification_label(p, tasks)) }
+    if lines.is_empty() { PREPARING.clone() } else { std.text.join(lines, "\n") }
+}
+
+/// A launch of the queue starts the follower only in the foreground or during a recovery.
+pub fn may_follow(foreground: bool, recovering: bool) -> bool { foreground || recovering }
+
+/// The id of the job of a task: the same in every process.
+pub fn job_number(local_id: str) -> i32 {
+    let h: u32 = 2166136261
+    for i in 0..local_id.len() { h = (h ^ local_id.byte(i).to_u32()).wrapping_mul(16777619) }
+    (h & 0x7fffffff).to_i32()
+}
+
+/// The attempts after a run: counted while it asks for a retry, forgotten once it succeeds.
+pub fn next_attempts(attempt: i32, retry: bool) -> i32 { if retry { attempt + 1 } else { 0 } }
+
+/// One run of the periodic job: whether to try again later. `.Retry` and every failure do.
+pub fn run_periodic(c: work.Coordinator, local_id: str, attempt: i32, move stop: app.JobStop) -> bool
+needs { work.QueueEnv } {
+    let retry = true
+    let done = std.tasks.CancelSource.new()
+    let list = stop.list()
+    let number = stop.number()
+    scope {
+        let token = std.tasks.scope_token()
+        let ended = done.token()
+        let watcher = fork {
+            loop {
+                if stopped_in(list, number) {
+                    token.cancel()
+                    break
+                }
+                if ended.wait_timeout(50_000_000) { break }
+            }
+        }
+        let run: Result<work.WorkerRun, model.Failed> = try c.run_worker(local_id, attempt, work.TRANSCRIPTION_TIMEOUT_MS)
+        if run is .Ok(outcome) { retry = outcome == .Retry }
+        done.cancel()
+        std.tasks.Task.join_ok(move watcher)
+    }
+    done.close()
+    std.sync.Shared.release_mutex(move list)
+    stop.release()
+    retry
+}

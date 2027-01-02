@@ -1,0 +1,54 @@
+namespace tools
+
+priv const XML: str = "<hierarchy><node index=\"0\" text=\"\" content-desc=\"\" clickable=\"true\" bounds=\"[0,0][100,50]\"><node text=\"Version 1.2.3 &amp; 12:30\" content-desc=\"\" clickable=\"false\" bounds=\"[10,10][20,20]\" /></node><node text=\"\" content-desc=\"Retour\" clickable=\"false\" bounds=\"[0,60][10,70]\" /></hierarchy>"
+
+test "the tree gives the words in order, with their middle and no size" {
+    let nodes = seen(XML)
+    assert nodes.len() == 2
+    assert nodes[0].x == 15 && nodes[0].y == 15
+    assert nodes[0].text == "Version 1.2.3 & 12:30" && nodes[1].desc == "Retour"
+}
+
+test "a missing dump is not a still screen" {
+    let nodes = seen(XML)
+    assert still(nodes.view_of(), seen(XML).view_of())
+    assert !still(seen("").view_of(), seen("").view_of())
+    assert !still(nodes.view_of(), nodes.view_of()[..1])
+}
+
+test "the phone folder shows the documents of a recording, then their deletion" {
+    let list = "Call-1.md\r\nCall-1.mp3\r\nCall-1.vtt\r\nNote-2.mp3\r\n"
+    assert documented(list, "Call-1") && !documented(list, "Note-2")
+    assert !documented("Call-1.vtt\n", "Call-1")
+    assert deleted("Note-2.mp3\n", "Call-1", "Note-2.mp3")
+    assert !deleted(list, "Call-1", "Note-2.mp3")
+    assert !deleted("", "Call-1", "Note-2.mp3")
+}
+
+test "the synthetic recordings are whole MPEG frames" {
+    let bytes = silent_mp3(3)
+    assert bytes.len() == 1251 && bytes[417] == 0xffu8 && bytes[418] == 0xfbu8
+}
+
+test "a synthesis shows when Android holds its text in a view of some size" {
+    let ours = "  ACTIVITY $APP_ID/.MainActivity 1a2b3c pid=42\n"
+    let home = "  ACTIVITY com.android.launcher3/.Launcher 4d5e6f pid=43\n"
+    let text = "      android.widget.TextView{31809b3 VFED..CL. ........ 0,0-912,1368}\n"
+    let icon = "      com.android.launcher3.BubbleTextView{5c1 VFED..CL. ........ 0,0-216,252}\n"
+    assert text_laid("$ours$text")
+    assert !text_laid("$ours      org.bloodlang.ui.BloodView{81afb5f VFE...... .F...... 0,0-1080,2400}\n")
+    assert !text_laid("$ours      android.widget.TextView{31809b3 VFED..CL. ........ 0,0-0,0}\n")
+    // Only the activity of the app counts, wherever it stands in the dump.
+    assert !text_laid("$home$icon")
+    assert !text_laid("$ours$home$icon$text")
+    assert text_laid("$home$icon$ours$text")
+}
+
+test "a player paused on the way says to play and has a time behind it" {
+    let paused: Vec<Seen> = [Seen { text: "", desc: "Lecture", x: 0, y: 0 }, Seen { text: "0:03", desc: "", x: 0, y: 0 }, Seen { text: "0:10", desc: "", x: 0, y: 0 }]
+    assert paused_midway(paused.view_of())
+    let playing: Vec<Seen> = [Seen { text: "", desc: "Pause", x: 0, y: 0 }, Seen { text: "0:03", desc: "", x: 0, y: 0 }]
+    assert !paused_midway(playing.view_of())
+    let unmoved: Vec<Seen> = [Seen { text: "", desc: "Lecture", x: 0, y: 0 }, Seen { text: "0:00", desc: "", x: 0, y: 0 }, Seen { text: "0:10", desc: "", x: 0, y: 0 }]
+    assert !paused_midway(unmoved.view_of())
+}

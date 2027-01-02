@@ -1,0 +1,71 @@
+/// Which files to make, and what the queue says about a synthesis.
+namespace records
+
+@derive(std.Json, Eq)
+pub struct FileSelection {
+    pub plans: Vec<model.FilePlan>
+    pub excluded: Map<str, model.TranscriptionExclusion>
+}
+
+/// Oldest first. A redo request names exactly one recording.
+pub fn select_files(
+    recordings: [model.Recording],
+    selected: Option<Vec<str>>,
+    errors: Map<str, model.StepErrors>,
+    active: [str],
+    request: model.RequestedWork,
+) -> FileSelection fails { model.Failed } {
+    if request != .Missing {
+        let one = if selected is .Some(s) { s.len() == 1 } else { false }
+        if !one { fail model.Failed { why: .Other, message: "Une reprise explicite porte sur un seul enregistrement sélectionné." } }
+    }
+    let sorted: Vec<model.Recording> = recordings.to_vec()
+    sorted.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    let plans: Vec<model.FilePlan> = []
+    let excluded: Map<str, model.TranscriptionExclusion> = Map.new()
+    for r in sorted {
+        if selected is .Some(s) && !s.contains(r.name) { continue }
+        let has_vtt = r.phone_files.vtt.is_some()
+        let has_md = r.phone_files.md.is_some()
+        if request == .Missing && has_vtt && has_md { continue }
+        if active.any({ n => n == r.name }) {
+            excluded.insert(r.name.clone(), .AlreadyActive)
+        } else if r.phone_files.mp3.is_none() {
+            excluded.insert(r.name.clone(), .MissingMp3)
+        } else if has_recover_error(errors, r.name) {
+            excluded.insert(r.name.clone(), .RecoveryFailed)
+        } else if request == .RedoMd && !has_vtt {
+            excluded.insert(r.name.clone(), .MissingVtt)
+        } else {
+            let redo = request != .Missing
+            let make_vtt = match request {
+                .Missing => !has_vtt
+                .RedoVttAndMd => true
+                .RedoMd => false
+            }
+            plans.push(model.FilePlan {
+                recording: r.clone(),
+                make_vtt,
+                make_md: redo || !has_md,
+                replace_vtt: request == .RedoVttAndMd,
+                replace_md: redo,
+            })
+        }
+    }
+    if selected is .Some(s) {
+        let unknown: Vec<str> = [n.clone() for n in s if !recordings.any({ r => r.name == n })]
+        unknown.sort()
+        for n in unknown { excluded.insert(n.clone(), .MissingMp3) }
+    }
+    FileSelection { plans, excluded }
+}
+
+/// A synthesis call already sent keeps the head, then the oldest recording.
+pub fn queue_order(a: model.TranscriptionTask, b: model.TranscriptionTask) -> Ordering {
+    let first = not_calling(a).cmp(not_calling(b))
+    if first == .Equal { std.text.cmp(a.recording_name, b.recording_name) } else { first }
+}
+
+priv fn not_calling(t: model.TranscriptionTask) -> u8 {
+    if t.synthesis is .Some(w) && w.phase == .Calling { 0 } else { 1 }
+}

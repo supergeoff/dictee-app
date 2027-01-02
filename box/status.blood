@@ -1,0 +1,48 @@
+/// Decoding of the state of the box and the values of its settings.
+namespace box
+
+pub const STATUS_LENGTH: u64 = 52
+
+/// Payload of `0x05`: total 0-3, free 4-7, battery 9, noise 39, segment 41, backlight 42.
+pub fn parse_status(payload: [u8]) -> model.BoxStatus fails { model.Failed } {
+    if payload.len() != STATUS_LENGTH {
+        fail model.Failed { why: .Protocol, message: "état du boîtier : ${payload.len()} octets, $STATUS_LENGTH attendus" }
+    }
+    let battery = payload[9].to_i32()
+    if battery > 100 { fail model.Failed { why: .Protocol, message: "batterie hors plage : $battery" } }
+    model.BoxStatus {
+        battery_percent: battery,
+        total_mb: uint32(payload, 0),
+        free_mb: uint32(payload, 4),
+        noise: payload[39].to_i32(),
+        segment_duration: payload[41].to_i32(),
+        backlight: payload[42].to_i32(),
+    }
+}
+
+pub fn setting_command(s: model.BoxSetting) -> u8 {
+    match s {
+        .Noise { .. } => CMD_NOISE_REDUCTION
+        .Duration { .. } => CMD_SEGMENT_DURATION
+        .Backlight { .. } => CMD_BACKLIGHT
+    }
+}
+
+pub fn setting_raw(s: model.BoxSetting) -> i32 {
+    match s {
+        .Noise(value) => value.raw()
+        .Duration(value) => value.raw()
+        .Backlight(enabled) => if enabled { 1 } else { 0 }
+    }
+}
+
+/// The value of the status that this setting writes.
+pub fn setting_read(s: model.BoxSetting, status: model.BoxStatus) -> i32 {
+    match s {
+        .Noise { .. } => status.noise
+        .Duration { .. } => status.segment_duration
+        .Backlight { .. } => status.backlight
+    }
+}
+
+pub fn setting_applied(s: model.BoxSetting, status: model.BoxStatus) -> bool { setting_read(s, status) == setting_raw(s) }

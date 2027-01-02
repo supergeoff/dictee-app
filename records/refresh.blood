@@ -1,0 +1,125 @@
+/// One refresh at a time, and the box read only in the foreground.
+namespace records
+
+/// The indicator of a refresh. It is told under the lock of the coordinator, so it must not call it.
+pub shareable service RefreshView {
+    fn refreshing(on: bool);
+}
+
+@derive(Eq, Copy)
+pub enum RefreshEntry {
+    Started
+    Ignored
+    /// Another refresh runs: wait for the end of this round, then enter again.
+    Waiting { round: u64 }
+}
+
+@derive(Copy)
+priv struct Rounds {
+    current: Option<u64> = .None
+    count: u64 = 0
+}
+
+/// A shared handle: `share` it for another task, `release` each one.
+pub linear struct RefreshCoordinator {
+    priv state: std.sync.Shared<std.sync.Mutex<Rounds>>
+}
+
+pub fn RefreshCoordinator.new() -> RefreshCoordinator {
+    RefreshCoordinator { state: std.sync.Shared.new_mutex<Rounds>(Rounds {}) }
+}
+
+pub fn RefreshCoordinator.share(c: RefreshCoordinator) -> RefreshCoordinator { RefreshCoordinator { state: c.state.share() } }
+
+pub fn RefreshCoordinator.release(move c: RefreshCoordinator) {
+    let RefreshCoordinator { state } = c
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Takes the slot, or tells what to do instead.
+pub fn RefreshCoordinator.enter(c: RefreshCoordinator, wait: bool) -> RefreshEntry needs { RefreshView } {
+    std.sync.Shared.with_mutex(c.state, { mut s =>
+        if s.current is .Some(round) {
+            if wait { RefreshEntry.Waiting { round } } else { .Ignored }
+        } else {
+            s.count += 1
+            s.current = .Some(s.count)
+            RefreshView.refreshing(true)
+            .Started
+        }
+    })
+}
+
+pub fn RefreshCoordinator.try_start(c: RefreshCoordinator) -> bool needs { RefreshView } { c.enter(false) == .Started }
+
+pub fn RefreshCoordinator.has_ended(c: RefreshCoordinator, round: u64) -> bool {
+    std.sync.Shared.with_mutex(c.state, { mut s => if s.current is .Some(now) { now != round } else { true } })
+}
+
+priv fn RefreshCoordinator.end(c: RefreshCoordinator) -> bool needs { RefreshView } {
+    std.sync.Shared.with_mutex(c.state, { mut s =>
+        let running = s.current.is_some()
+        if running {
+            s.current = .None
+            RefreshView.refreshing(false)
+        }
+        running
+    })
+}
+
+/// Ending without a start is an error.
+pub fn RefreshCoordinator.finish(c: RefreshCoordinator) needs { RefreshView } fails { model.Failed } {
+    if !c.end() { fail model.Failed { why: .Other, message: "Aucune actualisation en cours" } }
+}
+
+priv const WAIT_NS: i64 = 20_000_000
+
+/// One step of a wait. A cancelled task gives up.
+priv fn pause() needs { std.tasks.Tasks } fails { model.Failed } {
+    std.tasks.sleep(std.time.Duration { ns: WAIT_NS }) catch {
+        _ => fail model.Failed { why: .Cancelled, message: "" }
+    }
+}
+
+/// Without `wait`, a call during a refresh does nothing and gives `.None`. With it, the call runs after
+/// that refresh. A block that can fail returns a `Result`: Blood refuses a forwarded failure here.
+pub fn RefreshCoordinator.run<R>(c: RefreshCoordinator, wait: bool, block: () -> R) -> Option<R>
+needs { RefreshView, std.tasks.Tasks } fails { model.Failed } {
+    loop {
+        match c.enter(wait) {
+            .Started => { break }
+            .Ignored => { return .None }
+            .Waiting { round } => {
+                while !c.has_ended(round) { pause()? }
+            }
+        }
+    }
+    // The block declares no failure: the end of the round always runs, and fails if it already ran.
+    let out = block()
+    c.finish()?
+    .Some(out)
+}
+
+/// Asks for a refresh that waits its turn, and checks the foreground again when it comes.
+pub fn refresh_when_foreground(
+    c: RefreshCoordinator,
+    is_foreground: () -> bool,
+    refresh: () -> Result<(), model.Failed>,
+) needs { RefreshView, std.tasks.Tasks } fails { model.Failed } {
+    if !is_foreground() { return }
+    let done = c.run(true, { =>
+        if is_foreground() { refresh() } else { Result<(), model.Failed>.Ok(()) }
+    })?
+    if done is .Some(r) && r is .Err(e) { fail e.clone() }
+}
+
+/// After a retry of the initialization: waits for the state, then applies the same rule.
+pub fn refresh_after_initialization_retry(
+    c: RefreshCoordinator,
+    await_initialized: () -> Result<(), model.Failed>,
+    is_foreground: () -> bool,
+    refresh: () -> Result<(), model.Failed>,
+) needs { RefreshView, std.tasks.Tasks } fails { model.Failed } {
+    await_initialized()?
+    refresh_when_foreground(c, { => is_foreground() }, { => refresh() })?
+}

@@ -1,0 +1,115 @@
+/// The application, the activity and the service, as the application uses them.
+namespace droid
+
+priv const NOTICE: str = "android/app/Notification$$Builder"
+priv const MANAGER: str = "android/app/NotificationManager"
+priv const PENDING: str = "android/app/PendingIntent"
+priv const STYLE: str = "android/app/Notification$$BigTextStyle"
+priv const FLAG_IMMUTABLE: i32 = 67108864
+/// FOREGROUND_SERVICE_TYPE_DATA_SYNC and FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE.
+priv const DATA_SYNC: i32 = 1
+priv const CONNECTED_DEVICE: i32 = 16
+
+pub fn package_name() -> str needs { Java } {
+    scoped() { try { Java.text(obj(Java.app(), "android/content/Context.getPackageName()Ljava/lang/String;", [])?) } catch { e => died(e) } }
+}
+
+pub fn system_service(name: str) -> Obj needs { Java } fails { Thrown } {
+    obj(Java.app(), "android/content/Context.getSystemService(Ljava/lang/String;)Ljava/lang/Object;", [.Text { s: name.clone() }])?
+}
+
+/// Whether the system shows its dark theme.
+pub fn night(context: Obj) -> bool needs { Java } fails { Thrown } {
+    let resources = obj(context, "android/content/Context.getResources()Landroid/content/res/Resources;", [])?
+    let look = obj(resources, "android/content/res/Resources.getConfiguration()Landroid/content/res/Configuration;", [])?
+    // UI_MODE_NIGHT_MASK and UI_MODE_NIGHT_YES.
+    Java.field(look, "android/content/res/Configuration.uiMode:I")?.as_int() & 0x30 == 0x20
+}
+
+/// The id of a resource of the app, such as `ic_mic` of the kind `drawable`.
+pub fn resource(kind: str, name: str) -> i32 needs { Java } fails { Thrown } {
+    let resources = obj(Java.app(), "android/content/Context.getResources()Landroid/content/res/Resources;", [])?
+    int(resources, "android/content/res/Resources.getIdentifier(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+        [.Text { s: name.clone() }, .Text { s: kind.clone() }, .Text { s: package_name() }])?
+}
+
+pub fn granted(permission: str) -> bool needs { Java } fails { Thrown } {
+    // PERMISSION_GRANTED is 0.
+    int(Java.app(), "android/content/Context.checkSelfPermission(Ljava/lang/String;)I", [.Text { s: permission.clone() }])? == 0
+}
+
+pub fn make_channel(id: str, name: str, importance: i32) needs { Java } fails { Thrown } {
+    let channel = Java.make("android/app/NotificationChannel(Ljava/lang/String;Ljava/lang/CharSequence;I)",
+        [.Text { s: id.clone() }, .Text { s: name.clone() }, .Int { v: importance }])?
+    unit(system_service("notification")?, "$MANAGER.createNotificationChannel(Landroid/app/NotificationChannel;)V", [.Obj { o: channel }])?
+}
+
+/// The notification of the work in progress. Touching it opens `MainActivity`.
+pub fn work_notice(channel: str, title: str, text: str) -> Obj needs { Java } fails { Thrown } {
+    let to = Java.class("top/supergeoff/dictee/MainActivity")?
+    let intent = Java.make("android/content/Intent(Landroid/content/Context;Ljava/lang/Class;)", [.Obj { o: Java.app() }, .Obj { o: to }])?
+    // FLAG_ACTIVITY_NEW_TASK and FLAG_ACTIVITY_SINGLE_TOP.
+    let _ = obj(intent, "android/content/Intent.setFlags(I)Landroid/content/Intent;", [.Int { v: 0x30000000 }])?
+    let open = Java.static_call("$PENDING.getActivity(Landroid/content/Context;ILandroid/content/Intent;I)L$PENDING;",
+        [.Obj { o: Java.app() }, .Int { v: 0 }, .Obj { o: intent }, .Int { v: FLAG_IMMUTABLE }])?.as_obj()
+    let builder = Java.make("$NOTICE(Landroid/content/Context;Ljava/lang/String;)", [.Obj { o: Java.app() }, .Text { s: channel.clone() }])?
+    let big = Java.make("$STYLE()", [])?
+    let _ = obj(big, "$STYLE.bigText(Ljava/lang/CharSequence;)L$STYLE;", [.Text { s: text.clone() }])?
+    let _ = obj(builder, "$NOTICE.setSmallIcon(I)L$NOTICE;", [.Int { v: resource("drawable", "ic_mic")? }])?
+    let _ = obj(builder, "$NOTICE.setContentTitle(Ljava/lang/CharSequence;)L$NOTICE;", [.Text { s: title.clone() }])?
+    let _ = obj(builder, "$NOTICE.setContentText(Ljava/lang/CharSequence;)L$NOTICE;", [.Text { s: text.clone() }])?
+    let _ = obj(builder, "$NOTICE.setStyle(Landroid/app/Notification$$Style;)L$NOTICE;", [.Obj { o: big }])?
+    let _ = obj(builder, "$NOTICE.setContentIntent(L$PENDING;)L$NOTICE;", [.Obj { o: open }])?
+    let _ = obj(builder, "$NOTICE.setOngoing(Z)L$NOTICE;", [.Bool { v: true }])?
+    let _ = obj(builder, "$NOTICE.setOnlyAlertOnce(Z)L$NOTICE;", [.Bool { v: true }])?
+    // FOREGROUND_SERVICE_IMMEDIATE.
+    let _ = obj(builder, "$NOTICE.setForegroundServiceBehavior(I)L$NOTICE;", [.Int { v: 1 }])?
+    obj(builder, "$NOTICE.build()Landroid/app/Notification;", [])?
+}
+
+/// `startForeground`. A refusal of Android is not caught: it ends the process.
+pub fn go_foreground(service: Obj, id: i32, notice: Obj) needs { Java } fails { Thrown } {
+    let kind = if granted("android.permission.BLUETOOTH_CONNECT")? { DATA_SYNC | CONNECTED_DEVICE } else { DATA_SYNC }
+    unit(service, "android/app/Service.startForeground(ILandroid/app/Notification;I)V",
+        [.Int { v: id }, .Obj { o: notice }, .Int { v: kind }])?
+}
+
+/// Takes the notification away and stops the service, unless a newer start than `start_id` came.
+pub fn stop_service(service: Obj, start_id: i32) needs { Java } fails { Thrown } {
+    // STOP_FOREGROUND_REMOVE.
+    unit(service, "android/app/Service.stopForeground(I)V", [.Int { v: 1 }])?
+    let _ = bool(service, "android/app/Service.stopSelfResult(I)Z", [.Int { v: start_id }])?
+}
+
+/// A wake lock of at most one hour.
+pub fn wake_lock(tag: str) -> Obj needs { Java } fails { Thrown } {
+    // PARTIAL_WAKE_LOCK.
+    let lock = obj(system_service("power")?, "android/os/PowerManager.newWakeLock(ILjava/lang/String;)Landroid/os/PowerManager$$WakeLock;",
+        [.Int { v: 1 }, .Text { s: tag.clone() }])?
+    unit(lock, "android/os/PowerManager$$WakeLock.acquire(J)V", [.Long { v: 3600000 }])?
+    Java.keep(lock)
+}
+
+pub fn release_wake_lock(lock: Obj) needs { Java } fails { Thrown } {
+    if bool(lock, "android/os/PowerManager$$WakeLock.isHeld()Z", [])? { unit(lock, "android/os/PowerManager$$WakeLock.release()V", [])? }
+    Java.release(lock)
+}
+
+/// Runs `job`, a `Runnable`, on the main thread, after what already waits there.
+pub fn on_main(job: Obj) needs { Java } fails { Thrown } {
+    let looper = Java.static_call("android/os/Looper.getMainLooper()Landroid/os/Looper;", [])?.as_obj()
+    let handler = Java.make("android/os/Handler(Landroid/os/Looper;)", [.Obj { o: looper }])?
+    let _ = bool(handler, "android/os/Handler.post(Ljava/lang/Runnable;)Z", [.Obj { o: job }])?
+}
+
+/// The `long id` of a small object of the app.
+pub fn id_of(me: Obj, class: str) -> i64 needs { Java } {
+    try { Java.field(me, "top/supergeoff/dictee/$class.id:J")?.as_long() } catch { e => died(e) }
+}
+
+pub fn string(s: str) -> Obj needs { Java } fails { Thrown } { Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: s.clone() }])? }
+
+/// Leaves to Java an exception that reached a method it called.
+pub fn raise_again(e: Thrown) needs { Java } {
+    try { Java.raise(e.class.replace(".", "/"), "")? } catch { other => died(other) }
+}

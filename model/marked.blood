@@ -1,0 +1,23 @@
+/// The text of a synthesis, and how each part of it looks.
+namespace model
+
+@derive(Eq)
+pub enum MarkKind {
+    Bold
+    Italic
+    Code
+    Link { url: str }
+    Heading { level: u32 }
+    Quote
+    /// An item of a list inside another.
+    Bullet
+    CodeBlock
+}
+
+/// The two ends are counted in UTF-16 units, as Android does.
+@derive(Eq)
+pub struct Mark { pub kind: MarkKind, pub from: u64, pub to: u64 }
+
+/// A mark comes after those around it.
+@derive(Eq)
+pub struct MarkedText { pub text: str = "", pub marks: Vec<Mark> = [] }

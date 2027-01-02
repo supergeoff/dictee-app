@@ -1,0 +1,59 @@
+/// Deleting the phone files of a selection.
+namespace records
+
+priv fn add_name(mut list: Vec<str>, name: str) {
+    if !list.contains(name) { list.push(name.clone()) }
+}
+
+/// Keeps the order of the list, one entry per name, only the recordings that have a phone file.
+pub fn plan_phone_deletion(
+    folder_uri: str,
+    recordings: [model.Recording],
+    selected: Vec<str>,
+    protected_names: Vec<str>,
+) -> model.PhoneDeletionPlan {
+    let targets: Vec<model.Recording> = []
+    let blocked: Vec<str> = []
+    let seen: Vec<str> = []
+    for r in recordings {
+        if !selected.contains(r.name) || r.phone_files.is_empty() || seen.contains(r.name) { continue }
+        seen.push(r.name.clone())
+        if protected_names.contains(r.name) { blocked.push(r.name.clone()) }
+        targets.push(r.clone())
+    }
+    model.PhoneDeletionPlan { folder_uri: folder_uri.clone(), recordings: targets, blocked_names: blocked }
+}
+
+/// Only files whose recognised name matches the recording and the kind, in the order MP3, VTT, MD.
+priv fn planned_files(plan: model.PhoneDeletionPlan) -> Vec<str> {
+    let names: Vec<str> = []
+    let kinds: Vec<model.FileKind> = [.Mp3, .Vtt, .Md]
+    for r in plan.recordings {
+        for kind in kinds {
+            let .Some(file) = r.phone_files.get(kind) else { continue }
+            let .Some(parsed) = parse_file_name(file.file_name) else { continue }
+            if parsed.name == r.name && parsed.kind == kind { add_name(mut names, file.file_name) }
+        }
+    }
+    names
+}
+
+/// A refusal of the folder is noted and the deletion goes on. Any other failure goes up.
+pub fn execute_phone_deletion(
+    plan: model.PhoneDeletionPlan,
+    delete: str -> Result<(), model.Failed>,
+) -> model.PhoneDeletionResult fails { model.Failed } {
+    let deleted: Vec<str> = []
+    let failures: Map<str, str> = Map.new()
+    if !plan.blocked_names.is_empty() { return model.PhoneDeletionResult { deleted, failures } }
+    for name in planned_files(plan) {
+        match move delete(name) {
+            .Ok(_) => deleted.push(name.clone())
+            .Err(e) => {
+                if e.why != .Phone { fail e.clone() }
+                failures.insert(name.clone(), e.message.clone())
+            }
+        }
+    }
+    model.PhoneDeletionResult { deleted, failures }
+}

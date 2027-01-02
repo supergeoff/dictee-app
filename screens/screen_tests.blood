@@ -1,0 +1,170 @@
+/// Driving the pages as a phone would: events in, nodes of the screen reader out.
+namespace screens
+
+fn send(mut s: screens.Screen, kind: u32, a: i32 = 0, b: i32 = 0, t_ns: u64 = 0u64, mods: u32 = 0u32) -> u32
+    needs { ui.WindowHost } {
+    s.event(0u64, ui.engine.HostEvent { kind, mods, a, b, t_ns }, [])
+}
+
+/// A frame at time `t_ns`; returns the requests of the reply.
+fn frame(mut s: screens.Screen, t_ns: u64) -> u32 needs { ui.WindowHost } {
+    send(mut s, ui.engine.EV_TICK, 0, 0, t_ns)
+}
+
+fn opened(move model: screens.Model) -> screens.Screen needs { ui.WindowHost } {
+    let s = screens.Screen.new()
+    started(mut s, 400, 800)
+    s.show(move model)
+    let _ = frame(mut s, 1_000_000_000u64)
+    s
+}
+
+/// The centre of the first node of this name in the last frame.
+fn find(s: screens.Screen, wanted: str) -> Option<(i32, i32)> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    let bytes = s.surface.inner.window.a11y.curr.name_bytes()
+    for n in nodes {
+        let at = n.label_at.to_u64()
+        if bytes[at..at + n.label_len.to_u64()] == std.bytes.of_str(wanted).view_of() {
+            return .Some(((((n.x + n.w / 2.0) * 16.0).to_i32()), (((n.y + n.h / 2.0) * 16.0).to_i32())))
+        }
+    }
+    .None
+}
+
+fn says(s: screens.Screen, wanted: str) -> bool { find(s, wanted) is .Some(_) }
+
+fn click(mut s: screens.Screen, wanted: str, t_ns: u64) needs { ui.WindowHost } {
+    let .Some((x, y)) = find(s, wanted) else {
+        assert false
+        return
+    }
+    let _ = send(mut s, ui.engine.EV_DOWN, x, y, t_ns)
+    let _ = send(mut s, ui.engine.EV_UP, x, y, t_ns + 1u64)
+    let _ = frame(mut s, t_ns + 2u64)
+}
+
+fn listed(dark: bool) -> screens.Model {
+    screens.Model { dark, local: model.LocalState { device_address: .Some("AA:BB:CC:00:11:22"), device_name: .Some("MECHEN essai") } }
+}
+
+test "the page shows its title in both themes" {
+    provide { ui.WindowHost } {
+        for dark in [false, true] {
+            let s = opened(screens.Model { dark })
+            assert says(s, "DICTÉE")
+        }
+    }
+}
+
+test "the welcome page asks to associate the recorder" {
+    provide { ui.WindowHost } {
+        let s = opened(screens.Model { dark: false })
+        assert says(s, "Aucun boîtier")
+        assert says(s, "Associe ton enregistreur")
+        assert says(s, "Réglages")
+        click(mut s, "Rechercher le boîtier", 2_000_000_000u64)
+        assert s.asked.len() == 1u64 && s.asked[0u64] is .Search
+    }
+}
+
+test "an associated box opens on the list, whose pill connects again" {
+    provide { ui.WindowHost } {
+        let s = opened(listed(false))
+        assert !says(s, "Associe ton enregistreur")
+        click(mut s, "MECHEN essai", 2_000_000_000u64)
+        assert s.asked.len() == 1u64 && s.asked[0u64] is .Connect
+    }
+}
+
+test "the loading page shows its progress, then the failure with a retry" {
+    provide { ui.WindowHost } {
+        let s = opened(screens.Model { dark: false, initialized: false })
+        assert says(s, "Chargement des données locales…")
+        // The circle that turns, by the name a screen reader gives it.
+        assert says(s, "En cours")
+        s.show(screens.Model { dark: false, initialization_error: .Some("lecture refusée") })
+        let _ = frame(mut s, 2_000_000_000u64)
+        assert says(s, "Impossible de charger les données locales")
+        assert says(s, "lecture refusée")
+        click(mut s, "Réessayer", 3_000_000_000u64)
+        assert s.asked.len() == 1u64 && s.asked[0u64] is .Retry
+    }
+}
+
+test "settings stack over the list and back pops them, the system back too" {
+    provide { ui.WindowHost } {
+        let s = opened(listed(false))
+        assert frame(mut s, 1_500_000_000u64) & ui.android.REQ_BACK == 0u32
+        click(mut s, "Réglages", 2_000_000_000u64)
+        assert s.shown.nav.depth() == 2u64
+        assert says(s, "Retour")
+        assert frame(mut s, 3_000_000_000u64) & ui.android.REQ_BACK != 0u32
+        click(mut s, "Retour", 4_000_000_000u64)
+        assert s.shown.nav.depth() == 1u64
+        click(mut s, "Réglages", 5_000_000_000u64)
+        // Android delivers the back as Escape.
+        let _ = send(mut s, ui.engine.EV_KEY, 27, 4, 6_000_000_000u64)
+        let _ = frame(mut s, 6_000_000_001u64)
+        assert s.shown.nav.depth() == 1u64
+    }
+}
+
+test "a snackbar shows the notice over the page" {
+    provide { ui.WindowHost } {
+        let s = opened(screens.Model { notice: .Some("Envoi terminé"), ..listed(false) })
+        assert says(s, "Envoi terminé")
+    }
+}
+
+test "pulling down the list asks to refresh" {
+    provide { ui.WindowHost } {
+        let s = opened(listed(false))
+        let down = 161 * 16
+        put_down(mut s, 200 * 16, 400 * 16, 1_900_000_000u64)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, down, 2_000_000_000u64, 2u32 << 16u32)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, 0, 2_100_000_000u64, 5u32 << 16u32)
+        assert s.asked.len() == 1u64 && s.asked[0u64] is .Refresh
+    }
+}
+
+test "settings offer the three themes and a choice asks the engine" {
+    provide { ui.WindowHost } {
+        let s = opened(listed(false))
+        click(mut s, "Réglages", 2_000_000_000u64)
+        assert says(s, "APPARENCE")
+        assert says(s, "Clair")
+        assert says(s, "Système")
+        assert says(s, "Journal")
+        click(mut s, "Sombre", 3_000_000_000u64)
+        assert s.asked.len() == 1u64 && s.asked[0u64] == screens.Msg.SetTheme { theme: .Dark }
+    }
+}
+
+test "a state that cannot be read says so whole and keeps the existing data" {
+    provide { ui.WindowHost } {
+        let s = opened(screens.Model { dark: false, initialized: false })
+        assert says(s, "Chargement des données locales…") && !says(s, "Aucun boîtier")
+        s.show(screens.Model { dark: false, initialization_error: .Some("lecture refusée") })
+        let _ = frame(mut s, 2_000_000_000u64)
+        assert says(s, "Impossible de charger les données locales") && says(s, "lecture refusée")
+        assert says(s, "Les données existantes ne sont pas remplacées. Vérifie leur accès avant de réessayer.")
+    }
+}
+
+test "only the top page pushes and pops, never itself nor the root, and a visit is never reused" {
+    let s = screens.Stack.new()
+    assert s.depth() == 1u64 && s.top().page == .Home
+    assert !s.pop(0u64) && !s.push(0u64, .Home)
+    assert s.push(0u64, .Settings)
+    let settings = s.top().visit
+    assert !s.push(0u64, .Detail, "a") && !s.push(settings, .Settings) && !s.pop(0u64)
+    for page in [screens.Page.BoxSettings, .SynthesisSettings, .TranscriptionSettings, .StorageSettings, .Prompt, .DriveFolders, .Journal] {
+        assert s.push(settings, page) && s.top().page == page
+        let visit = s.top().visit
+        assert s.pop(visit) && !s.pop(visit) && s.top().visit == settings
+    }
+    assert s.pop(settings) && s.push(0u64, .Detail, "a")
+    assert s.top().visit != settings && s.top().name == "a"
+}

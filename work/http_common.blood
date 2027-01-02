@@ -1,0 +1,17 @@
+/// What the two clients share: the frozen address, the key and the HTTP status.
+namespace work
+
+priv fn server_base_ok(base: str) -> bool { base != "/v1" && state.is_valid_transcription_base_url(base) }
+
+/// A key that can go in a header.
+priv fn key_ok(key: str) -> bool { !model.is_blank(key) && !key.contains("\r") && !key.contains("\n") }
+
+priv fn bearer(key: str) -> net.Header { net.Header { name: "Authorization", value: "Bearer $key" } }
+
+/// A declared length that differs from what was read.
+priv fn length_differs(response: net.Response) -> bool {
+    let .Some(text) = net.header(response.headers.view_of(), "Content-Length") else { return false }
+    let declared: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = declared else { return false }
+    n != response.body.len()
+}

@@ -1,0 +1,16 @@
+namespace records
+
+priv fn finalize(should_reconcile: () -> bool, reconcile: () -> ()) {
+    if should_reconcile() { reconcile() }
+}
+
+/// After the block, succeeded, failed or cancelled, reconciles when the condition holds at that time.
+/// The reconciliation runs in a `defer`, where the waits ignore the cancellation.
+pub fn with_recovery_finalization<R>(
+    should_reconcile: () -> bool,
+    reconcile: () -> (),
+    block: () -> R fails E,
+) -> R fails E {
+    defer finalize(should_reconcile, reconcile)
+    block()?
+}

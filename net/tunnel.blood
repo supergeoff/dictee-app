@@ -1,0 +1,81 @@
+/// The way through an HTTP proxy: CONNECT.
+namespace net
+
+/// The name and the port of the server, and nothing of the
+/// request itself. The proxy reads it in clear.
+priv fn connect_head(target: Target) -> str {
+    let host = if target.host.contains(":") { "[${target.host}]" } else { target.host.clone() }
+    let at = "$host:${target.port}"
+    "CONNECT $at HTTP/1.1\r\nHost: $at\r\nProxy-Connection: Keep-Alive\r\nUser-Agent: $USER_AGENT\r\n\r\n"
+}
+
+priv const PROXY_CUT: str = "Connexion au proxy coupée."
+
+/// The socket under a plain pipe.
+priv fn bare(move pipe: Pipe) -> std.os.Fd needs { std.sys.Net, tls.Tls } fails { Lost } {
+    match move pipe {
+        .Plain { fd } => move fd
+        .Secure { stream } => {
+            stream.close()
+            fail lost(PROXY_CUT)
+        }
+    }
+}
+
+priv fn tunnel(tok: std.tasks.CancelToken, move fd: std.os.Fd, target: Target, setup: Setup) -> std.os.Fd
+needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Lost } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(connect_head(target))
+    let pipe = say(tok, Pipe.Plain { fd }, tx, setup)?
+    let raw = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let head = loop {
+        let taken = try { take_answer(mut raw, mut at)? }
+        match move taken {
+            .Err(_) => {
+                close_pipe(move pipe)
+                fail lost("Réponse illisible du proxy.")
+            }
+            .Ok(.Some(found)) => break move found
+            .Ok(.None) => {
+                let (next, ended) = hear(tok, move pipe, mut raw, setup)?
+                pipe = move next
+                if ended {
+                    close_pipe(move pipe)
+                    fail lost(PROXY_CUT)
+                }
+            }
+        }
+    }
+    if head.code == 200 && raw.len() == at { return bare(move pipe)? }
+    close_pipe(move pipe)
+    fail lost(if head.code == 407 {
+        "Le proxy demande un mot de passe."
+    } else if head.code != 200 {
+        "Le proxy refuse la connexion (statut ${head.code})."
+    } else {
+        "Réponse illisible du proxy."
+    })
+}
+
+priv fn say(tok: std.tasks.CancelToken, move pipe: Pipe, tx: std.bytes.Bytes, setup: Setup) -> Pipe
+needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Lost } {
+    match move try write_all(tok, move pipe, tx, setup.connect_ms, setup.end) {
+        .Ok(open) => move open
+        .Err(e) => fail retry_unless_over(tok, setup, e)
+    }
+}
+
+priv fn hear(tok: std.tasks.CancelToken, move pipe: Pipe, mut raw: std.bytes.Bytes, setup: Setup) -> (Pipe, bool)
+needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Lost } {
+    match move try receive(tok, move pipe, mut raw, setup.connect_ms, setup.end) {
+        .Ok(got) => move got
+        .Err(e) => fail retry_unless_over(tok, setup, e)
+    }
+}
+
+/// A cancellation and the end of the whole time leave no other route to try.
+priv fn retry_unless_over(tok: std.tasks.CancelToken, setup: Setup, e: Trouble) -> Lost needs { std.sys.Clock, std.tasks.Tasks } {
+    if (try guard(tok, setup.end, false)) is .Err(over) { return stopped(over) }
+    Lost { trouble: unsent(e), next: e != Trouble.Cancelled }
+}

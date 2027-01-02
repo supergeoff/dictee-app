@@ -1,0 +1,121 @@
+/// The tests of the Android side, on this machine: Robolectric plays Android, and the same classes, libraries and
+/// exports as in the APK run over it. Each file of `robo/` named `<module>.blood` is one JUnit class, whose methods
+/// are exported functions. They run on Android 15, or on Android 14 when the name ends with `_sdk34`.
+namespace tools
+
+priv const DIR: str = "build/robo"
+/// The tests of one VM. Each starts the application, and its engine keeps some four threads until the VM ends: Blood
+/// gives 256 to a process. One VM only plays one Android: the library of the application loads once in it.
+priv const BATCH: u64 = 30
+priv const PACKAGE: str = "Java_top_supergeoff_dictee_"
+
+/// The JUnit class of one file of `robo/`, from the functions that it exports.
+pub fn suite(source: str, sdk: i32 = 35) -> Option<Class> {
+    let name: Option<str> = .None
+    let methods: Vec<Method> = []
+    for line in source.lines() {
+        let prefix = "@export(\"$PACKAGE"
+        if !line.starts_with(prefix) { continue }
+        let rest = line[prefix.len()..]
+        let full = rest[0..rest.find("\"") ?? 0]
+        let cut = full.find("_") ?? 0
+        if !full.starts_with("Robo") { continue }
+        name = .Some(full[0..cut].clone())
+        methods.push(Method { name: full[cut + 1..].clone(), descriptor: "()V" })
+    }
+    let .Some(class) = name else { return .None }
+    .Some(Class {
+        name: "$HOME/$class"
+        methods
+        method_annotation: .Some("Lorg/junit/Test;")
+        annotations: [
+            Annotation { kind: "Lorg/junit/runner/RunWith;", members: [("value", .Class { descriptor: "Lorg/robolectric/RobolectricTestRunner;" })] }
+            Annotation { kind: "Lorg/robolectric/annotation/Config;", members: [("sdk", .Ints { values: [sdk] })] }
+        ]
+    })
+}
+
+/// Runs the files of `robo/` whose name starts with `only`.
+pub fn robolectric(only: str) needs { Machine } fails { Failed } {
+    let step = "Robolectric"
+    vendor()?
+    let _ = run(step, "rm", ["-rf", DIR])?
+    let _ = run(step, "mkdir", ["-p", "$DIR/classes/com/android/tools", "$DIR/lib", "$DIR/deps", "$DIR/libs"])?
+    let libraries = unpack("Bibliothèques", fetch("Bibliothèques", LIBS)?, "$DIR/libs")?
+    let tools = unpack("Outils de Robolectric", fetch("Outils de Robolectric", JARS)?, "$DIR/libs")?
+
+    // Only the package at the root of a library exports: the exports of the APK are copied into it.
+    for file in ["exports", "callbacks", "share", "view"] {
+        let copy = read(step, "host/$file.blood")?.replace("\nnamespace host\n", "\nnamespace robo\n")
+        write(step, "robo/shim_$file.blood", std.bytes.of_str(copy).view_of())?
+    }
+    let list = classes()
+    list.append_move(doubles())
+    let batches: Vec<Vec<str>> = []
+    let held = 0u64
+    let played = 0
+    let tests: Vec<str> = []
+    for file in run(step, "find", ["robo", "-name", "$only*.blood"])?.lines() {
+        let sdk = if file.ends_with("_sdk34.blood") { 34 } else { 35 }
+        if suite(read(step, file)?, sdk) is .Some(class) {
+            if batches.is_empty() || sdk != played || held + class.methods.len() > BATCH {
+                batches.push([])
+                held = 0
+                played = sdk
+            }
+            held += class.methods.len()
+            batches[batches.len() - 1u64].push(class.name.replace("/", "."))
+            for method in class.methods { tests.push("${class.name[HOME.len() + 1..]}.${method.name}") }
+            list.push(class.clone())
+        }
+    }
+    if batches.is_empty() {
+        complain("Aucun test Robolectric ne commence par « $only ».")
+        fail Failed { step: step.clone() }
+    }
+    resources(DIR, libraries, "$DIR/gen")?
+    write_classes("$DIR/classes", list)?
+    let jars: Vec<str> = []
+    for library in libraries { if !library.jar.is_empty() { jars.push(library.jar.clone()) } }
+    for library in tools {
+        // The instrumented Android is found by name, not on the class path.
+        if library.jar.contains("android-all") { let _ = run(step, "ln", ["-sf", library.jar.clone(), "$DIR/deps/"])? }
+        else { jars.push(library.jar.clone()) }
+    }
+    let path = "$DIR/classes:${std.text.join(jars, ":")}:${android_jar()}"
+    compile_java("$DIR/gen", "$DIR/classes", "${android_jar()}:${std.text.join(jars, ":")}")?
+    let _ = run(step, "blood", ["build", "robo.main", "--emit", "cdylib", "-o", "$DIR/lib/libapp.so"])?
+    // The name that Java looks for on a Mac.
+    let _ = run(step, "cp", ["$DIR/lib/libapp.so", "$DIR/lib/libapp.dylib"])?
+
+    let here = run(step, "pwd", [])?.trim().clone()
+    let config = "android_merged_manifest=$here/app/AndroidManifest.xml\nandroid_resource_apk=$here/$DIR/base.apk\nandroid_custom_package=top.supergeoff.dictee\n"
+    write(step, "$DIR/classes/com/android/tools/test_config.properties", std.bytes.of_str(config))?
+
+    let args: Vec<str> = [
+        // What a failed `assert` says goes to stderr.
+        "-c", "exec \"$$@\" 2>&1", "sh", java("java"), "-cp", path, "-Djava.library.path=$DIR/lib", "-Drobolectric.offline=true",
+        "-Drobolectric.dependency.dir=$here/$DIR/deps", "-Drobolectric.logging=stderr", "-Drobolectric.graphicsMode=NATIVE", "-XX:+EnableDynamicAgentLoading",
+        "--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.base/java.io=ALL-UNNAMED", "org.junit.runner.JUnitCore",
+    ]
+    // A trap makes an exported function return, and JUnit sees nothing of it: each test says its name at its end.
+    let said = ""
+    for batch in batches {
+        let all = args.clone()
+        for s in batch { all.push(s.clone()) }
+        said.push(run(step, "sh", all, "", true)?)
+    }
+    let failed = false
+    for one in tests {
+        if !said.contains("fini $one\n") {
+            complain("$one s'est arrêté avant sa fin.")
+            failed = true
+        }
+    }
+    // Nor does JUnit see a thread that dies on its own, such as the one of the view.
+    if said.contains("Exception in thread ") {
+        complain("Un fil s'est arrêté sur une exception.")
+        failed = true
+    }
+    if failed { fail Failed { step: step.clone() } }
+}

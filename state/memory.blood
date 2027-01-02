@@ -1,0 +1,62 @@
+namespace state
+
+/// What a test does and sees on the memory disk.
+pub shareable service DiskFake {
+    /// The content of the disk, without going through the repository.
+    fn put(state: model.LocalState);
+    fn stored() -> model.LocalState;
+    fn saves() -> u64;
+    /// Every load or save fails while set.
+    fn fail_with(failure: Option<model.Failed>);
+    fn failed_saves() -> Vec<model.Failed>;
+}
+
+priv struct Kept {
+    state: model.LocalState = model.LocalState {}
+    saves: u64 = 0
+    failure: Option<model.Failed> = .None
+    alerts: Vec<model.Failed> = []
+}
+
+pub layer Disk.Memory: Disk, DiskFake, Alerts {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
+
+    fn load() -> model.LocalState fails { model.Failed } {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            if k.failure is .Some(f) { fail f.clone() }
+            k.state.clone()
+        })
+    }
+
+    fn save(state: model.LocalState) fails { model.Failed } {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            if k.failure is .Some(f) { fail f.clone() }
+            k.state = state.clone()
+            k.saves += 1
+        })
+    }
+
+    fn put(state: model.LocalState) {
+        std.sync.Shared.with_mutex(kept, { mut k => k.state = state.clone() })
+    }
+
+    fn stored() -> model.LocalState {
+        std.sync.Shared.with_mutex(kept, { mut k => k.state.clone() })
+    }
+
+    fn saves() -> u64 {
+        std.sync.Shared.with_mutex(kept, { mut k => k.saves })
+    }
+
+    fn fail_with(failure: Option<model.Failed>) {
+        std.sync.Shared.with_mutex(kept, { mut k => k.failure = failure.clone() })
+    }
+
+    fn save_failed(failure: model.Failed) {
+        std.sync.Shared.with_mutex(kept, { mut k => k.alerts.push(failure.clone()) })
+    }
+
+    fn failed_saves() -> Vec<model.Failed> {
+        std.sync.Shared.with_mutex(kept, { mut k => k.alerts.clone() })
+    }
+}

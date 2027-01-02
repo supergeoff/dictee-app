@@ -1,0 +1,76 @@
+/// Saving and testing the synthesis settings.
+namespace work
+
+priv fn credential_synthesis() -> model.Failed {
+    model.Failed { why: .Synthesis { kind: .Credential }, message: "Clé de synthèse inaccessible ou invalide." }
+}
+
+priv fn synthesis_address_failure() -> model.Failed { model.Failed { why: .Address, message: state.INVALID_ADDRESS_MESSAGE } }
+
+/// Keeps the stored prompt.
+pub fn save_synthesis_service(
+    repo: state.Repo,
+    saving: std.sync.Shared<std.sync.Mutex<u64>>,
+    settings: model.SynthesisSettings,
+    new_secret: Option<str>,
+) needs { state.Disk, model.Bell, model.Keys } fails { model.Failed } {
+    std.sync.Shared.with_mutex(saving, { mut _n =>
+        if !state.is_valid_synthesis_base_url(settings.base_url) { fail synthesis_address_failure() }
+        try {
+            let new_ref: Option<str> = .None
+            if new_secret is .Some(secret) && !secret.is_empty() {
+                let saved = model.Keys.save(.Synthesis, secret)?
+                new_ref = .Some(saved)
+            }
+            let written = try repo.update_durably({ mut s =>
+                let next = settings.clone()
+                next.credential_ref = if new_ref is .Some(r) { .Some(r.clone()) } else { s.synthesis_settings.credential_ref }
+                next.prompt = s.synthesis_settings.prompt
+                s.synthesis_settings = next
+            })
+            if written is .Err(e) {
+                // Only a state surely not published lets the new key go.
+                if e.why == .StateNotPublished && new_ref is .Some(r) {
+                    let removed = try model.Keys.remove(.Synthesis, r)
+                    if removed is .Err(failure) && failure.why == .Cancelled { fail failure }
+                }
+                fail e
+            }
+        } catch {
+            model.Failed { why, .. } if why != .Cancelled => fail credential_synthesis()
+            _ => ?
+        }
+    })
+}
+
+/// The prompt alone; a blank one is refused.
+pub fn save_synthesis_prompt(repo: state.Repo, prompt: str)
+needs { state.Disk, model.Bell } fails { model.Failed } {
+    if model.is_blank(prompt) { fail model.Failed { why: .Other, message: "Le prompt est vide" } }
+    let _ = repo.update_durably({ mut s => s.synthesis_settings.prompt = prompt.clone() })?
+}
+
+/// Uses the typed secret, else the stored key. Nothing is saved.
+pub fn test_synthesis_service(repo: state.Repo, settings: model.SynthesisSettings, secret: str)
+needs { model.Keys, Llm } fails { model.Failed } {
+    let key = synthesis_test_key(repo, secret)?
+    Llm.test(settings, key)?
+}
+
+/// The typed secret, else the stored key.
+pub fn synthesis_test_key(repo: state.Repo, secret: str) -> str needs { model.Keys } fails { model.Failed } {
+    if !secret.is_empty() { return secret.clone() }
+    stored_synthesis_key(repo)?
+}
+
+priv fn stored_synthesis_key(repo: state.Repo) -> str needs { model.Keys } fails { model.Failed } {
+    let .Some(key_ref) = repo.get().synthesis_settings.credential_ref else { fail credential_synthesis() }
+    let read = try model.Keys.read(.Synthesis, key_ref)
+    match read {
+        .Ok(key) => key
+        .Err(e) => {
+            if e.why == .Cancelled { fail e }
+            fail credential_synthesis()
+        }
+    }
+}

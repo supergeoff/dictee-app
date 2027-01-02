@@ -1,0 +1,15 @@
+namespace droid
+
+test "the journal gets the message and the cause" {
+    assert journal_text("perdu", .None, .None) == "perdu"
+    assert journal_text("perdu", .Some("java.lang.SecurityException"), .None) == "perdu (cause : SecurityException)"
+    assert journal_text("perdu", .Some("java.io.FileNotFoundException"), .Some("dossier illisible"))
+        == "perdu (cause : FileNotFoundException : dossier illisible)"
+    assert simple_name("a.b.Outer$$Inner") == "Inner"
+}
+
+test "the shown path is what follows the first colon" {
+    assert path_of_id("primary:Download/Dictée") == "Download/Dictée"
+    assert path_of_id("primary:a:b") == "a:b"
+    assert path_of_id("root") == "root"
+}

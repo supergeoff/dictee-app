@@ -1,0 +1,55 @@
+namespace model
+
+test "a file is prepared, then promoted, and calls are traced" {
+    provide { Folder.Memory } {
+        FolderFake.put_private("cache/a", [1, 2, 3])
+        Folder.write("f", "a.mp3", .Private { path: "cache/a" })?
+        let handle = Folder.open("f", "a.mp3")?
+        assert Folder.read(handle, 2)? == [1, 2]
+        assert Folder.read(handle, 2)? == [3]
+        assert Folder.read(handle, 2)? == []
+        Folder.close(handle)
+        let staged = Folder.prepare("f", "a.mp3", .Bytes { bytes: [9] })?
+        assert FolderFake.content("f", "a.mp3") == .Some([1, 2, 3])
+        let refused = try Folder.promote(staged, false)
+        assert refused.is_err()
+        Folder.promote(Folder.prepare("f", "a.mp3", .Bytes { bytes: [9] })?, true)?
+        assert Folder.list("f")? == [PhoneFile { file_name: "a.mp3", size: 1 }]
+        Folder.delete("f", "a.mp3")?
+        Folder.delete("f", "a.mp3")?
+        assert Folder.list("f")? == []
+        assert FolderFake.calls()[0] == "write f/a.mp3"
+    }
+}
+
+test "a failure is injected once, on one operation" {
+    provide { Folder.Memory } {
+        FolderFake.fail_next("list", Failed { why: .Phone, message: "perdu" })
+        let first = try Folder.list("f")
+        assert first.is_err()
+        assert Folder.list("f")? == []
+    }
+}
+
+test "keys, journal, clock, ids and bell" {
+    provide { Keys.Memory, Log.Memory, Now.Memory, Ids.Memory, Bell.Memory } {
+        let key_ref = Keys.save(.Synthesis, "secret")?
+        assert Keys.read(.Synthesis, key_ref)? == "secret"
+        let other = try Keys.read(.Transcription, key_ref)
+        assert other.is_err()
+        Keys.remove(.Synthesis, key_ref)?
+        let gone = try Keys.read(.Synthesis, key_ref)
+        assert gone.is_err()
+        Log.add(.Fs, "écrit")
+        Log.error(.Stt, "raté")
+        assert LogFake.lines() == ["FS écrit", "STT erreur : raté"]
+        NowFake.advance(1500)
+        NowFake.set_offset(3_600_000)
+        assert Now.ms() == 1500
+        assert Now.nanos() == 1_500_000_000
+        assert Now.local(Now.ms()).hour == 1
+        assert Ids.uuid() == "00000000-0000-4000-8000-000000000001"
+        Bell.ring()
+        assert BellFake.rings() == 1
+    }
+}

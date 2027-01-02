@@ -1,0 +1,192 @@
+/// The transcription of one task: submission, tracking, server cancellation and the VTT.
+namespace work
+
+priv const BUSY_SUSPENSION: str = "Le serveur de transcription est occupé. Relance quand il est disponible."
+priv const UNKNOWN_RESULT: str = "Résultat de l'envoi inconnu. Vérifie la tâche avant de la relancer."
+priv const NOT_FOUND: str = "Tâche introuvable sur le serveur. Vérifie le compte ou relance la transcription."
+
+priv fn busy_code(code: i32) -> bool { code == 429 || code == 502 || code == 503 || code == 504 }
+
+priv fn suspend_stt(c: Coordinator, local_id: str, reason: str) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let _ = update_task(c, local_id, { mut t =>
+        t.suspended = true
+        t.suspension_reason = .Some(reason.clone())
+    })?
+    .Suspended
+}
+
+priv fn submit(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    // The active task protects its MP3 against a recovery.
+    let verified = audio_matches(task)
+    alive()?
+    if !verified {
+        return suspend_stt(c, task.local_id, "Le MP3 a changé ou n'est plus accessible. Vérifie le fichier avant de relancer.")?
+    }
+    let submitting = update_task(c, task.local_id, { mut t => t.phase = .Submitting })?
+    if submitting.phase == .CancelRequested { return .Resume }
+    let attempt = try send_and_apply(c, submitting)
+    match attempt {
+        .Ok(outcome) => outcome
+        .Err(e) => submit_failure(c, task, submitting, e)?
+    }
+}
+
+priv fn send_and_apply(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let result = Stt.submit(task)?
+    alive()?
+    match result {
+        .Accepted { task: server } => apply_server(c, task.local_id, server)?
+        .DirectVtt { bytes } => {
+            let _ = update_task(c, task.local_id, { mut t => t.phase = .Saving })?
+            save_vtt(c, task.local_id, .Some(bytes))?
+        }
+        .BackgroundUnsupported => {
+            let _ = update_task(c, task.local_id, { mut t =>
+                t.phase = .Failed
+                t.error = .Some("Le serveur ne prend pas en charge les tâches en arrière-plan.")
+            })?
+            .Failed
+        }
+    }
+}
+
+priv fn submit_failure(c: Coordinator, task: model.TranscriptionTask, submitting: model.TranscriptionTask, e: model.Failed) -> RunOutcome
+needs { QueueEnv } fails { model.Failed } {
+    match e.why {
+        .Cancelled => fail e.clone()
+        .Http { code } => {
+            // A server busy with another client is not a failure: three spaced attempts, then a suspension.
+            if busy_code(code) {
+                let attempts = submitting.submit_attempts + 1
+                if attempts >= 3 {
+                    let _ = update_task(c, task.local_id, { mut t =>
+                        t.phase = .Pending
+                        t.suspended = true
+                        t.suspension_reason = .Some(BUSY_SUSPENSION)
+                        t.submit_attempts = attempts
+                        t.next_attempt_at_millis = .None
+                    })?
+                    return .Suspended
+                }
+                let delay = delay_after(attempts)
+                note(.Stt, task, "nouvelle tentative dans ${delay / 1000} s")
+                let due = model.Now.ms() + delay
+                let _ = update_task(c, task.local_id, { mut t =>
+                    t.phase = .Pending
+                    t.submit_attempts = attempts
+                    t.next_attempt_at_millis = .Some(due)
+                })?
+                return .Resume
+            }
+            let _ = update_task(c, task.local_id, { mut t =>
+                t.phase = .Failed
+                t.error = .Some(e.message.clone())
+            })?
+            .Failed
+        }
+        .Key => {
+            let _ = update_task(c, task.local_id, { mut t =>
+                t.phase = .Pending
+                t.suspended = true
+                t.suspension_reason = .Some(KEY_SUSPENSION)
+            })?
+            .Suspended
+        }
+        // Without a reliable answer the server may have accepted the MP3.
+        _ => {
+            let _ = update_task(c, task.local_id, { mut t =>
+                t.phase = .UnknownSubmission
+                t.suspended = true
+                t.suspension_reason = .Some(UNKNOWN_RESULT)
+            })?
+            .Suspended
+        }
+    }
+}
+
+priv fn client_failure(why: model.Why) -> bool { why is .Network | .Protocol | .Http { .. } }
+
+priv fn track(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let attempt = try fetch_and_apply(c, task)
+    match attempt {
+        .Ok(outcome) => outcome
+        .Err(e) => {
+            if !client_failure(e.why) { fail e }
+            if e.why == (model.Why.Http { code: 404 }) { return suspend_stt(c, task.local_id, NOT_FOUND)? }
+            .Resume
+        }
+    }
+}
+
+priv fn fetch_and_apply(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let server = Stt.get(task)?
+    alive()?
+    apply_server(c, task.local_id, server)?
+}
+
+priv fn cancel_on_server(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    if task.server_id.is_none() {
+        let _ = update_task(c, task.local_id, { mut t => t.phase = .Cancelled })?
+        return .Finished
+    }
+    if read_key(c, task.local_id)?.is_none() { return .Suspended }
+    let attempt = try cancel_and_apply(c, task)
+    match attempt {
+        .Ok(outcome) => outcome
+        .Err(e) => {
+            if e.why == .Key { return .Suspended }
+            if !client_failure(e.why) { fail e }
+            if e.why == (model.Why.Http { code: 404 }) {
+                return suspend_stt(c, task.local_id, "Tâche introuvable sur le serveur : l'annulation n'est pas confirmée. Vérifie le compte.")?
+            }
+            .Resume
+        }
+    }
+}
+
+priv fn cancel_and_apply(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let server = Stt.cancel(task)?
+    alive()?
+    match server.status {
+        // Even a ready result is not saved: the old VTT stays.
+        .Cancelled | .Completed => {
+            let _ = update_task(c, task.local_id, { mut t =>
+                t.phase = .Cancelled
+                t.error = .None
+                t.progress = server.progress
+            })?
+            .Finished
+        }
+        .Failed => {
+            let _ = update_task(c, task.local_id, { mut t =>
+                t.phase = .Failed
+                t.error = .None
+            })?
+            .Failed
+        }
+        .Queued | .InProgress => {
+            let _ = update_task(c, task.local_id, { mut t => t.progress = server.progress })?
+            .Resume
+        }
+    }
+}
+
+priv fn apply_server(c: Coordinator, local_id: str, server: ServerTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let phase: model.TranscriptionPhase = match server.status {
+        .Queued | .InProgress => .Tracking
+        .Completed => .Saving
+        .Failed => .Failed
+        .Cancelled => .Cancelled
+    }
+    let updated = update_task(c, local_id, { mut t =>
+        t.phase = phase
+        t.server_id = .Some(server.id.clone())
+        t.progress = server.progress
+    })?
+    if phase == .Saving && updated.phase == .Saving { return save_vtt(c, local_id, server.output)? }
+    match phase {
+        .Failed => .Failed
+        .Cancelled => .Finished
+        _ => .Resume
+    }
+}

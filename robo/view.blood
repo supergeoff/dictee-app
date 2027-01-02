@@ -1,0 +1,135 @@
+/// The view of `ui.android` without its Vulkan host, which this machine lacks: it opens, and takes every event.
+/// With `robo.pages`, each view also has its page, which reads the first message the application sends it.
+namespace robo
+
+/// The exports of the page, called by their C names as the real host does: `tools` copies `host/view.blood` here,
+/// and this folder must build before that copy exists.
+extern service Page {
+    fn open(snapshot: [u8]) -> u64 = "blood_android_open"
+    fn close(handle: u64) -> bool = "blood_android_close"
+    fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32 = "blood_android_event"
+    /// Not zero when the last export of this thread trapped, which only returns to its caller.
+    fn trapped() -> u32 = "blood_last_trap_code"
+}
+
+@export("Java_org_bloodlang_ui_BloodView_open")
+pub fn view_open(env: u64, _class: u64, _context: u64, state: u64, _encoded: bool, _translucent: bool) -> i64 {
+    let token = 1i64
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            let given = if state == 0u64 { "rien" } else { std.text.from_utf8_lossy(droid.Java.bytes(droid.Obj.from_raw(state))) }
+            try {
+                put_property("robo.given", given)?
+                if property("robo.pages")? == .Some("oui") { provide { Page } { token = Page.open([]).to_i64() } }
+            } catch { e => droid.died<()>(e) }
+        }
+    } }
+    // The token of a view is its page, as in the real host; 1 stands for no page.
+    token
+}
+
+@export("Java_org_bloodlang_ui_BloodView_typeface")
+pub fn view_typeface(_env: u64, _class: u64, _token: i64, _face: i32) -> u64 { 0 }
+
+@export("Java_org_bloodlang_ui_BloodView_close")
+pub fn view_close(_env: u64, _class: u64, token: i64) {
+    if token != 1 { provide { std.Unsafe, Page } { let _ = Page.close(token.to_u64()) } }
+}
+
+@export("Java_org_bloodlang_ui_BloodView_window")
+pub fn view_window(_env: u64, _class: u64, _token: i64, _surface: u64, _w: i32, _h: i32, _scale: f32) -> bool { false }
+
+@export("Java_org_bloodlang_ui_BloodView_event")
+pub fn view_event(env: u64, _class: u64, token: i64, kind: i32, mods: i32, a: i32, b: i32, _ns: i64, text: u64, _surface: u64, _reduced: bool) -> i32 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            if kind == 265 && a == app.VIEW_HELLO && token != 1 {
+                let bytes = droid.Java.bytes(droid.Obj.from_raw(text))
+                let whole = false
+                provide { Page } {
+                    let _ = Page.event(token.to_u64(), kind.to_u32(), 0u32, a, b, 0u64, false, bytes.view_of())
+                    whole = Page.trapped() == 0u32
+                }
+                if whole { put_property("robo.hellos", "${hellos_read()?}+")? }
+            }
+            if kind == 265 && a == app.VIEW_DOCUMENT { put_property("robo.heights", "${heights_told()?}+")? }
+            // The keys pressed, and what the TextView says before one: `keys_heard` reads them.
+            if kind == 7 || kind == 265 && a == MARKER {
+                put_heard("${keys_heard()?}$kind/$mods/$a/$b ")?
+            }
+            // The touches: `touches_heard` reads them.
+            if kind >= 3 && kind <= 6 || kind == 12 || kind == 259 { put_property("robo.touched", "${touches_heard()?}$kind/${mods & 0x3fffff}/$a/$b ")? }
+            // STOP_FLING: whether a fling follows depends on when the frames come, and its scrolls would fall into the next gesture.
+            let still = if kind == 6 { 64i32 } else { 0i32 }
+            // REQ_BACK, in the tests where a page can close.
+            if property("robo.closes")? == .Some("oui") { 32 | still } else { still }
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+fn put_heard(all: str) needs { droid.Java } fails { droid.Thrown } { put_property("robo.heard", all)? }
+
+/// A "+" for each height of the synthesis told to the page.
+fn heights_told() -> str needs { droid.Java } fails { droid.Thrown } { property("robo.heights")? ?? "" }
+
+fn put_property(name: str, value: str) needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.Java.static_call("java/lang/System.setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        [.Text { s: name.clone() }, .Text { s: value.clone() }])?
+}
+
+fn property(name: str) -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    let value = droid.Java.static_call("java/lang/System.getProperty(Ljava/lang/String;)Ljava/lang/String;", [.Text { s: name.clone() }])?.as_obj()
+    if value.is_null() { .None } else { .Some(droid.Java.text(value)) }
+}
+
+/// A "+" for each first message that a page read to its end.
+fn hellos_read() -> str needs { droid.Java } fails { droid.Thrown } { property("robo.hellos")? ?? "" }
+
+/// What `view_event` heard since `forget_keys`, each as `kind/mods/a/b `.
+fn keys_heard() -> str needs { droid.Java } fails { droid.Thrown } { property("robo.heard")? ?? "" }
+
+/// The touches, told the same way. A scroll, 6, has its step as `phase << 16`: 2 began, 3 changed, 5 ended, 6 cancelled.
+fn touches_heard() -> str needs { droid.Java } fails { droid.Thrown } { property("robo.touched")? ?? "" }
+
+fn forget_keys() needs { droid.Java } fails { droid.Thrown } { put_heard("")? }
+
+/// Presses then releases a key in the window of `activity`, as Android does.
+fn stroke(activity: droid.Obj, code: i32, meta: i32 = 0) needs { droid.Java } fails { droid.Thrown } {
+    for action in 0i32..2i32 {
+        let event = droid.Java.make("android/view/KeyEvent(JJIIII)",
+            [.Long { v: 0 }, .Long { v: 0 }, .Int { v: action }, .Int { v: code }, .Int { v: 0 }, .Int { v: meta }])?
+        // The window remembers the first one, which the second needs to count as a whole press.
+        let _ = droid.bool(activity, "android/app/Activity.dispatchKeyEvent(Landroid/view/KeyEvent;)Z", [.Obj { o: event }])?
+    }
+}
+
+@export("Java_org_bloodlang_ui_BloodView_readerState")
+pub fn view_reader(_env: u64, _class: u64, _token: i64) -> u64 { 0 }
+
+@export("Java_org_bloodlang_ui_BloodView_editorState")
+pub fn view_editor(_env: u64, _class: u64, _token: i64) -> u64 { 0 }
+
+/// What the test wrote in `robo.save`, for the Bundle of the activity.
+@export("Java_org_bloodlang_ui_BloodView_save")
+pub fn view_save(env: u64, _class: u64, _token: i64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let .Some(text) = property("robo.save")? else { return 0u64 }
+            droid.obj(droid.string(text)?, "java/lang/String.getBytes()[B", [])?.raw()
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// No frame drawn yet.
+@export("Java_org_bloodlang_ui_BloodView_lastFrameWaitNs")
+pub fn view_wait(_env: u64, _class: u64, _token: i64) -> i64 { -1 }
+
+/// Nothing reported, as for an app that answers with `Surface.requests`.
+@export("Java_org_bloodlang_ui_BloodView_nextWakeDelayNs")
+pub fn view_wake(_env: u64, _class: u64, _token: i64) -> i64 { -2 }
+
+@export("Java_org_bloodlang_ui_BloodView_frameRateHint")
+pub fn view_rate(_env: u64, _class: u64, _token: i64) -> i64 { -1 }

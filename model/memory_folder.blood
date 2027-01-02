@@ -1,0 +1,172 @@
+/// The phone folder in memory, shared by every task of the test.
+namespace model
+
+/// What a test does and sees on the memory folder.
+pub shareable service FolderFake {
+    fn put(folder: str, name: str, bytes: [u8]);
+    fn content(folder: str, name: str) -> Option<Vec<u8>>;
+    fn put_private(path: str, bytes: [u8]);
+    /// The next call of this operation fails.
+    fn fail_next(op: str, failure: Failed);
+    /// One line per call, such as `open folder/name`.
+    fn calls() -> Vec<str>;
+}
+
+priv struct Reader {
+    data: Vec<u8>
+    at: u64 = 0
+}
+
+priv struct Staged {
+    folder: str
+    name: str
+    bytes: Vec<u8>
+}
+
+priv struct Disk {
+    /// By folder, then by name.
+    folders: Map<str, Map<str, Vec<u8>>> = Map.new()
+    private_files: Map<str, Vec<u8>> = Map.new()
+    readers: Map<u64, Reader> = Map.new()
+    staged: Map<u64, Staged> = Map.new()
+    failures: Map<str, Failed> = Map.new()
+    calls: Vec<str> = []
+    handles: u64 = 0
+}
+
+priv fn missing(what: str) -> Failed { Failed { why: .Phone, message: "Fichier introuvable : $what" } }
+
+/// Traces the call, then raises the failure injected for this operation.
+priv fn enter(mut d: Disk, op: str, what: str) fails { Failed } {
+    d.calls.push("$op $what")
+    if d.failures.shift_remove(op) is .Some(f) { fail f.clone() }
+}
+
+priv fn files_of(d: Disk, folder: str) -> Map<str, Vec<u8>> {
+    d.folders.get_cloned(folder) ?? Map.new()
+}
+
+priv fn store(mut d: Disk, folder: str, name: str, move bytes: Vec<u8>) {
+    let files = files_of(d, folder)
+    files.insert(name.clone(), bytes)
+    d.folders.insert(folder.clone(), files)
+}
+
+priv fn resolve(d: Disk, content: Content) -> Vec<u8> fails { Failed } {
+    match content {
+        .Bytes { bytes } => bytes.clone()
+        .Private { path } => {
+            let .Some(bytes) = d.private_files.get_cloned(path) else { fail missing(path) }
+            bytes
+        }
+    }
+}
+
+pub layer Folder.Memory: Folder, FolderFake {
+    let disk: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex<Disk>(Disk {})
+
+    fn list(folder: str) -> Vec<PhoneFile> fails { Failed } {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            enter(mut d, "list", folder)?
+            let out: Vec<PhoneFile> = []
+            files_of(d, folder).for_each({ name, bytes =>
+                out.push(PhoneFile { file_name: name.clone(), size: bytes.len().to_i64() })
+            })
+            out
+        })
+    }
+
+    fn open(folder: str, name: str) -> u64 fails { Failed } {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            enter(mut d, "open", "$folder/$name")?
+            let .Some(data) = files_of(d, folder).get_cloned(name) else { fail missing(name) }
+            d.handles += 1
+            d.readers.insert(d.handles, Reader { data })
+            d.handles
+        })
+    }
+
+    fn read(handle: u64, max: u64) -> Vec<u8> fails { Failed } {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            enter(mut d, "read", "$handle")?
+            let .Some(reader) = d.readers.shift_remove(handle) else { fail missing("$handle") }
+            let at = reader.at
+            let end = at + std.num.min(max, reader.data.len() - at)
+            let block: Vec<u8> = reader.data[at..end].to_vec()
+            d.readers.insert(handle, Reader { data: reader.data.clone(), at: end })
+            block
+        })
+    }
+
+    fn close(handle: u64) {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            d.calls.push("close $handle")
+            let _ = d.readers.shift_remove(handle)
+        })
+    }
+
+    fn write(folder: str, name: str, content: Content) fails { Failed } {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            enter(mut d, "write", "$folder/$name")?
+            let bytes = resolve(d, content)?
+            store(mut d, folder, name, move bytes)
+        })
+    }
+
+    fn prepare(folder: str, name: str, content: Content) -> u64 fails { Failed } {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            enter(mut d, "prepare", "$folder/$name")?
+            let bytes = resolve(d, content)?
+            d.handles += 1
+            d.staged.insert(d.handles, Staged { folder: folder.clone(), name: name.clone(), bytes })
+            d.handles
+        })
+    }
+
+    fn promote(handle: u64, replace: bool) fails { Failed } {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            enter(mut d, "promote", "$handle")?
+            let .Some(staged) = d.staged.shift_remove(handle) else { fail missing("$handle") }
+            if !replace && files_of(d, staged.folder).contains(staged.name) {
+                fail Failed { why: .Phone, message: "Le fichier « ${staged.name} » existe déjà dans le dossier du téléphone." }
+            }
+            store(mut d, staged.folder, staged.name, staged.bytes.clone())
+        })
+    }
+
+    fn abandon(handle: u64) {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            d.calls.push("abandon $handle")
+            let _ = d.staged.shift_remove(handle)
+        })
+    }
+
+    fn delete(folder: str, name: str) fails { Failed } {
+        std.sync.Shared.with_mutex(disk, { mut d =>
+            enter(mut d, "delete", "$folder/$name")?
+            let files = files_of(d, folder)
+            let _ = files.shift_remove(name)
+            d.folders.insert(folder.clone(), files)
+        })
+    }
+
+    fn put(folder: str, name: str, bytes: [u8]) {
+        std.sync.Shared.with_mutex(disk, { mut d => store(mut d, folder, name, bytes.to_vec()) })
+    }
+
+    fn content(folder: str, name: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(disk, { mut d => files_of(d, folder).get_cloned(name) })
+    }
+
+    fn put_private(path: str, bytes: [u8]) {
+        std.sync.Shared.with_mutex(disk, { mut d => d.private_files.insert(path.clone(), bytes.to_vec()) })
+    }
+
+    fn fail_next(op: str, failure: Failed) {
+        std.sync.Shared.with_mutex(disk, { mut d => d.failures.insert(op.clone(), failure.clone()) })
+    }
+
+    fn calls() -> Vec<str> {
+        std.sync.Shared.with_mutex(disk, { mut d => d.calls.clone() })
+    }
+}

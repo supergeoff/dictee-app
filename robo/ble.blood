@@ -1,0 +1,440 @@
+/// The link with the box over the Bluetooth of Robolectric: the generated classes `Gatt` and `Scan` carry every
+/// callback, and a whole box is played on the thread of the test while the link runs on another one.
+namespace robo
+
+priv const BOX: str = "AA:BB:CC:00:11:22"
+priv const BLE_NAME: str = "20260101120000"
+priv const GATT_CLASS: str = "android/bluetooth/BluetoothGatt"
+priv const HEAR: str = "android/bluetooth/BluetoothGattCallback"
+priv const CHARACTERISTIC_CLASS: str = "android/bluetooth/BluetoothGattCharacteristic"
+priv const SHADOW_GATT: str = "org/robolectric/shadows/ShadowBluetoothGatt"
+priv const SHADOW_DEVICE: str = "org/robolectric/shadows/ShadowBluetoothDevice"
+priv const SHADOW_ADAPTER: str = "org/robolectric/shadows/ShadowBluetoothAdapter"
+
+priv layer droid.ble.ReadingStore.Accepting: droid.ble.ReadingStore {
+    fn save(reading: box.BoxReading) -> bool fails { model.Failed } { !reading.address.is_empty() }
+}
+
+priv fn ble_shadow(o: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("org/robolectric/shadow/api/Shadow.extract(Ljava/lang/Object;)Ljava/lang/Object;", [.Obj { o }])?.as_obj()
+}
+
+priv fn ble_adapter() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(droid.system_service("bluetooth")?, "android/bluetooth/BluetoothManager.getAdapter()Landroid/bluetooth/BluetoothAdapter;", [])?
+}
+
+priv fn ble_enable(on: bool) needs { droid.Java } fails { droid.Thrown } {
+    droid.unit(ble_shadow(ble_adapter()?)?, "$SHADOW_ADAPTER.setEnabled(Z)V", [.Bool { v: on }])?
+}
+
+priv fn ble_device() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(ble_adapter()?, "android/bluetooth/BluetoothAdapter.getRemoteDevice(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;", [.Text { s: BOX }])?
+}
+
+priv fn ble_uuid(short: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("java/util/UUID.fromString(Ljava/lang/String;)Ljava/util/UUID;",
+        [.Text { s: "0000$short-0000-1000-8000-00805f9b34fb" }])?.as_obj()
+}
+
+priv fn ble_characteristic(service: droid.Obj, short: str, properties: i32) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    // PERMISSION_WRITE.
+    let made = droid.Java.make("$CHARACTERISTIC_CLASS(Ljava/util/UUID;II)", [.Obj { o: ble_uuid(short)? }, .Int { v: properties }, .Int { v: 16 }])?
+    if properties == 16 {
+        let descriptor = droid.Java.make("android/bluetooth/BluetoothGattDescriptor(Ljava/util/UUID;I)", [.Obj { o: ble_uuid("2902")? }, .Int { v: 16 }])?
+        let _ = droid.bool(made, "$CHARACTERISTIC_CLASS.addDescriptor(Landroid/bluetooth/BluetoothGattDescriptor;)Z", [.Obj { o: descriptor }])?
+    }
+    let _ = droid.bool(service, "android/bluetooth/BluetoothGattService.addCharacteristic(L$CHARACTERISTIC_CLASS;)Z", [.Obj { o: made }])?
+    droid.Java.keep(made)
+}
+
+/// The box as the phone sees it, for the connection of the moment.
+struct PlayedBox {
+    gatt: droid.Obj = droid.NULL
+    callback: droid.Obj = droid.NULL
+    command: droid.Obj = droid.NULL
+    audio: droid.Obj = droid.NULL
+    /// The last frame answered.
+    answered: Vec<u8> = []
+}
+
+/// Waits for the connection number `count`, gives it the services of a box and says it is connected.
+priv fn ble_accept(count: i32) -> PlayedBox needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let device = droid.Java.keep(ble_device()?)
+    until("connexion") { =>
+        try { droid.int(droid.obj(ble_shadow(device)?, "$SHADOW_DEVICE.getBluetoothGatts()Ljava/util/List;", [])?, "java/util/List.size()I", [])? >= count } catch { e => droid.died(e) }
+    }
+    let all = droid.obj(ble_shadow(device)?, "$SHADOW_DEVICE.getBluetoothGatts()Ljava/util/List;", [])?
+    let gatt = droid.Java.keep(droid.obj(all, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: count - 1 }])?)
+    let seen = ble_shadow(gatt)?
+    let callback = droid.Java.keep(droid.obj(seen, "$SHADOW_GATT.getGattCallback()Landroid/bluetooth/BluetoothGattCallback;", [])?)
+    let service = droid.Java.make("android/bluetooth/BluetoothGattService(Ljava/util/UUID;I)", [.Obj { o: ble_uuid("ffe0")? }, .Int { v: 0 }])?
+    // PROPERTY_WRITE_NO_RESPONSE and PROPERTY_NOTIFY.
+    let _ = ble_characteristic(service, "b0b1", 4)?
+    let command = ble_characteristic(service, "b0b2", 16)?
+    let audio = ble_characteristic(service, "b0b4", 16)?
+    droid.unit(seen, "$SHADOW_GATT.addDiscoverableService(Landroid/bluetooth/BluetoothGattService;)V", [.Obj { o: service }])?
+    let played = PlayedBox { gatt, callback, command, audio }
+    ble_state(played, 0, 2)?
+    played
+}
+
+priv fn ble_state(b: PlayedBox, status: i32, state: i32) needs { droid.Java } fails { droid.Thrown } {
+    droid.unit(b.callback, "$HEAR.onConnectionStateChange(L$GATT_CLASS;II)V", [.Obj { o: b.gatt }, .Int { v: status }, .Int { v: state }])?
+}
+
+priv fn ble_notify(b: PlayedBox, characteristic: droid.Obj, move bytes: Vec<u8>) needs { droid.Java } fails { droid.Thrown } {
+    droid.unit(b.callback, "$HEAR.onCharacteristicChanged(L$GATT_CLASS;L$CHARACTERISTIC_CLASS;[B)V",
+        [.Obj { o: b.gatt }, .Obj { o: characteristic }, .Bytes { b: move bytes }])?
+}
+
+priv fn ble_reply(b: PlayedBox, cmd: u8, payload: [u8]) needs { droid.Java } fails { droid.Thrown } {
+    ble_notify(b, b.command, box.device_frame(cmd, payload))?
+}
+
+priv fn ble_audio() -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xf3]
+    for i in 2u64..600 { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// Answers the frame just written, if a new one was. The listing and the file hold one recording of 600 bytes.
+priv fn ble_answer(mut b: PlayedBox) needs { droid.Java } fails { droid.Thrown } {
+    let written = droid.obj(ble_shadow(b.gatt)?, "$SHADOW_GATT.getLatestWrittenBytes()[B", [])?
+    if written.is_null() { return }
+    let frame = droid.Java.bytes(written)
+    // The descriptor writes show here too.
+    if frame.len() < 4 || frame == b.answered { return }
+    b.answered = frame.clone()
+    let cmd = frame[3]
+    if cmd == box.CMD_INFO {
+        let status: Vec<u8> = Vec.filled(52, 0)
+        status[9] = 80
+        ble_reply(b, cmd, status)?
+    } else if cmd == box.CMD_BIND_READ {
+        ble_reply(b, cmd, [49, 50, 51, 52])?
+    } else if cmd == box.CMD_LIST {
+        let entry: Vec<u8> = [0]
+        for c in std.bytes.of_str(BLE_NAME) { entry.push(c) }
+        for byte in [0u8, 0, 2, 88] { entry.push(byte) }
+        ble_reply(b, cmd, entry)?
+        ble_reply(b, cmd, [2])?
+    } else if cmd == box.CMD_FILE {
+        // Accepted, 600 bytes, then the audio in packets of 244 bytes and the end frame.
+        ble_reply(b, cmd, [0, 0, 0, 2, 88])?
+        let audio = ble_audio()
+        ble_notify(b, b.audio, audio.slice(0, 244))?
+        ble_notify(b, b.audio, audio.slice(244, 488))?
+        ble_notify(b, b.audio, audio.slice(488, 600))?
+        ble_reply(b, cmd, [2])?
+    } else {
+        ble_reply(b, cmd, [0])?
+    }
+}
+
+/// Handshake, listing and download of the whole box; what it got, or the message of the failure.
+priv fn ble_recover(c: droid.ble.BoxConnection, dir: str) -> str
+needs { droid.ble.Radio, droid.ble.ReadingStore, model.Log, model.Now, model.Bell, std.sys.Fs } {
+    try {
+        let hold = c.hold(BOX)?
+        let summary = try {
+            provide { box.Link.Live(hold.wire()) } {
+                let entries = box.list_records()?
+                let got = box.download(entries[0].name, entries[0].size, dir, { _, _ => () })?
+                let size: i64 = if got is .Ok { size, .. } { size } else { 0 }
+                "${entries.len()} ${entries[0].name} $size"
+            }
+        } catch { model.Failed { message, .. } => message.clone() }
+        c.done(move hold, .None)
+        summary
+    } catch { model.Failed { message, .. } => message.clone() }
+}
+
+/// Waits for one notification, so that the cut arrives while the link listens.
+priv fn ble_listen(c: droid.ble.BoxConnection) -> str
+needs { droid.ble.Radio, droid.ble.ReadingStore, model.Log, model.Now, model.Bell } {
+    try {
+        let hold = c.hold(BOX)?
+        let heard = try {
+            provide { box.Link.Live(hold.wire()) } {
+                let first = box.Link.next(20_000)?
+                let second = box.Link.next(20_000)?
+                let a: u64 = if first is .Got(n) { n.bytes.len() } else { 0 }
+                if second is .Closed { "$a closed" } else { "$a open" }
+            }
+        } catch { model.Failed { message, .. } => message.clone() }
+        c.done(move hold, .None)
+        heard
+    } catch { model.Failed { message, .. } => message.clone() }
+}
+
+priv fn ble_hand(jobs: std.sync.Channel<droid.ble.BoxConnection>, move c: droid.ble.BoxConnection) {
+    match move jobs.send(move c) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.release()
+    }
+}
+
+/// The connection shared with the task that runs the link.
+priv fn ble_recover_on(jobs: std.sync.Channel<droid.ble.BoxConnection>, dir: str) -> str
+needs { droid.ble.Radio, droid.ble.ReadingStore, model.Log, model.Now, model.Bell, std.sys.Fs } {
+    let c = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return "closed" }
+    defer c.release()
+    ble_recover(c, dir)
+}
+
+priv fn ble_listen_on(jobs: std.sync.Channel<droid.ble.BoxConnection>) -> str
+needs { droid.ble.Radio, droid.ble.ReadingStore, model.Log, model.Now, model.Bell } {
+    let c = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return "closed" }
+    defer c.release()
+    ble_listen(c)
+}
+
+@export("Java_top_supergeoff_dictee_RoboBle_wholeBox")
+pub fn ble_whole_box(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            provide { droid.ble.Radio.Live, droid.ble.ReadingStore.Accepting, model.Log.Memory, model.Now.Memory, model.Bell.Memory, std.sys.Host, std.tasks.PoolTasks } { try {
+                ble_enable(true)?
+                let cache = droid.obj(droid.Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+                let dir = droid.text(cache, "java/io/File.getAbsolutePath()Ljava/lang/String;", [])? ?? ""
+                let publisher = box.Publisher.new()
+                defer publisher.release()
+                let c = droid.ble.BoxConnection.new(publisher.share())
+                defer c.release()
+                let spoken = droid.Java.keep(droid.Java.static_call("java/util/Locale.getDefault()Ljava/util/Locale;", [])?.as_obj())
+                speak(droid.Java.static_call("java/util/Locale.forLanguageTag(Ljava/lang/String;)Ljava/util/Locale;", [.Text { s: "ar-EG" }])?.as_obj())?
+                let jobs = std.sync.Channel<droid.ble.BoxConnection>.new(1)
+                defer jobs.close_drain() { move left => left.release() }
+                ble_hand(jobs, c.share())
+                let summary = scope {
+                    let link = fork { ble_recover_on(jobs, dir) }
+                    try {
+                        let played = ble_accept(1)?
+                        while !std.tasks.Task.is_finished(link) {
+                            ble_answer(mut played)?
+                            std.sys.Clock.sleep(std.time.millis(2))
+                        }
+                    } catch { e => droid.died<()>(e) }
+                    std.tasks.Task.join_ok(move link)
+                }
+                assert summary == "1 $BLE_NAME 600"
+                assert c.status() == .Connected
+                assert publisher.publication() is .Some(p) && p.reading.status.battery_percent == 80
+                let written = std.sys.Fs.read("$dir/$BLE_NAME.mp3") ?? Vec.new<u8>()
+                assert written == ble_audio()
+                let journal = std.text.join(model.LogFake.lines(), "\n")
+                assert journal.contains("connexion à $BOX")
+                assert journal.contains("MTU 247 (statut 0)")
+                assert journal.contains("rôle FILE_AUDIO")
+                assert journal.contains("notifications activées sur 0000b0b2")
+                // `%d` follows the language of the phone, the other numbers do not.
+                assert journal.contains("(handle 0x") && journal.contains(", statut ٠)") && !journal.contains(", statut 0)")
+                speak(spoken)?
+                try { c.close()? } catch { model.Failed { .. } => assert false }
+                assert c.status() == .Offline
+                passed("RoboBle.wholeBox")?
+            } catch { e => droid.died(e) } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboBle_cut")
+pub fn ble_cut(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            provide { droid.ble.Radio.Live, droid.ble.ReadingStore.Accepting, model.Log.Memory, model.Now.Memory, model.Bell.Memory, std.sys.Clock.Live, std.tasks.PoolTasks } { try {
+                ble_enable(true)?
+                let publisher = box.Publisher.new()
+                defer publisher.release()
+                let c = droid.ble.BoxConnection.new(publisher.share())
+                defer c.release()
+                let jobs = std.sync.Channel<droid.ble.BoxConnection>.new(1)
+                defer jobs.close_drain() { move left => left.release() }
+                ble_hand(jobs, c.share())
+                let (heard, played) = scope {
+                    let link = fork { ble_listen_on(jobs) }
+                    let played = PlayedBox {}
+                    try {
+                        played = ble_accept(1)?
+                        let told = false
+                        while !std.tasks.Task.is_finished(link) {
+                            ble_answer(mut played)?
+                            // Once the handshake is over: one notification, then the cut.
+                            if !told && c.status() == .Connected {
+                                ble_notify(played, played.command, [1, 2, 3])?
+                                ble_state(played, 8, 0)?
+                                told = true
+                            }
+                            std.sys.Clock.sleep(std.time.millis(2))
+                        }
+                    } catch { e => droid.died<()>(e) }
+                    (std.tasks.Task.join_ok(move link), played)
+                }
+                assert heard == "3 closed"
+                assert c.status() == .Offline
+                assert publisher.publication() == .None
+                assert std.text.join(model.LogFake.lines(), "\n").contains("liaison Bluetooth coupée (statut 8)")
+                // A late callback of a closed link reaches nothing.
+                try { c.close()? } catch { model.Failed { .. } => assert false }
+                ble_notify(played, played.command, [4])?
+                ble_state(played, 0, 0)?
+                passed("RoboBle.cut")?
+            } catch { e => droid.died(e) } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboBle_refusals")
+pub fn ble_refusals(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            provide { droid.ble.Radio.Live, droid.ble.ReadingStore.Accepting, model.Log.Memory, model.Now.Memory, model.Bell.Memory, std.sys.Host } { try {
+                let c = droid.ble.BoxConnection.new(box.Publisher.new())
+                defer c.release()
+                ble_enable(false)?
+                let r1 = ble_recover(c, "/nowhere")
+                assert r1 == "Bluetooth désactivé"
+                ble_enable(true)?
+                droid.unit(ble_shadow(ble_device()?)?, "$SHADOW_DEVICE.setShouldThrowSecurityExceptions(Z)V", [.Bool { v: true }])?
+                let r2 = ble_recover(c, "/nowhere")
+                assert r2 == "Bluetooth connect permission required."
+                assert c.status() == .Offline
+                assert std.text.join(model.LogFake.lines(), "\n").contains("erreur : Bluetooth connect permission required.")
+                droid.unit(ble_shadow(ble_device()?)?, "$SHADOW_DEVICE.setShouldThrowSecurityExceptions(Z)V", [.Bool { v: false }])?
+                // The message of the exception is what is shown and journaled.
+                let r3 = try {
+                    c.done(c.hold("nulle part")?, .None)
+                    ""
+                } catch { model.Failed { message, .. } => message.clone() }
+                assert r3 == "nulle part is not a valid Bluetooth address"
+                passed("RoboBle.refusals")?
+            } catch { e => droid.died(e) } }
+        }
+    } }
+}
+
+/// One advertisement of the device, given to every search under way.
+priv fn ble_advertise(move record: Vec<u8>) needs { droid.Java } fails { droid.Thrown } {
+    let parsed = droid.Java.static_call("android/bluetooth/le/ScanRecord.parseFromBytes([B)Landroid/bluetooth/le/ScanRecord;", [.Bytes { b: move record }])?.as_obj()
+    let result = droid.Java.make("android/bluetooth/le/ScanResult(Landroid/bluetooth/BluetoothDevice;Landroid/bluetooth/le/ScanRecord;IJ)",
+        [.Obj { o: ble_device()? }, .Obj { o: parsed }, .Int { v: -50 }, .Long { v: 1 }])?
+    let scanner = droid.obj(ble_adapter()?, "android/bluetooth/BluetoothAdapter.getBluetoothLeScanner()Landroid/bluetooth/le/BluetoothLeScanner;", [])?
+    let callbacks = droid.obj(ble_shadow(scanner)?, "org/robolectric/shadows/ShadowBluetoothLeScanner.getScanCallbacks()Ljava/util/Set;", [])?
+    for callback in droid.Java.items(droid.obj(callbacks, "java/util/Set.toArray()[Ljava/lang/Object;", [])?) {
+        // CALLBACK_TYPE_ALL_MATCHES.
+        droid.unit(callback, "android/bluetooth/le/ScanCallback.onScanResult(ILandroid/bluetooth/le/ScanResult;)V", [.Int { v: 1 }, .Obj { o: result }])?
+        droid.unit(callback, "android/bluetooth/le/ScanCallback.onScanFailed(I)V", [.Int { v: 1 }])?
+    }
+}
+
+priv fn ble_next(mut s: droid.ble.BoxSearch) -> str needs { droid.ble.Radio, model.Now } {
+    try { if s.next(100)? is .Some(f) { "${f.name} ${f.address}" } else { "" } } catch { model.Failed { .. } => "cancelled" }
+}
+
+@export("Java_top_supergeoff_dictee_RoboBle_search")
+pub fn ble_search(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            provide { droid.ble.Radio.Live, model.Now.Memory } { try {
+                ble_enable(true)?
+                let .Some(s) = droid.ble.BoxSearch.start() else { assert false; return }
+                // Manufacturer data 0x1116, without a name.
+                ble_advertise([3, 0xff, 0x16, 0x11])?
+                assert ble_next(mut s) == "MECHEN $BOX"
+                ble_advertise([3, 0xff, 0x16, 0x11])?
+                assert ble_next(mut s) == ""
+                assert s.seen_count() == 1
+                s.stop()
+                let .Some(again) = droid.ble.BoxSearch.start() else { assert false; return }
+                // The complete local name `MECHEN V05`.
+                ble_advertise([11, 9, 'M', 'E', 'C', 'H', 'E', 'N', ' ', 'V', '0', '5'])?
+                assert ble_next(mut again) == "MECHEN V05 $BOX"
+                again.stop()
+
+                assert droid.ble.connected_boxes().is_empty()
+                let device = ble_device()?
+                droid.unit(ble_shadow(device)?, "$SHADOW_DEVICE.setName(Ljava/lang/String;)V", [.Text { s: "MECHEN V05" }])?
+                // PROFILE GATT, STATE_CONNECTED.
+                droid.unit(ble_shadow(droid.system_service("bluetooth")?)?, "org/robolectric/shadows/ShadowBluetoothManager.addDevice(IILandroid/bluetooth/BluetoothDevice;)V",
+                    [.Int { v: 7 }, .Int { v: 2 }, .Obj { o: device }])?
+                assert droid.ble.connected_boxes() == [droid.ble.Found { name: "MECHEN V05", address: BOX }]
+                passed("RoboBle.search")?
+            } catch { e => droid.died(e) } }
+        }
+    } }
+}
+
+/// Listens until the cancellation; the class of the failure.
+priv fn ble_wait_on(jobs: std.sync.Channel<droid.ble.BoxConnection>) -> model.Why
+needs { droid.ble.Radio, droid.ble.ReadingStore, model.Log, model.Now, model.Bell } {
+    let c = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .Other }
+    defer c.release()
+    try {
+        let hold = c.hold(BOX)?
+        let ended: Result<(), model.Failed> = try {
+            provide { box.Link.Live(hold.wire()) } { while box.Link.next(20_000)? is .Got(_) {} }
+        }
+        let failure: Option<model.Failed> = if ended is .Err(e) { .Some(e.clone()) } else { .None }
+        c.done(move hold, failure)
+        if failure is .Some(e) { e.why } else { .Other }
+    } catch { model.Failed { why, .. } => why }
+}
+
+/// A cancellation during the connection, then during a wait: the GATT is closed and the gate is free
+@export("Java_top_supergeoff_dictee_RoboBle_cancelled")
+pub fn ble_cancelled(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            provide { droid.ble.Radio.Live, droid.ble.ReadingStore.Accepting, model.Log.Memory, model.Now.Memory, model.Bell.Memory, std.sys.Host, std.tasks.PoolTasks } { try {
+                ble_enable(true)?
+                let c = droid.ble.BoxConnection.new(box.Publisher.new())
+                defer c.release()
+                let jobs = std.sync.Channel<droid.ble.BoxConnection>.new(1)
+                defer jobs.close_drain() { move left => left.release() }
+                for connected in [false, true] {
+                    ble_hand(jobs, c.share())
+                    let started = std.sys.Clock.now()
+                    let why = scope {
+                        let tok = std.tasks.scope_token()
+                        let link = fork { ble_wait_on(jobs) }
+                        try {
+                            if connected {
+                                let played = ble_accept(2)?
+                                while c.status() != .Connected && !std.tasks.Task.is_finished(link) {
+                                    ble_answer(mut played)?
+                                    std.sys.Clock.sleep(std.time.millis(2))
+                                }
+                            } else {
+                                let device = droid.Java.keep(ble_device()?)
+                                until("connexion") { =>
+                                    try { droid.int(droid.obj(ble_shadow(device)?, "$SHADOW_DEVICE.getBluetoothGatts()Ljava/util/List;", [])?, "java/util/List.size()I", [])? >= 1 } catch { e => droid.died(e) }
+                                }
+                            }
+                        } catch { e => droid.died<()>(e) }
+                        tok.cancel()
+                        std.tasks.Task.join_ok(move link)
+                    }
+                    assert why == .Cancelled
+                    assert c.status() == .Offline
+                    assert std.sys.Clock.now() - started < 10_000_000_000
+                    let all = droid.obj(ble_shadow(ble_device()?)?, "$SHADOW_DEVICE.getBluetoothGatts()Ljava/util/List;", [])?
+                    let last = droid.obj(all, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: if connected { 1 } else { 0 } }])?
+                    assert droid.bool(ble_shadow(last)?, "$SHADOW_GATT.isClosed()Z", [])?
+                }
+                assert !std.text.join(model.LogFake.lines(), "\n").contains("erreur")
+                try { c.close()? } catch { model.Failed { .. } => assert false }
+                passed("RoboBle.cancelled")?
+            } catch { e => droid.died(e) } }
+        }
+    } }
+}
+
+/// Changes the language of the phone.
+priv fn speak(locale: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.Java.static_call("java/util/Locale.setDefault(Ljava/util/Locale;)V", [.Obj { o: locale }])?
+}

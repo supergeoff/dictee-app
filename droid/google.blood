@@ -1,0 +1,246 @@
+/// Google authorization through Play services. Every wait blocks its thread, at most 30 s: never the main thread.
+namespace droid
+
+priv const PACKAGE: str = "com/google/android/gms/auth/api/identity"
+priv const CLIENT: str = "com/google/android/gms/auth/api/identity/AuthorizationClient"
+priv const TASK: str = "com/google/android/gms/tasks/Task"
+pub const DRIVE_SCOPE: str = "https://www.googleapis.com/auth/drive.file"
+priv const RENEW: str = "Accès Google à renouveler"
+/// Said when Play services does not answer in time.
+pub const SILENT: str = "Google ne répond pas, réessaie plus tard"
+priv const WAIT_SECONDS: i64 = 30
+
+/// The message of a failure: that of the exception, or else its simple name. A wait
+/// that blocks (`blocking`) reports the wrapper of `Tasks.await`, whose message is the text of its cause.
+pub fn google_reason(class: str, message: Option<str>, text: Option<str>, blocking: bool) -> str {
+    if blocking {
+        if text is .Some(t) { return t.clone() }
+    }
+    if message is .Some(m) { return m.clone() }
+    simple_name(class)
+}
+
+/// The folder chosen in `picked_file_ids`: the first part that is not blank.
+pub fn first_picked(ids: str) -> Option<str> {
+    for part in ids.split(",") {
+        let id = model.trim(part)
+        if !id.is_empty() { return .Some(id.clone()) }
+    }
+    .None
+}
+
+priv fn renew() -> model.Failed {
+    model.Failed { why: .Drive { code: 401 }, message: RENEW.clone(), detail: RENEW.clone() }
+}
+priv fn google_failed(why: model.Why, message: str, detail: str) -> model.Failed {
+    model.Failed { why, message: message.clone(), detail: detail.clone() }
+}
+/// A Java exception of Google, with what it wraps.
+priv fn broken(class: str, message: Option<str>, root: Option<str>) -> model.Failed {
+    let reason = Thrown { class: class.clone(), message: message.clone(), root: root.clone() }.root_reason()
+    google_failed(.Other, reason, reason)
+}
+
+/// The `AuthorizationClient` of the application, kept.
+pub fn authorization_client() -> Obj needs { Java } fails { Thrown } {
+    let client = Java.static_call("$PACKAGE/Identity.getAuthorizationClient(Landroid/content/Context;)L$CLIENT;",
+        [.Obj { o: Java.app() }])?.as_obj()
+    Java.keep(client)
+}
+
+priv fn drive_scopes() -> Obj needs { Java } fails { Thrown } {
+    let scope = Java.make("com/google/android/gms/common/api/Scope(Ljava/lang/String;)", [.Text { s: DRIVE_SCOPE.clone() }])?
+    Java.static_call("java/util/Collections.singletonList(Ljava/lang/Object;)Ljava/util/List;", [.Obj { o: scope }])?.as_obj()
+}
+priv fn account_of(address: str) -> Obj needs { Java } fails { Thrown } {
+    Java.make("android/accounts/Account(Ljava/lang/String;Ljava/lang/String;)", [.Text { s: address.clone() }, .Text { s: "com.google" }])?
+}
+
+/// The request of the `drive.file` scope, for an account when one is given. With `picker`, that of the folder
+/// picker of Google.
+pub fn auth_request(account: Option<str>, picker: bool) -> Obj needs { Java } fails { Thrown } {
+    let kind = "$PACKAGE/AuthorizationRequest"
+    let builder = Java.static_call("$kind.builder()L$kind$$Builder;", [])?.as_obj()
+    let _ = obj(builder, "$kind$$Builder.setRequestedScopes(Ljava/util/List;)L$kind$$Builder;", [.Obj { o: drive_scopes()? }])?
+    // An empty name is no account: `Account` would refuse it from its constructor.
+    if account is .Some(address) {
+        let _ = obj(builder, "$kind$$Builder.setAccount(Landroid/accounts/Account;)L$kind$$Builder;", [.Obj { o: account_of(address)? }])?
+    }
+    if picker {
+        let _ = obj(builder, "$kind$$Builder.setOptOutIncludingGrantedScopes(Z)L$kind$$Builder;", [.Bool { v: true }])?
+        let consent = Java.static_field("$kind$$Prompt.CONSENT:I")?.as_int()
+        let _ = obj(builder, "$kind$$Builder.setPrompt(I)L$kind$$Builder;", [.Int { v: consent }])?
+        for name in ["PICKER_OAUTH_TRIGGER", "PICKER_ALLOW_FOLDER_SELECTION"] {
+            let parameter = Java.static_field("$kind$$ResourceParameter.$name:L$kind$$ResourceParameter;")?.as_obj()
+            let _ = obj(builder, "$kind$$Builder.addResourceParameter(L$kind$$ResourceParameter;Ljava/lang/String;)L$kind$$Builder;",
+                [.Obj { o: parameter }, .Text { s: "true" }])?
+        }
+    }
+    obj(builder, "$kind$$Builder.build()L$kind;", [])?
+}
+
+/// Waits for a `Task` and gives its result.
+priv fn finish(task: Obj, blocking: bool) -> Obj needs { Java } fails { model.Failed } {
+    let waited: Result<Obj, Thrown> = try {
+        let unit_ = Java.static_field("java/util/concurrent/TimeUnit.SECONDS:Ljava/util/concurrent/TimeUnit;")?.as_obj()
+        .Ok(Java.static_call("com/google/android/gms/tasks/Tasks.await(L$TASK;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;",
+            [.Obj { o: task }, .Long { v: WAIT_SECONDS }, .Obj { o: unit_ }])?.as_obj())
+    } catch { e => .Err(e.clone()) }
+    match move waited {
+        .Ok(out) => out
+        .Err(e) => fail wait_failed(task, e, blocking)
+    }
+}
+
+priv fn wait_failed(task: Obj, e: Thrown, blocking: bool) -> model.Failed needs { Java } {
+    let class = e.class.clone()
+    if class == "java.util.concurrent.TimeoutException" { return google_failed(.Other, SILENT, SILENT) }
+    if class == "java.util.concurrent.CancellationException" { return google_failed(.Cancelled, "", simple_name(class)) }
+    if class != "java.util.concurrent.ExecutionException" { return broken(e.class, e.message, e.root) }
+    try {
+        let cause = obj(task, "$TASK.getException()Ljava/lang/Exception;", [])?
+        if cause.is_null() { return broken(e.class, e.message, e.root) }
+        let kind = obj(cause, "java/lang/Object.getClass()Ljava/lang/Class;", [])?
+        let name = text(kind, "java/lang/Class.getName()Ljava/lang/String;", [])? ?? class.clone()
+        let message = text(cause, "java/lang/Throwable.getMessage()Ljava/lang/String;", [])?
+        let whole = text(cause, "java/lang/Object.toString()Ljava/lang/String;", [])?
+        let reason = google_reason(name, message, whole, blocking)
+        google_failed(.Other, reason, reason)
+    } catch { other => broken(other.class, other.message, other.root) }
+}
+
+/// Asks the client for an answer to this request: an `AuthorizationResult`.
+priv fn ask(client: Obj, request: Obj, blocking: bool) -> Obj needs { Java } fails { Thrown, model.Failed } {
+    let task = obj(client, "$CLIENT.authorize(L$PACKAGE/AuthorizationRequest;)L$TASK;", [.Obj { o: request }])?
+    finish(task, blocking)?
+}
+
+priv fn resolution(result: Obj) -> Option<Obj> needs { Java } fails { Thrown } {
+    let kind = "$PACKAGE/AuthorizationResult"
+    if !bool(result, "$kind.hasResolution()Z", [])? { return .None }
+    .Some(obj(result, "$kind.getPendingIntent()Landroid/app/PendingIntent;", [])?)
+}
+priv fn token_of(result: Obj) -> Option<str> needs { Java } fails { Thrown } {
+    text(result, "$PACKAGE/AuthorizationResult.getAccessToken()Ljava/lang/String;", [])?
+}
+
+@derive(Copy)
+pub enum Consent {
+    Granted
+    /// The kept `PendingIntent` of the consent screen.
+    NeedsUser { pending: Obj }
+}
+
+/// Whether Drive is granted, without any screen.
+pub fn check_consent(client: Obj) -> Consent needs { Java } fails { model.Failed } {
+    Java.enter()
+    defer Java.leave()
+    try {
+        let result = ask(client, auth_request(.None, false)?, false)?
+        if resolution(result)? is .Some(pending) { Consent.NeedsUser { pending: Java.keep(pending) } }
+        else if token_of(result)?.is_none() { fail renew() }
+        else { Consent.Granted }
+    } catch {
+        Thrown { class, message, root } => fail broken(class, message, root)
+        _ => ?
+    }
+}
+
+/// The kept `PendingIntent` of the folder picker, or nothing when Google needs no screen.
+pub fn picker_intent(client: Obj) -> Option<Obj> needs { Java } fails { model.Failed } {
+    Java.enter()
+    defer Java.leave()
+    try {
+        let result = ask(client, auth_request(.None, true)?, false)?
+        if resolution(result)? is .Some(pending) && !pending.is_null() { Option.Some(Java.keep(pending)) } else { .None }
+    } catch {
+        Thrown { class, message, root } => fail broken(class, message, root)
+        _ => ?
+    }
+}
+
+/// Shows the screen of Google; its answer comes back to `onActivityResult` of the activity.
+pub fn launch_consent(activity: Obj, pending: Obj, request: i32) needs { Java } fails { Thrown } {
+    let sender = obj(pending, "android/app/PendingIntent.getIntentSender()Landroid/content/IntentSender;", [])?
+    unit(activity, "android/app/Activity.startIntentSenderForResult(Landroid/content/IntentSender;ILandroid/content/Intent;III)V",
+        [.Obj { o: sender }, .Int { v: request }, .Obj { o: NULL }, .Int { v: 0 }, .Int { v: 0 }, .Int { v: 0 }])?
+}
+
+priv fn answer(client: Obj, data: Obj) -> Obj needs { Java } fails { Thrown } {
+    obj(client, "$CLIENT.getAuthorizationResultFromIntent(Landroid/content/Intent;)L$PACKAGE/AuthorizationResult;", [.Obj { o: data }])?
+}
+
+/// Whether the consent screen gave a token. Anything else than `RESULT_OK` is read as no answer.
+pub fn consent_granted(client: Obj, result: i32, data: Obj) -> bool needs { Java } {
+    scoped() { try {
+        token_of(answer(client, if result == RESULT_OK { data } else { NULL })?)?.is_some()
+    } catch { e => {
+        let _ = e
+        false
+    } } }
+}
+
+/// The folder chosen in the Drive picker, or nothing.
+pub fn picked_drive_folder(client: Obj, result: i32, data: Obj) -> Option<str> needs { Java } {
+    scoped() { try {
+        let found = answer(client, if result == RESULT_OK { data } else { NULL })?
+        let params = obj(found, "$PACKAGE/AuthorizationResult.getTokenResponseParams()Landroid/os/Bundle;", [])?
+        if params.is_null() { .None } else {
+            let ids = text(params, "android/os/Bundle.getString(Ljava/lang/String;)Ljava/lang/String;", [.Text { s: "picked_file_ids" }])?
+            if ids is .Some(all) { first_picked(all) } else { .None }
+        }
+    } catch { e => {
+        let _ = e
+        .None
+    } } }
+}
+
+/// Takes the `drive.file` right of this account away from the app.
+pub fn revoke_access(client: Obj, account: str) needs { Java } fails { model.Failed } {
+    Java.enter()
+    defer Java.leave()
+    try {
+        let kind = "$PACKAGE/RevokeAccessRequest"
+        let builder = Java.static_call("$kind.builder()L$kind$$Builder;", [])?.as_obj()
+        let _ = obj(builder, "$kind$$Builder.setAccount(Landroid/accounts/Account;)L$kind$$Builder;", [.Obj { o: account_of(account)? }])?
+        let _ = obj(builder, "$kind$$Builder.setScopes(Ljava/util/List;)L$kind$$Builder;", [.Obj { o: drive_scopes()? }])?
+        let request = obj(builder, "$kind$$Builder.build()L$kind;", [])?
+        let _ = finish(obj(client, "$CLIENT.revokeAccess(L$kind;)L$TASK;", [.Obj { o: request }])?, false)?
+    } catch {
+        Thrown { class, message, root } => fail broken(class, message, root)
+        _ => ?
+    }
+}
+
+priv fn fetch_token(client: Obj, account: Option<str>) -> str needs { Java } fails { model.Failed } {
+    Java.enter()
+    defer Java.leave()
+    try {
+        let result = ask(client, auth_request(account, false)?, true)?
+        if resolution(result)?.is_some() { fail renew() }
+        let .Some(token) = token_of(result)? else { fail renew() }
+        token.clone()
+    } catch {
+        Thrown { class, message, root } => fail broken(class, message, root)
+        _ => ?
+    }
+}
+
+/// A token is asked before each request: the app keeps none.
+pub layer Tokens.Live(client: Obj, account: Option<str>): drive.Tokens needs { Java } {
+    fn token() -> str fails { model.Failed } {
+        fetch_token(client, account)?
+    }
+    fn clear(token: str) fails { model.Failed } {
+        // A token left in the cache of Google blocks nothing: the next 401 asks again.
+        scoped() { let _: Option<()> = try clear_token(client, token) }
+    }
+}
+
+priv fn clear_token(client: Obj, token: str) needs { Java } fails { Thrown, model.Failed } {
+    let kind = "$PACKAGE/ClearTokenRequest"
+    let builder = Java.static_call("$kind.builder()L$kind$$Builder;", [])?.as_obj()
+    let _ = obj(builder, "$kind$$Builder.setToken(Ljava/lang/String;)L$kind$$Builder;", [.Text { s: token.clone() }])?
+    let request = obj(builder, "$kind$$Builder.build()L$kind;", [])?
+    let _ = finish(obj(client, "$CLIENT.clearToken(L$kind;)L$TASK;", [.Obj { o: request }])?, true)?
+}

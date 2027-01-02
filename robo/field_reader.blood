@@ -1,0 +1,283 @@
+/// The fields as a screen reader, the keyboard and the clipboard get them, and a key that stays masked for all of them.
+namespace robo
+
+const NATIVE: str = "org/bloodlang/ui/BloodEditor"
+const NATIVE_TEXT: str = "android/widget/TextView"
+const SENT: str = "android/view/accessibility/AccessibilityEvent"
+const SENT_BY: str = "org/robolectric/shadows/ShadowAccessibilityManager"
+
+fn words(from: droid.Obj, getter: str) -> str needs { droid.Java } fails { droid.Thrown } {
+    let said = droid.obj(from, "$getter()Ljava/lang/CharSequence;", [])?
+    if said.is_null() { "rien" } else { droid.text(said, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? "rien" }
+}
+
+/// Each field: its name, which Android has as a hint, its value, then what it is.
+priv fn fields_told(all: Vec<robo.Info>, view: droid.Obj) -> Vec<str> needs { droid.Java } fails { droid.Thrown } {
+    let nodes = droid.obj(view, "$VIEW.getAccessibilityNodeProvider()L$PROVIDER;", [])?
+    let out: Vec<str> = []
+    for n in all {
+        if !n.told.starts_with("EditText texte") { continue }
+        let info = droid.obj(nodes, "$PROVIDER.createAccessibilityNodeInfo(I)L$INFO;", [.Int { v: n.id }])?
+        let told = "${words(info, "$INFO.getHintText")?} : "
+        if !has(info, "isShowingHintText")? { told.push(words(info, "$INFO.getText")?) }
+        if has(info, "isPassword")? { told.push(" [secret]") }
+        if !has(info, "isEnabled")? { told.push(" [inactif]") }
+        out.push(move told)
+    }
+    out
+}
+
+/// A page of the settings, open.
+fn opened(m: screens.Model, name: str, at: (droid.Obj, droid.Obj)) -> screens.Screen needs { droid.Java, ui.WindowHost } fails { droid.Thrown } {
+    let s = page(m)
+    press(mut s, spoken_nodes(s, at.0, at.1)?, "Réglages", 10_000_000_000)
+    press(mut s, spoken_nodes(s, at.0, at.1)?, name, 20_000_000_000)
+    s
+}
+
+@export("Java_top_supergeoff_dictee_RoboFieldReader_valueIsTheTextAndNameAChild")
+pub fn fields_as_nodes(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, ui.WindowHost } { try {
+            let at = heard_view()?
+            let m = screens.Model { dark: false }
+            m.local.speaker_names = [model.SpeakerName { name: "Alix", last_used_at: 1 }]
+            let s = opened(m, "Transcription", at)?
+            assert fields_told(spoken_nodes(s, at.0, at.1)?, at.1)? == ["Adresse du serveur (/v1) : /v1", "Clé : ", "Langue : auto",
+                "Modèle : dictee-diarize", "Terme du glossaire complémentaire : "]
+            s.shown.settings.transcription.secret = "Xk7"
+            still(mut s, m, 30_000_000_000)
+            assert fields_told(spoken_nodes(s, at.0, at.1)?, at.1)?[1u64] == "Clé : •••"
+            // Saving changes nothing in the fields.
+            s.shown.settings.transcription.saving = true
+            s.surface.inner.window.invalidate()
+            still(mut s, m, 40_000_000_000)
+            assert fields_told(spoken_nodes(s, at.0, at.1)?, at.1)?[1u64] == "Clé : •••"
+            s.shown.settings.transcription.saving = false
+            s.surface.inner.window.invalidate()
+            screens.settings_update(mut s.shown, .AskRename { name: "Alix" })
+            still(mut s, m, 50_000_000_000)
+            assert fields_told(spoken_nodes(s, at.0, at.1)?, at.1)? == ["Nouveau nom du locuteur : Alix"]
+
+            let s = opened(m, "Synthèse", at)?
+            s.shown.settings.synthesis.secret = "Xk7"
+            still(mut s, m, 30_000_000_000)
+            assert fields_told(spoken_nodes(s, at.0, at.1)?, at.1)?[1u64] == "Clé : •••"
+            // What is being tested is still.
+            s.shown.settings.synthesis.running = .Some(.Test)
+            s.surface.inner.window.invalidate()
+            still(mut s, m, 35_000_000_000)
+            // A field that is off is a group that still says its name, its value, masked for a key, and that it is off.
+            assert [n.label.clone() for n in spoken_nodes(s, at.0, at.1)? if n.told.starts_with("ViewGroup texte état=")] == ["Adresse du serveur (/v1)", "Clé"]
+            assert how([n.clone() for n in spoken_nodes(s, at.0, at.1)? if n.told.contains("état=")], "Clé") == "ViewGroup texte état=••• inactif : focus"
+            s.shown.settings.synthesis.running = .None
+            s.surface.inner.window.invalidate()
+            still(mut s, m, 36_000_000_000)
+            press(mut s, spoken_nodes(s, at.0, at.1)?, "Prompt et format", 40_000_000_000)
+            s.shown.settings.synthesis.prompt = "Résume."
+            still(mut s, m, 50_000_000_000)
+            assert fields_told(spoken_nodes(s, at.0, at.1)?, at.1)? == ["Instructions et format Markdown : Résume."]
+            s.shown.settings.synthesis.running = .Some(.Test)
+            s.surface.inner.window.invalidate()
+            still(mut s, m, 60_000_000_000)
+            assert how([n.clone() for n in spoken_nodes(s, at.0, at.1)? if n.told.contains("état=")], "Instructions et format Markdown") == "ViewGroup texte état=Résume. inactif : focus"
+            passed("RoboFieldReader.valueIsTheTextAndNameAChild")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The native editor over the field with the focus, as after a frame.
+fn edited(mut s: screens.Screen, view: droid.Obj) -> droid.Obj needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let bytes: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let len = s.editor(mut bytes)
+    bytes.truncate(len)
+    native_with(bytes, view)?
+}
+
+/// The native editor once `ui` has written these bytes in it.
+fn native_with(bytes: Vec<u8>, view: droid.Obj) -> droid.Obj needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    assert !bytes.is_empty()
+    let editor = droid.Java.field(view, "org/bloodlang/ui/BloodView.editor:L$NATIVE;")?.as_obj()
+    droid.unit(editor, "$NATIVE.sync([BFLandroid/graphics/Typeface;Landroid/graphics/Typeface;)V",
+        [.Bytes { b: bytes.clone() }, .Float { v: 1.0 }, .Obj { o: droid.NULL }, .Obj { o: droid.NULL }])?
+    until("champ posé") { => try { droid.int(editor, "$VIEW.getWidth()I", [])? > 0 } catch { e => droid.died(e) } }
+    editor
+}
+
+/// What the keyboard types through, and what it is asked: `inputType`, then `imeOptions`.
+fn keyboard_of(editor: droid.Obj) -> (droid.Obj, (i32, i32)) needs { droid.Java } fails { droid.Thrown } {
+    let wish = droid.Java.make("android/view/inputmethod/EditorInfo()", [])?
+    let keys = droid.obj(editor, "$NATIVE_TEXT.onCreateInputConnection(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;", [.Obj { o: wish }])?
+    (keys, (droid.Java.field(wish, "android/view/inputmethod/EditorInfo.inputType:I")?.as_int(), droid.Java.field(wish, "android/view/inputmethod/EditorInfo.imeOptions:I")?.as_int()))
+}
+
+@export("Java_top_supergeoff_dictee_RoboFieldReader_longPressIsFelt")
+pub fn long_press_felt(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (view, _) = heard_view()?
+            let shadow = droid.Java.static_call("org/robolectric/shadow/api/Shadow.extract(Ljava/lang/Object;)Ljava/lang/Object;", [.Obj { o: view }])?.as_obj()
+            assert droid.int(shadow, "org/robolectric/shadows/ShadowView.lastHapticFeedbackPerformed()I", [])? == -1
+            app.post(engine, .LongPressed)
+            // `LONG_PRESS`.
+            until("vibration") { => try { droid.int(shadow, "org/robolectric/shadows/ShadowView.lastHapticFeedbackPerformed()I", [])? == 0 } catch { e => droid.died(e) } }
+            passed("RoboFieldReader.longPressIsFelt")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The letters that the editor draws.
+fn letters(editor: droid.Obj) -> str needs { droid.Java } fails { droid.Thrown } {
+    let lines = droid.obj(editor, "$NATIVE_TEXT.getLayout()Landroid/text/Layout;", [])?
+    if lines.is_null() { return "" }
+    let text = droid.obj(lines, "android/text/Layout.getText()Ljava/lang/CharSequence;", [])?
+    let out = droid.Java.make("java/lang/StringBuilder()", [])?
+    for i in 0..droid.int(text, "java/lang/CharSequence.length()I", [])? {
+        let _ = droid.obj(out, "java/lang/StringBuilder.append(Ljava/lang/CharSequence;II)Ljava/lang/StringBuilder;", [.Obj { o: text }, .Int { v: i }, .Int { v: i + 1 }])?
+    }
+    droid.text(out, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? ""
+}
+
+/// What the last letter told: the text of its `TYPE_VIEW_TEXT_CHANGED` then of its `TYPE_VIEW_TEXT_SELECTION_CHANGED`,
+/// and the text before it.
+priv fn last_typed() -> (Vec<str>, str) needs { droid.Java } fails { droid.Thrown } {
+    let sent = droid.obj(shadow_manager()?, "$SENT_BY.getSentAccessibilityEvents()Lcom/google/common/collect/ImmutableList;", [])?
+    let texts: Vec<str> = []
+    let before = ""
+    let count = droid.int(sent, "java/util/List.size()I", [])?
+    for i in count - 2..count {
+        let e = droid.obj(sent, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: i }])?
+        assert droid.bool(e, "$SENT.isPassword()Z", [])? && droid.int(e, "$SENT.getEventType()I", [])? == (if texts.is_empty() { 16 } else { 8192 })
+        texts.push(droid.text(droid.obj(e, "$SENT.getText()Ljava/util/List;", [])?, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? "")
+        if texts.len() == 1u64 { before = words(e, "$SENT.getBeforeText")? }
+    }
+    (texts, before)
+}
+
+@export("Java_top_supergeoff_dictee_RoboFieldReader_typedKeyStaysMasked")
+pub fn field_key_typed(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, ui.WindowHost } { try {
+            let at = heard_view()?
+            serve()?
+            let m = screens.Model { dark: false }
+            let s = opened(m, "Transcription", at)?
+            s.shown.settings.transcription.secret = "Xk7"
+            still(mut s, m, 30_000_000_000)
+            let all = spoken_nodes(s, at.0, at.1)?
+            press(mut s, all, "•••", 40_000_000_000)
+            let editor = edited(mut s, at.0)?
+            let (keys, _) = keyboard_of(editor)?
+            for (letter, seen) in [("Z", "••••"), ("9", "•••••")] {
+                let _ = droid.bool(keys, "android/view/inputmethod/InputConnection.commitText(Ljava/lang/CharSequence;I)Z", [.Text { s: letter.clone() }, .Int { v: 1 }])?
+                assert letters(editor)? == seen
+                let (texts, before) = last_typed()?
+                assert texts == ["[$seen]", "[$seen]"] && before == seen.replace("••••", "•••")
+            }
+            assert words(editor, "$NATIVE_TEXT.getText")? == "Xk7Z9"
+
+            // Nothing of it goes to the clipboard.
+            droid.unit(editor, "android/widget/EditText.selectAll()V", [])?
+            for action in [0x4000i32, 0x10000i32] { assert !droid.bool(editor, "$VIEW.performAccessibilityAction(ILandroid/os/Bundle;)Z", [.Int { v: action }, .Obj { o: droid.NULL }])? }
+            assert !droid.bool(droid.system_service("clipboard")?, "android/content/ClipboardManager.hasPrimaryClip()Z", [])?
+            assert fields_told(spoken_nodes(s, at.0, at.1)?, at.1)?[1u64] == "Clé : ••• [secret]"
+            passed("RoboFieldReader.typedKeyStaysMasked")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboFieldReader_longPromptScrollsInsideItsField")
+pub fn field_long_prompt(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, ui.WindowHost } { try {
+            let at = heard_view()?
+            let m = screens.Model { dark: false }
+            m.local.synthesis_settings.prompt = std.text.join(["ligne" for _ in 0..200], "\n")
+            let s = opened(m, "Synthèse", at)?
+            // As the app does, the editor is written after each frame.
+            for n in spoken_nodes(s, at.0, at.1)? {
+                if n.label != "Prompt et format" { continue }
+                feed(mut s, ui.engine.EV_DOWN, n.x * 16, n.y * 16, 30_000_000_000)
+                feed(mut s, ui.engine.EV_UP, n.x * 16, n.y * 16, 30_000_000_001)
+            }
+            let bytes: Vec<u8> = Vec.filled(8192u64, 0u8)
+            let editor = droid.Java.field(at.0, "org/bloodlang/ui/BloodView.editor:L$NATIVE;")?.as_obj()
+            for t in 31u64..37u64 {
+                feed(mut s, ui.engine.EV_TICK, 0, 0, t * 1_000_000_000u64)
+                if s.editor(mut bytes) > 0u64 { let _ = edited(mut s, at.0)? }
+            }
+            waited(500)?
+            // At its head, lower than its text.
+            let high = droid.int(editor, "$VIEW.getHeight()I", [])?
+            assert high > 100 && high < lines_high(editor)? / 2
+            assert droid.int(editor, "$VIEW.getScrollY()I", [])? == 0 && caret(editor)? == 0
+
+            // A drag scrolls the text, selects nothing and brings no keyboard up.
+            let keys = droid.system_service("input_method")?
+            let window = droid.obj(editor, "$VIEW.getWindowToken()Landroid/os/IBinder;", [])?
+            let _ = droid.bool(keys, "android/view/inputmethod/InputMethodManager.hideSoftInputFromWindow(Landroid/os/IBinder;I)Z", [.Obj { o: window }, .Int { v: 0 }])?
+            fingered(editor, 0, high - 10)?
+            for i in 1i32..9i32 { fingered(editor, 2, high - 10 - i * (high / 10))? }
+            fingered(editor, 1, high - 10 - 8 * (high / 10))?
+            waited(2000)?
+            let scrolled = droid.int(editor, "$VIEW.getScrollY()I", [])?
+            assert scrolled > 0 && !droid.bool(editor, "$NATIVE_TEXT.hasSelection()Z", [])?
+            let shadow = droid.Java.static_call("org/robolectric/shadow/api/Shadow.extract(Ljava/lang/Object;)Ljava/lang/Object;", [.Obj { o: keys }])?.as_obj()
+            assert !droid.bool(shadow, "org/robolectric/shadows/ShadowInputMethodManager.isSoftInputVisible()Z", [])?
+
+            // A finger on the text puts the caret there, and nothing moves.
+            fingered(editor, 0, high / 2)?
+            fingered(editor, 1, high / 2)?
+            waited(1000)?
+            assert caret(editor)? > 0 && droid.int(editor, "$VIEW.getScrollY()I", [])? == scrolled
+            assert caret_seen(editor)?
+
+            // Typing at the end keeps the caret in sight, and so does a window turned on its side.
+            let (input, _) = keyboard_of(editor)?
+            droid.unit(editor, "android/widget/EditText.setSelection(I)V", [.Int { v: droid.int(editor, "$NATIVE_TEXT.length()I", [])? }])?
+            for text in ["\n", "fin"] {
+                let _ = droid.bool(input, "android/view/inputmethod/InputConnection.commitText(Ljava/lang/CharSequence;I)Z", [.Text { s: text.clone() }, .Int { v: 1 }])?
+                waited(500)?
+            }
+            assert caret_seen(editor)?
+            let tall = droid.int(editor, "$VIEW.getHeight()I", [])?
+            feed(mut s, ui.engine.EV_RESIZE, 891 * 16, 411 * 16, 40_000_000_000)
+            for t in 41u64..44u64 {
+                feed(mut s, ui.engine.EV_TICK, 0, 0, t * 1_000_000_000u64)
+                let _ = edited(mut s, at.0)?
+            }
+            waited(1000)?
+            assert droid.int(editor, "$VIEW.getHeight()I", [])? < tall && caret_seen(editor)?
+            passed("RoboFieldReader.longPromptScrollsInsideItsField")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn caret(editor: droid.Obj) -> i32 needs { droid.Java } fails { droid.Thrown } { droid.int(editor, "$NATIVE_TEXT.getSelectionStart()I", [])? }
+
+priv fn lines_high(editor: droid.Obj) -> i32 needs { droid.Java } fails { droid.Thrown } {
+    let layout = droid.obj(editor, "$NATIVE_TEXT.getLayout()Landroid/text/Layout;", [])?
+    droid.int(layout, "android/text/Layout.getHeight()I", [])?
+}
+
+/// Whether the line of the caret stands whole in what the field shows of its text.
+priv fn caret_seen(editor: droid.Obj) -> bool needs { droid.Java } fails { droid.Thrown } {
+    let layout = droid.obj(editor, "$NATIVE_TEXT.getLayout()Landroid/text/Layout;", [])?
+    let line = droid.int(layout, "android/text/Layout.getLineForOffset(I)I", [.Int { v: caret(editor)? }])?
+    let from = droid.int(editor, "$VIEW.getScrollY()I", [])?
+    droid.int(layout, "android/text/Layout.getLineTop(I)I", [.Int { v: line }])? >= from - 2
+        && droid.int(layout, "android/text/Layout.getLineBottom(I)I", [.Int { v: line }])? <= from + droid.int(editor, "$VIEW.getHeight()I", [])? + 2
+}
+
+/// A finger that comes down (0), moves (2) or lifts (1) on the editor.
+priv fn fingered(editor: droid.Obj, action: i32, y: i32) needs { droid.Java } fails { droid.Thrown } {
+    waited(20)?
+    let now = droid.Java.static_call("android/os/SystemClock.uptimeMillis()J", [])?.as_long()
+    let event = droid.Java.static_call("android/view/MotionEvent.obtain(JJIFFI)Landroid/view/MotionEvent;",
+        [.Long { v: now }, .Long { v: now }, .Int { v: action }, .Float { v: 20.0 }, .Float { v: y.to_f64().to_f32() }, .Int { v: 0 }])?.as_obj()
+    let _ = droid.bool(editor, "$VIEW.dispatchTouchEvent(Landroid/view/MotionEvent;)Z", [.Obj { o: event }])?
+}

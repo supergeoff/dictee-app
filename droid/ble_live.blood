@@ -1,0 +1,350 @@
+/// The radio of Android: with `ble_callbacks.blood`, the only part of the link that knows Java.
+namespace droid.ble
+
+priv const ADAPTER: str = "android/bluetooth/BluetoothAdapter"
+priv const MANAGER: str = "android/bluetooth/BluetoothManager"
+priv const GATT: str = "android/bluetooth/BluetoothGatt"
+priv const DESCRIPTOR: str = "android/bluetooth/BluetoothGattDescriptor"
+priv const SCANNER: str = "android/bluetooth/le/BluetoothLeScanner"
+priv const SETTINGS: str = "android/bluetooth/le/ScanSettings"
+priv const SCAN_CALLBACK: str = "android/bluetooth/le/ScanCallback"
+
+priv const TRANSPORT_LE: i32 = 2
+priv const SCAN_MODE_LOW_LATENCY: i32 = 2
+priv const PROFILE_GATT: i32 = 7
+priv const WRITE_NO_RESPONSE: i32 = 1
+
+/// The Java objects of the link and of the search in progress; `mail` is the handle of the callbacks.
+priv struct Held {
+    gatt: droid.Obj = droid.NULL
+    characteristics: Vec<droid.Obj> = []
+    mail: u64 = 0
+    inbox: Option<std.sync.Shared<std.sync.Channel<GattEvent>>> = .None
+    scan: droid.Obj = droid.NULL
+    scan_mail: u64 = 0
+    heard: Option<std.sync.Shared<std.sync.Channel<Heard>>> = .None
+}
+
+priv fn release_channel<T: std.Portable>(move channel: Option<std.sync.Shared<std.sync.Channel<T>>>) {
+    if move channel is .Some(shared) { std.sync.Shared.release_with(move shared) { move c => c.release() } }
+}
+
+/// The channels left open when the radio goes.
+priv fn drop_held(move state: std.sync.Mutex<Held>) {
+    let Held { inbox, heard, .. } = std.sync.Mutex.into_inner(move state)
+    release_channel(move inbox)
+    release_channel(move heard)
+}
+
+/// A Java exception as the failure that the journal shows.
+priv fn thrown(e: droid.Thrown) -> model.Failed { model.Failed { why: .Session, message: e.reason() } }
+
+/// To provide once around the whole life of the engine: it keeps the objects of Java.
+pub layer Radio.Live: Radio needs { droid.Java } {
+    let state: std.sync.Mutex<Held> = std.sync.Mutex.new(Held {})
+    defer drop_held(move state)
+
+    fn adapter() -> Adapter fails { model.Failed } {
+        droid.Java.enter()
+        defer droid.Java.leave()
+        try {
+            let found = adapter_object()?
+            if found.is_null() { Adapter.Absent }
+            else if droid.bool(found, "$ADAPTER.isEnabled()Z", [])? { Adapter.On }
+            else { Adapter.Off }
+        } catch { e => fail thrown(e) }
+    }
+
+    fn connect(address: str, move watch: Watch) -> bool fails { model.Failed } {
+        let inbox: std.sync.Channel<GattEvent> = std.sync.Channel.unbounded()
+        let mail = LinkMail { sink: inbox.sink(), watch: move watch }
+        let id = match move std.hot.try_box_new_shared<LinkMail>(move mail) {
+            .Ok(id) => id
+            .Err(back) => {
+                drop_mail(move back)
+                inbox.release()
+                fail model.Failed { why: .Session, message: "boîtier injoignable" }
+            }
+        }
+        let channel = std.sync.Shared.new(move inbox)
+        state.with({ (mut h: Held) -> () =>
+            h.mail = id
+            release_channel(std.mem.replace(mut h.inbox, .Some(move channel)))
+        })
+        droid.Java.enter()
+        defer droid.Java.leave()
+        let gatt = try { open_gatt(address, id)? } catch { e => fail thrown(e) }
+        state.with({ (mut h: Held) -> () => h.gatt = gatt })
+        !gatt.is_null()
+    }
+
+    fn request_mtu(mtu: i32) -> bool fails { model.Failed } {
+        let gatt = state.with({ (mut h: Held) -> droid.Obj => h.gatt })
+        if gatt.is_null() { return false }
+        droid.Java.enter()
+        defer droid.Java.leave()
+        try { droid.bool(gatt, "$GATT.requestMtu(I)Z", [.Int { v: mtu }])? } catch { e => fail thrown(e) }
+    }
+
+    fn discover() -> bool fails { model.Failed } {
+        let gatt = state.with({ (mut h: Held) -> droid.Obj => h.gatt })
+        if gatt.is_null() { return false }
+        droid.Java.enter()
+        defer droid.Java.leave()
+        try { droid.bool(gatt, "$GATT.discoverServices()Z", [])? } catch { e => fail thrown(e) }
+    }
+
+    fn characteristics() -> Vec<Characteristic> fails { model.Failed } {
+        let gatt = state.with({ (mut h: Held) -> droid.Obj => h.gatt })
+        if gatt.is_null() { return [] }
+        let kept: Vec<droid.Obj> = []
+        droid.Java.enter()
+        defer droid.Java.leave()
+        let out = try { list_characteristics(gatt, mut kept)? } catch { e => fail thrown(e) }
+        state.with({ (mut h: Held) -> () => h.characteristics = kept.clone() })
+        out
+    }
+
+    fn subscribe(at: u64) -> Subscription fails { model.Failed } {
+        let (gatt, c) = state.with({ (mut h: Held) -> (droid.Obj, droid.Obj) => (h.gatt, h.characteristics.get_cloned(at) ?? droid.NULL) })
+        if gatt.is_null() || c.is_null() { return .Refused }
+        droid.Java.enter()
+        defer droid.Java.leave()
+        try { enable(gatt, c)? } catch { e => fail thrown(e) }
+    }
+
+    fn write(at: u64, bytes: [u8]) -> bool fails { model.Failed } {
+        let (gatt, c) = state.with({ (mut h: Held) -> (droid.Obj, droid.Obj) => (h.gatt, h.characteristics.get_cloned(at) ?? droid.NULL) })
+        if gatt.is_null() || c.is_null() { return false }
+        droid.Java.enter()
+        defer droid.Java.leave()
+        try { send_bytes(gatt, c, bytes)? } catch { e => fail thrown(e) }
+    }
+
+    fn decimal(n: i32) -> str {
+        droid.Java.enter()
+        defer droid.Java.leave()
+        try { droid.localized(n)? } catch { e => droid.died(e) }
+    }
+    fn wait(timeout_ms: i64) -> Waited {
+        let channel = state.with({ (mut h: Held) -> Option<std.sync.Shared<std.sync.Channel<GattEvent>>> =>
+            if h.inbox is .Some(c) { .Some(c.share()) } else { .None }
+        })
+        let .Some(shared) = move channel else { return .TimedOut }
+        let got = std.sync.Shared.with(shared, { c => c.recv_timeout(std.num.max(timeout_ms, 0).to_u64() * 1_000_000) })
+        release_channel(Option.Some(move shared))
+        match move got {
+            .Ok(event) => .Got(move event)
+            .Err(_) => if std.tasks.scope_cancelled() { .Cancelled } else { .TimedOut }
+        }
+    }
+
+    fn close() -> Option<str> {
+        let (gatt, id, kept) = state.with({ (mut h: Held) -> (droid.Obj, u64, Vec<droid.Obj>) =>
+            release_channel(std.mem.replace(mut h.inbox, .None))
+            (std.mem.replace(mut h.gatt, droid.NULL), std.mem.replace(mut h.mail, 0), std.mem.replace(mut h.characteristics, []))
+        })
+        let error: Option<str> = .None
+        droid.scoped() {
+            if !gatt.is_null() {
+                try {
+                    droid.unit(gatt, "$GATT.disconnect()V", [])?
+                    droid.unit(gatt, "$GATT.close()V", [])?
+                } catch { e => { error = .Some(thrown(e).message) } }
+                droid.Java.release(gatt)
+            }
+            for c in kept { droid.Java.release(c) }
+        }
+        if id != 0 {
+            loop {
+                if std.hot.try_box_into_inner<LinkMail>(id) is .Some(mail) {
+                    drop_mail(move mail)
+                    break
+                }
+            }
+        }
+        error
+    }
+
+    fn scan_start() -> bool {
+        let inbox: std.sync.Channel<Heard> = std.sync.Channel.unbounded()
+        let id = match move std.hot.try_box_new_shared<ScanMail>(ScanMail { sink: inbox.sink() }) {
+            .Ok(id) => id
+            .Err(back) => {
+                drop_scan_mail(move back)
+                inbox.release()
+                return false
+            }
+        }
+        let callback = droid.scoped() { try { search(id)? } catch { droid.Thrown {} => droid.NULL } }
+        if callback.is_null() {
+            inbox.release()
+            retire_scan(id)
+            return false
+        }
+        let channel = std.sync.Shared.new(move inbox)
+        state.with({ (mut h: Held) -> () =>
+            h.scan = callback
+            h.scan_mail = id
+            release_channel(std.mem.replace(mut h.heard, .Some(move channel)))
+        })
+        true
+    }
+
+    fn scan_wait(timeout_ms: i64) -> Scanned {
+        let channel = state.with({ (mut h: Held) -> Option<std.sync.Shared<std.sync.Channel<Heard>>> =>
+            if h.heard is .Some(c) { .Some(c.share()) } else { .None }
+        })
+        let .Some(shared) = move channel else { return .TimedOut }
+        let got = std.sync.Shared.with(shared, { c => c.recv_timeout(std.num.max(timeout_ms, 0).to_u64() * 1_000_000) })
+        release_channel(Option.Some(move shared))
+        match move got {
+            .Ok(heard) => .Got(move heard)
+            .Err(_) => if std.tasks.scope_cancelled() { .Cancelled } else { .TimedOut }
+        }
+    }
+
+    fn scan_stop() {
+        let (callback, id) = state.with({ (mut h: Held) -> (droid.Obj, u64) =>
+            release_channel(std.mem.replace(mut h.heard, .None))
+            (std.mem.replace(mut h.scan, droid.NULL), std.mem.replace(mut h.scan_mail, 0))
+        })
+        if callback.is_null() { return }
+        droid.scoped() {
+            try { end_search(callback)? } catch { e => droid.logged(e) }
+            droid.Java.release(callback)
+        }
+        retire_scan(id)
+    }
+
+    fn connected() -> Vec<Found> {
+        droid.scoped() { try { connected_devices()? } catch { droid.Thrown {} => [] } }
+    }
+}
+
+priv fn drop_mail(move mail: LinkMail) {
+    let LinkMail { sink, watch } = move mail
+    watch.report()
+    watch.release()
+    sink.release()
+}
+
+priv fn drop_scan_mail(move mail: ScanMail) {
+    let ScanMail { sink } = move mail
+    sink.release()
+}
+
+/// Frees the mailbox of a search: its late callbacks find nothing.
+priv fn retire_scan(id: u64) {
+    loop {
+        if std.hot.try_box_into_inner<ScanMail>(id) is .Some(mail) {
+            drop_scan_mail(move mail)
+            return
+        }
+    }
+}
+
+priv fn sdk() -> i32 needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int()
+}
+
+priv fn manager() -> droid.Obj needs { droid.Java } fails { droid.Thrown } { droid.system_service("bluetooth")? }
+
+priv fn adapter_object() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let m = manager()?
+    if m.is_null() { return droid.NULL }
+    droid.obj(m, "$MANAGER.getAdapter()L$ADAPTER;", [])?
+}
+
+priv fn open_gatt(address: str, mail: u64) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let device = droid.obj(adapter_object()?, "$ADAPTER.getRemoteDevice(Ljava/lang/String;)L$DEVICE;", [.Text { s: address.clone() }])?
+    let callback = droid.Java.make("top/supergeoff/dictee/Gatt(J)", [.Long { v: mail.to_i64() }])?
+    let gatt = droid.obj(device, "$DEVICE.connectGatt(Landroid/content/Context;ZLandroid/bluetooth/BluetoothGattCallback;I)L$GATT;",
+        [.Obj { o: droid.Java.app() }, .Bool { v: false }, .Obj { o: callback }, .Int { v: TRANSPORT_LE }])?
+    if gatt.is_null() { droid.NULL } else { droid.Java.keep(gatt) }
+}
+
+priv fn list_of(list: droid.Obj) -> Vec<droid.Obj> needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.items(droid.obj(list, "java/util/List.toArray()[Ljava/lang/Object;", [])?)
+}
+
+/// Every characteristic of every service; `kept` receives a kept reference to each.
+priv fn list_characteristics(gatt: droid.Obj, mut kept: Vec<droid.Obj>) -> Vec<Characteristic>
+needs { droid.Java } fails { droid.Thrown } {
+    let out: Vec<Characteristic> = []
+    for service in list_of(droid.obj(gatt, "$GATT.getServices()Ljava/util/List;", [])?)? {
+        let list = droid.obj(service, "android/bluetooth/BluetoothGattService.getCharacteristics()Ljava/util/List;", [])?
+        for c in list_of(list)? {
+            let uuid = droid.obj(c, "$CHARACTERISTIC.getUuid()Ljava/util/UUID;", [])?
+            out.push(Characteristic {
+                uuid: droid.text(uuid, "java/util/UUID.toString()Ljava/lang/String;", [])? ?? "",
+                handle: droid.int(c, "$CHARACTERISTIC.getInstanceId()I", [])?,
+                properties: droid.int(c, "$CHARACTERISTIC.getProperties()I", [])?,
+            })
+            kept.push(droid.Java.keep(c))
+        }
+    }
+    out
+}
+
+priv fn enable(gatt: droid.Obj, c: droid.Obj) -> Subscription needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.bool(gatt, "$GATT.setCharacteristicNotification(L$CHARACTERISTIC;Z)Z", [.Obj { o: c }, .Bool { v: true }])?
+    let uuid = droid.Java.static_call("java/util/UUID.fromString(Ljava/lang/String;)Ljava/util/UUID;", [.Text { s: CCCD.clone() }])?.as_obj()
+    let cccd = droid.obj(c, "$CHARACTERISTIC.getDescriptor(Ljava/util/UUID;)L$DESCRIPTOR;", [.Obj { o: uuid }])?
+    if cccd.is_null() { return .NoDescriptor }
+    let value = droid.Java.static_field("$DESCRIPTOR.ENABLE_NOTIFICATION_VALUE:[B")?.as_obj()
+    let started = if sdk()? >= 33 {
+        droid.int(gatt, "$GATT.writeDescriptor(L$DESCRIPTOR;[B)I", [.Obj { o: cccd }, .Obj { o: value }])? == 0
+    } else {
+        let _ = droid.bool(cccd, "$DESCRIPTOR.setValue([B)Z", [.Obj { o: value }])?
+        droid.bool(gatt, "$GATT.writeDescriptor(L$DESCRIPTOR;)Z", [.Obj { o: cccd }])?
+    }
+    if started { .Started } else { .Refused }
+}
+
+priv fn send_bytes(gatt: droid.Obj, c: droid.Obj, bytes: [u8]) -> bool needs { droid.Java } fails { droid.Thrown } {
+    if sdk()? >= 33 {
+        droid.int(gatt, "$GATT.writeCharacteristic(L$CHARACTERISTIC;[BI)I",
+            [.Obj { o: c }, .Bytes { b: bytes.to_vec() }, .Int { v: WRITE_NO_RESPONSE }])? == 0
+    } else {
+        droid.unit(c, "$CHARACTERISTIC.setWriteType(I)V", [.Int { v: WRITE_NO_RESPONSE }])?
+        let _ = droid.bool(c, "$CHARACTERISTIC.setValue([B)Z", [.Bytes { b: bytes.to_vec() }])?
+        droid.bool(gatt, "$GATT.writeCharacteristic(L$CHARACTERISTIC;)Z", [.Obj { o: c }])?
+    }
+}
+
+priv fn scanner() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let found = adapter_object()?
+    if found.is_null() { return droid.NULL }
+    droid.obj(found, "$ADAPTER.getBluetoothLeScanner()L$SCANNER;", [])?
+}
+
+/// The kept callback of a search just started, or null without a scanner.
+priv fn search(mail: u64) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let s = scanner()?
+    if s.is_null() { return droid.NULL }
+    let callback = droid.Java.make("top/supergeoff/dictee/Scan(J)", [.Long { v: mail.to_i64() }])?
+    let builder = droid.Java.make("$SETTINGS$$Builder()", [])?
+    let _ = droid.obj(builder, "$SETTINGS$$Builder.setScanMode(I)L$SETTINGS$$Builder;", [.Int { v: SCAN_MODE_LOW_LATENCY }])?
+    let settings = droid.obj(builder, "$SETTINGS$$Builder.build()L$SETTINGS;", [])?
+    droid.unit(s, "$SCANNER.startScan(Ljava/util/List;L$SETTINGS;L$SCAN_CALLBACK;)V",
+        [.Obj { o: droid.NULL }, .Obj { o: settings }, .Obj { o: callback }])?
+    droid.Java.keep(callback)
+}
+
+priv fn end_search(callback: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let s = scanner()?
+    if !s.is_null() { droid.unit(s, "$SCANNER.stopScan(L$SCAN_CALLBACK;)V", [.Obj { o: callback }])? }
+}
+
+priv fn connected_devices() -> Vec<Found> needs { droid.Java } fails { droid.Thrown } {
+    let m = manager()?
+    if m.is_null() { return [] }
+    let out: Vec<Found> = []
+    for device in list_of(droid.obj(m, "$MANAGER.getConnectedDevices(I)Ljava/util/List;", [.Int { v: PROFILE_GATT }])?)? {
+        if droid.text(device, "$DEVICE.getName()Ljava/lang/String;", [])? is .Some(name) {
+            out.push(Found { name: name.clone(), address: droid.text(device, "$DEVICE.getAddress()Ljava/lang/String;", [])? ?? "" })
+        }
+    }
+    out
+}

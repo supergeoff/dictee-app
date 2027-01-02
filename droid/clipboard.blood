@@ -1,0 +1,25 @@
+/// The clipboard and the short notices of the journal screen. Both want the main thread.
+namespace droid
+
+/// Puts the journal on the clipboard and says what happened: a clipboard refuses a text too big for the system.
+pub fn copy_journal(body: str) needs { Java } {
+    let said: str = scoped() { try {
+        let clip = Java.static_call("android/content/ClipData.newPlainText(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+            [.Text { s: "Journal" }, .Text { s: body.clone() }])?.as_obj()
+        unit(system_service("clipboard")?, "android/content/ClipboardManager.setPrimaryClip(Landroid/content/ClipData;)V", [.Obj { o: clip }])?
+        "Journal copié"
+    } catch { e => {
+        logged(e)
+        "Copie impossible"
+    } } }
+    notice(said, false)
+}
+
+/// A `Toast`, long or short.
+pub fn notice(message: str, long: bool) needs { Java } {
+    scoped() { try {
+        let toast = Java.static_call("android/widget/Toast.makeText(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;",
+            [.Obj { o: Java.app() }, .Text { s: message.clone() }, .Int { v: if long { 1 } else { 0 } }])?.as_obj()
+        unit(toast, "android/widget/Toast.show()V", [])?
+    } catch { e => logged(e) } }
+}

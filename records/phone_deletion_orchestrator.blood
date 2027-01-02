@@ -1,0 +1,48 @@
+/// A phone deletion under the transfer lock, then the phone lock.
+namespace records
+
+/// The state is read again once both locks are held. A reading failure after the deletion comes with
+/// the result, without hiding it.
+pub fn orchestrate_phone_deletion(
+    folder: str,
+    names: Vec<str>,
+    with_transfer_lock: (() -> Result<DeletionOutcome, model.Failed>) -> Result<DeletionOutcome, model.Failed>,
+    with_phone_lock: (() -> Result<DeletionOutcome, model.Failed>) -> Result<DeletionOutcome, model.Failed>,
+    snapshot: () -> Result<DeletionSnapshot, model.Failed>,
+    delete: model.PhoneDeletionPlan -> Result<model.PhoneDeletionResult, model.Failed>,
+    reread: model.PhoneDeletionResult -> Result<(), model.Failed>,
+) -> DeletionOutcome fails { model.Failed } {
+    let done = with_transfer_lock({ =>
+        with_phone_lock({ =>
+            try locked_deletion(folder, names, { => snapshot() }, { p => delete(p) }, { r => reread(r) })
+        })
+    })
+    done?
+}
+
+priv fn locked_deletion(
+    folder: str,
+    names: Vec<str>,
+    snapshot: () -> Result<DeletionSnapshot, model.Failed>,
+    delete: model.PhoneDeletionPlan -> Result<model.PhoneDeletionResult, model.Failed>,
+    reread: model.PhoneDeletionResult -> Result<(), model.Failed>,
+) -> DeletionOutcome fails { model.Failed } {
+    let current = snapshot()?
+    let same = if current.folder is .Some(f) { f == folder } else { false }
+    if !same { return .FolderChanged }
+    let blocked: Vec<str> = []
+    for n in names {
+        if current.protected_names.contains(n) && !blocked.contains(n) { blocked.push(n.clone()) }
+    }
+    if !blocked.is_empty() { return .Blocked { names: blocked } }
+    let plan = plan_phone_deletion(folder, current.recordings, names, current.protected_names)
+    let result = delete(plan)?
+    let read_error: Option<str> = match move reread(result) {
+        .Ok(_) => .None
+        .Err(e) => {
+            if e.why == .Cancelled { fail e.clone() }
+            .Some(e.message.clone())
+        }
+    }
+    .Completed { result, read_error }
+}

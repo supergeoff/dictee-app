@@ -1,0 +1,225 @@
+/// Start, life cycle and refresh: the phone folder, Drive and the list of the box.
+namespace app
+
+
+/// Shows a message once.
+pub fn say(core: app.Core, message: str) needs { model.Bell } { core.live.say(message) }
+
+/// What `buildUi` gives for this state and this folder; a box entry of unknown type is journalised once.
+pub fn core_model(core: app.Core, local: model.LocalState, phone: app.PhoneSnapshot) -> screens.Model
+needs { app.BoxHost, model.Log, model.Now } {
+    let link = app.BoxHost.status()
+    let (live, drive) = core.live.with({ mut v => (v.live.clone(), v.drive.clone()) })
+    let built = build_model(app.Sources {
+        local: local.clone(), live, phone: phone.clone(), drive, link, today: model.Now.local(model.Now.ms()).date
+    })
+    for unknown in built.unknown_flags {
+        if core.live.first_flag(unknown.name) { model.Log.add(.Ble, unknown_flag_line(unknown)) }
+    }
+    built.model.clone()
+}
+
+/// The model of the state and of the folder as they are.
+pub fn current_model(core: app.Core) -> screens.Model needs { app.BoxHost, model.Log, model.Now } {
+    core_model(core, core.repo.get(), core.live.with({ mut v => v.phone.clone() }))
+}
+
+fn loaded(core: app.Core) fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+}
+
+// --- The life cycle
+
+/// The foreground is noted at once; the reconciliation and the refresh follow.
+pub fn on_foreground(core: app.Core) -> Vec<app.CoreJob> {
+    core.gate.on_foreground()
+    [.Reconcile, .RefreshInForeground]
+}
+
+pub fn on_background(core: app.Core) -> app.CoreJob {
+    core.gate.on_background()
+    .CloseIfBackground
+}
+
+pub fn close_if_background(core: app.Core) needs { app.BoxHost, model.Log, std.tasks.Tasks } fails { model.Failed } {
+    core.gate.close_if_background({ =>
+        if !core.live.with({ mut v => v.live.recovering }) { close_box() }
+    })?
+}
+
+/// Closes the link; a failure is only journalised.
+priv fn close_box() needs { app.BoxHost, model.Log } {
+    try { app.BoxHost.disconnect()? } catch { e => if e.why != .Cancelled { model.Log.error(.App, e.message) } }
+}
+
+pub fn reconcile_processing(core: app.Core) needs { app.Processing, model.Log } {
+    try { app.Processing.reconcile_tasks()? } catch {
+        e => {
+            if e.why == .Cancelled { return }
+            model.Log.error(.App, "Reprise des traitements impossible : ${e.message}")
+        }
+    }
+    reconcile_automatic()
+    try { app.Processing.resume_following()? } catch {
+        e => if e.why != .Cancelled { model.Log.error(.App, "Reprise du suivi impossible : ${e.message}") }
+    }
+}
+
+pub fn reconcile_automatic() needs { app.Processing, model.Log } {
+    try { app.Processing.reconcile_automatic()? } catch {
+        e => if e.why != .Cancelled { model.Log.error(.App, "Programmation automatique impossible : ${e.message}") }
+    }
+}
+
+// --- The refresh
+
+/// The failure of a reading is written while the refresh still holds its slot. A waiting refresh resumes only
+/// after it.
+priv fn said(done: Result<(), model.Failed>) -> Result<(), model.Failed> needs { model.Log } {
+    if done is .Err(e) { log_failure(e) }
+    .Ok(())
+}
+
+pub fn refresh(core: app.Core) needs { CoreMachine } fails { model.Failed } {
+    provide { app.Indicator(core.live.lock()) } {
+        let _ = core.refreshes.run(false, { => said(try read_for_refresh(core)) })?
+    }
+}
+
+pub fn refresh_in_foreground(core: app.Core) needs { CoreMachine } fails { model.Failed } {
+    provide { app.Indicator(core.live.lock()) } {
+        records.refresh_when_foreground(core.refreshes, { => core.gate.is_foreground() },
+            { => said(try read_for_refresh(core)) })?
+    }
+}
+
+/// After a retry of the loading that succeeded. A failure is left to the loading screen.
+pub fn refresh_after_retry(core: app.Core) needs { CoreMachine } {
+    provide { app.Indicator(core.live.lock()) } {
+        let _ = (try records.refresh_after_initialization_retry(core.refreshes, { => try loaded(core) },
+            { => core.gate.is_foreground() }, { => try read_for_refresh(core) })).is_ok()
+    }
+}
+
+@derive(Copy)
+priv enum Read { Phone, Drive, Box }
+
+/// The three readings at once. The box only with its permissions; nothing is asked to the system.
+pub fn read_for_refresh(core: app.Core) needs { CoreMachine } fails { model.Failed } {
+    loaded(core)?
+    let phones: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+    let drives: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+    let boxes: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+    give(phones, core.share())
+    give(drives, core.share())
+    if app.Phone.has_bluetooth() { give(boxes, core.share()) }
+    phones.close()
+    drives.close()
+    boxes.close()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { read_one(phones, .Phone) })
+        tasks.push_linear(fork { read_one(drives, .Drive) })
+        tasks.push_linear(fork { read_one(boxes, .Box) })
+        tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+    }
+    phones.close_drain({ move left => left.release() })
+    drives.close_drain({ move left => left.release() })
+    boxes.close_drain({ move left => left.release() })
+}
+
+fn give(channel: std.sync.Channel<app.Core>, move core: app.Core) {
+    let sink = channel.sink()
+    match move sink.send(move core) {
+        .Ok(()) => ()
+        .Err(refused) => match move refused {
+            .Full { item } => item.release()
+            .Closed { item } => item.release()
+        }
+    }
+    sink.release()
+}
+
+priv fn read_one(channel: std.sync.Channel<app.Core>, what: Read) needs { CoreMachine } {
+    let core = try { channel.recv()? } catch { std.sync.ChannelClosed {} => return }
+    try {
+        match what {
+            .Phone => read_phone(core)?
+            .Drive => read_drive(core)?
+            .Box => { let _ = read_box_list(core)? }
+        }
+    } catch {
+        e => if e.why != .Cancelled { model.Log.error(.App, e.message) }
+    }
+    core.release()
+}
+
+// --- The phone folder
+
+/// Reads the folder again under its lock; without one the reading is empty.
+pub fn read_phone(core: app.Core) needs { CoreMachine } fails { model.Failed } {
+    loaded(core)?
+    std.sync.Shared.with_mutex(core.phone_lock, { mut _n =>
+        let next = match move core.repo.get().phone_tree_uri {
+            .Some(uri) => read_folder(uri, core.live.with({ mut v => v.phone.clone() }))
+            .None => app.PhoneSnapshot {}
+        }
+        core.live.update({ mut v => v.phone = next.clone() })
+    })
+}
+
+/// After a promotion of files into `folder`: nothing if the folder is no longer chosen.
+pub fn read_phone_after_promotion(core: app.Core, folder: str) needs { CoreMachine } fails { model.Failed } {
+    loaded(core)?
+    std.sync.Shared.with_mutex(core.phone_lock, { mut _n =>
+        if chosen(core, folder) {
+            let next = read_folder(folder, core.live.with({ mut v => v.phone.clone() })).after_promotion()
+            if chosen(core, folder) { core.live.update({ mut v => v.phone = next.clone() }) }
+        }
+    })
+}
+
+priv fn chosen(core: app.Core, folder: str) -> bool {
+    core.repo.get().phone_tree_uri is .Some(uri) && uri == folder
+}
+
+pub fn PhoneSnapshot.after_promotion(p: app.PhoneSnapshot) -> app.PhoneSnapshot {
+    let next = p.clone()
+    next.revision += 1
+    next
+}
+
+/// The hashes of the recognised VTT and MD files; one that cannot be read has none.
+pub fn read_document_hashes(folder: str, files: [model.PhoneFile]) -> Map<str, str>
+needs { model.Folder, model.Log } {
+    let hashes: Map<str, str> = Map.new()
+    for file in files {
+        let .Some(parsed) = records.parse_file_name(file.file_name) else { continue }
+        if parsed.kind != .Vtt && parsed.kind != .Md { continue }
+        try { hashes.insert(file.file_name.clone(), work.file_sha256(folder, file.file_name)?) } catch {
+            e => model.Log.error(.Fs, "Lecture du document : ${e.message}")
+        }
+    }
+    hashes
+}
+
+/// The files of the folder; if it does not answer, the last reading marked unreachable.
+pub fn read_folder(folder: str, last: app.PhoneSnapshot) -> app.PhoneSnapshot
+needs { app.Phone, model.Folder, model.Log } {
+    let next = last.clone()
+    try {
+        if !app.Phone.has_access(folder) { fail model.Failed { why: .Phone, message: PHONE_FOLDER_LOST.clone() } }
+        next.files = model.Folder.list(folder)?
+        next.document_hashes = read_document_hashes(folder, next.files.view_of())
+        next.ok = true
+        next.folder_uri = .Some(folder.clone())
+    } catch {
+        e => {
+            // For `.Phone`, `detail` is the whole journal line, technical cause included.
+            model.Log.error(.Fs, if e.why != .Phone || e.detail.is_empty() { e.message.clone() } else { e.detail.clone() })
+            next.ok = false
+            next.document_hashes = Map.new()
+        }
+    }
+    next
+}

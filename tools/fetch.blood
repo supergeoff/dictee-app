@@ -1,0 +1,61 @@
+/// Downloads from the mirrors of Maven, once, and checks every time.
+namespace tools
+
+priv const CENTRAL: str = "https://maven-central.storage-download.googleapis.com/maven2/"
+priv const GOOGLE: str = "https://dl.google.com/dl/android/maven2/"
+
+/// The local file of each `(sha1, path)`, in the order of the list.
+pub fn fetch(step: str, list: [(str, str)]) -> Vec<str> needs { Machine } fails { Failed } {
+    let cache = env("DICTEE_JARS", home("/.cache/dictee-blood/jars"))
+    let _ = run(step, "mkdir", ["-p", cache.clone()])?
+    let out: Vec<str> = []
+    for (sum, path) in list {
+        let file = "$cache/${path[(path.rfind("/") ?? 0) + 1..]}"
+        if !exists(file) {
+            let google = path.starts_with("androidx/") || path.starts_with("com/google/android/")
+            let _ = run(step, "curl", ["-fsS", "--retry", "3", "-o", "$file.part", "${if google { GOOGLE } else { CENTRAL }}$path"])?
+            // An altered download never takes the name of the library: the next build asks for it again.
+            check_sum(step, "$file.part", sum)?
+            let _ = run(step, "mv", ["$file.part", file.clone()])?
+        }
+        check_sum(step, file, sum)?
+        out.push(file)
+    }
+    out
+}
+
+priv fn check_sum(step: str, file: str, sum: str) needs { Machine } fails { Failed } {
+    if run(step, "openssl", ["dgst", "-sha1", "-r", file.clone()])?.starts_with(sum) { return }
+    complain("$file n'a pas l'empreinte attendue. Supprimez ce fichier, puis relancez la commande.")
+    fail Failed { step: step.clone() }
+}
+
+/// An Android library gives its `classes.jar`, extracted next to it in `dir`.
+pub struct Library {
+    pub jar: str
+    /// The unpacked `.aar`, empty for a plain jar.
+    pub folder: str
+}
+
+pub fn unpack(step: str, files: Vec<str>, dir: str) -> Vec<Library> needs { Machine } fails { Failed } {
+    let out: Vec<Library> = []
+    for file in files {
+        if !file.ends_with(".aar") {
+            out.push(Library { jar: file.clone(), folder: "" })
+            continue
+        }
+        let name = file[(file.rfind("/") ?? 0) + 1..file.len() - 4].clone()
+        let folder = "$dir/$name"
+        let _ = run(step, "mkdir", ["-p", folder.clone()])?
+        let _ = run(step, "unzip", ["-q", "-o", file.clone(), "-d", folder.clone()])?
+        // Robolectric needs distinct names on its class path.
+        // Some hold no code: they only point to the library of their platform.
+        let jar = ""
+        if exists("$folder/classes.jar") {
+            jar = "$folder/$name.jar"
+            let _ = run(step, "mv", ["$folder/classes.jar", jar.clone()])?
+        }
+        out.push(Library { jar, folder })
+    }
+    out
+}

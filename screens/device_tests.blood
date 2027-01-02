@@ -1,0 +1,156 @@
+/// The events of a phone without a screen reader, in the order `BloodView` sends them.
+namespace screens
+
+const STATUS_BAR: f32 = 24.0
+const NAVIGATION_BAR: f32 = 48.0
+
+/// The four rectangles of `BloodView`: status bar, navigation bar, cutout, keyboard.
+fn edges_told(mut s: screens.Screen, keyboard: f32, t: u64, status: f32 = STATUS_BAR, navigation: f32 = NAVIGATION_BAR) needs { ui.WindowHost } {
+    let data = std.bytes.Bytes.new()
+    let sides: [f32; 16] = [0.0, status, 0.0, 0.0, 0.0, 0.0, 0.0, navigation, 0.0, status, 0.0, 0.0, 0.0, 0.0, 0.0, keyboard]
+    for side in sides { data.push_u32_le((side * 16.0).to_u32()) }
+    let _ = s.event(0u64, ui.engine.HostEvent { kind: ui.android.EV_EDGES, mods: 0u32, a: 1000, b: 0, t_ns: t }, data.view_of())
+}
+
+/// The size in dp of each sp from 0 to 100, at this font scale.
+fn scale_told(mut s: screens.Screen, scale: f32, t: u64) needs { ui.WindowHost } {
+    let curve = std.bytes.Bytes.new()
+    for sp in 0..101u64 { curve.push_u32_le(std.f32.to_bits(sp.to_f64().to_f32() * scale)) }
+    let a = (scale * 1000.0).to_i32()
+    let _ = s.event(0u64, ui.engine.HostEvent { kind: ui.android.EV_TEXT_SCALE, mods: 0u32, a, b: 0, t_ns: t }, curve.view_of())
+}
+
+/// A finger put down that is about to scroll up or down: `BloodView.moveTouch` tells EV_BLUR before the first EV_SCROLL
+/// only when the answer to EV_DOWN has kept the finger for a drag of the page, and nothing otherwise.
+fn put_down(mut s: screens.Screen, x: i32, y: i32, t: u64) needs { ui.WindowHost } {
+    if send(mut s, ui.engine.EV_DOWN, x, y, t) & ui.android.REQ_DRAGGING != 0u32 { let _ = send(mut s, ui.engine.EV_BLUR, 0, 0, t + 1u64) }
+}
+
+/// `surfaceChanged`: at the start, when the window turns and at each return to the screen.
+fn sized(mut s: screens.Screen, width: i32, height: i32, t: u64 = 0u64) needs { ui.WindowHost } {
+    let _ = send(mut s, ui.engine.EV_RESIZE, width * 16, height * 16, t)
+    let _ = send(mut s, ui.android.EV_ACCESS, 0, 0, t)
+    edges_told(mut s, 0.0, t)
+}
+
+/// `onAttachedToWindow`, then the surface and the focus of the window. The first frame is left to the caller.
+fn started(mut s: screens.Screen, width: i32, height: i32, t: u64 = 0u64) needs { ui.WindowHost } {
+    let _ = send(mut s, ui.android.EV_DISPLAY_RATE, 60_000, 120_000, t)
+    scale_told(mut s, 1.0, t)
+    sized(mut s, width, height, t)
+    let _ = send(mut s, ui.engine.EV_FOCUS, 0, 0, t)
+}
+
+/// Another application comes in front, then this one returns.
+fn away_and_back(mut s: screens.Screen, width: i32, height: i32, t: u64) needs { ui.WindowHost } {
+    let _ = send(mut s, ui.engine.EV_BLUR, 0, 0, t)
+    sized(mut s, width, height, t + SEC)
+    let _ = send(mut s, ui.engine.EV_FOCUS, 0, 0, t + SEC)
+    let _ = frame(mut s, t + SEC + 1u64)
+}
+
+/// The names on screen and their places.
+priv fn seen(s: screens.Screen) -> str {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    let out = "${s.document() is .Some(_)}"
+    for n in nodes { out.push(" ${n.id} ${n.x} ${n.y} ${n.w} ${n.h}") }
+    out
+}
+
+test "each page is the same after another application came in front" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Current, model: .Some("essai") } }
+        let journal = opened(two_lines())
+        click(mut journal, "Réglages", 2u64 * SEC)
+        click(mut journal, "Journal", 3u64 * SEC)
+        let pages: Vec<(screens.Screen, i32)> = [
+            (opened(full()), 800), (open_sheet(sheet_model(), view), 1600), (on_page(configured(), []), 2600),
+            (on_page(configured(), ["Transcription"]), 2600), (move journal, 800),
+        ]
+        for (s, height) in move pages {
+            settle(mut s, 20u64 * SEC)
+            let before = seen(s)
+            assert before.len() > 100u64
+            away_and_back(mut s, 400, height, 30u64 * SEC)
+            settle(mut s, 40u64 * SEC)
+            assert seen(s) == before
+        }
+    }
+}
+
+test "a field keeps its focus and its words while the keyboard comes, and when another application passes" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Synthèse", "Prompt et format"])
+        sized(mut s, 400, 800, 10u64 * SEC)
+        let _ = frame(mut s, 11u64 * SEC)
+        let .Some((at, _)) = field_at(s.surface, PROMPT_FIELD) else { assert false
+            return }
+        tapped(mut s, at.x + 40.0, at.y + 20.0, 12u64 * SEC)
+        assert s.shown.focused == PROMPT_FIELD
+        // The keyboard moves, then its last place is told.
+        for step in 1..4i32 {
+            let _ = send(mut s, ui.android.EV_IME, step * 84 * 16, 0, 13u64 * SEC + step.to_u64())
+            let _ = frame(mut s, 14u64 * SEC + step.to_u64())
+        }
+        assert near(s.shown.around.insets.bottom, NAVIGATION_BAR + 252.0)
+        edges_told(mut s, 300.0, 15u64 * SEC)
+        settle(mut s, 16u64 * SEC)
+        assert near(s.shown.around.insets.bottom, 300.0) && s.shown.focused == PROMPT_FIELD
+        let words = s.shown.fields.value(PROMPT_FIELD)
+        away_and_back(mut s, 400, 800, 20u64 * SEC)
+        settle(mut s, 25u64 * SEC)
+        assert s.shown.focused == PROMPT_FIELD && s.shown.fields.value(PROMPT_FIELD) == words
+        assert near(s.shown.around.insets.bottom, NAVIGATION_BAR)
+    }
+}
+
+/// A finger that goes down and up at a point, then the frame it leads to.
+fn tapped(mut s: screens.Screen, x: f32, y: f32, t: u64) needs { ui.WindowHost } {
+    let (a, b) = ((x * 16.0).to_i32(), (y * 16.0).to_i32())
+    let _ = send(mut s, ui.engine.EV_DOWN, a, b, t)
+    // The page is drawn again while the finger is down.
+    let _ = frame(mut s, t + 1u64)
+    let _ = send(mut s, ui.engine.EV_UP, a, b, t + 2u64)
+    let _ = frame(mut s, t + 3u64)
+    let _ = frame(mut s, t + 4u64)
+}
+
+fn scrolled(s: screens.Screen, y: f32) -> f32 {
+    let .Some(range) = s.surface.inner.window.scroll_range(200.0, y) else { return -1.0 }
+    s.surface.inner.window.scroll_of(ui.Id { bits: range.key })
+}
+
+fn wheel(mut s: screens.Screen, y: i32, dy: i32, t: u64) needs { ui.WindowHost } {
+    let _ = send(mut s, ui.engine.EV_MOVE, 200 * 16, y * 16, t)
+    let _ = send(mut s, ui.engine.EV_SCROLL, 0, -dy * 16, t + 1u64, 2u32 << 16u32)
+    let _ = send(mut s, ui.engine.EV_SCROLL, 0, -dy * 16, t + 2u64, 3u32 << 16u32)
+    let _ = frame(mut s, t + SEC)
+}
+
+test "the field of a long prompt holds over the keyboard, opens at its head and goes to no page" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Synthèse", "Prompt et format"])
+        sized(mut s, 400, 800, 10u64 * SEC)
+        let long = std.text.join(["ligne" for _ in 0..60], "\n")
+        s.shown.fields.write(PROMPT_FIELD, long)
+        s.surface.inner.window.invalidate()
+        let _ = frame(mut s, 11u64 * SEC)
+        let .Some((at, _)) = field_at(s.surface, PROMPT_FIELD) else { assert false
+            return }
+        tapped(mut s, at.x + 40.0, at.y + 20.0, 12u64 * SEC)
+        edges_told(mut s, 300.0, 14u64 * SEC)
+        settle(mut s, 15u64 * SEC)
+        let i = s.shown.fields.index(PROMPT_FIELD)
+        assert s.shown.focused == PROMPT_FIELD && s.shown.fields.list[i].editor.selection.caret == 0u64
+        for (w, h, keys, t) in [(400i32, 800i32, 300.0f32, 16u64), (891i32, 411i32, 200.0f32, 20u64)] {
+            sized(mut s, w, h, t * SEC)
+            edges_told(mut s, keys, (t + 1u64) * SEC)
+            settle(mut s, (t + 2u64) * SEC)
+            let .Some((at, _)) = field_at(s.surface, PROMPT_FIELD) else { assert false
+                return }
+            assert ("$w", at.y >= 60.0 && at.y + at.h <= h.to_f32() - keys + 1.0) == ("$w", true)
+        }
+    }
+}

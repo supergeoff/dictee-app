@@ -1,0 +1,132 @@
+/// The rules of the Bluetooth link with the box, without Android: filter, roles, events and journal texts.
+namespace droid.ble
+
+pub const NAME_PREFIX: str = "MECHEN"
+/// Company ids that mark an advertisement of the box.
+pub const MAKER_IDS: [i32; 2] = [0x1116, 0xA724]
+pub const MTU: i32 = 247
+pub const CONNECT_MS: i64 = 15_000
+pub const OPERATION_MS: i64 = 5_000
+pub const DISCOVERY_MS: i64 = 10_000
+pub const CCCD: str = "00002902-0000-1000-8000-00805f9b34fb"
+/// `BluetoothGattCharacteristic.PROPERTY_NOTIFY`.
+const NOTIFY: i32 = 0x10
+
+@derive(Eq, Show, Copy)
+pub enum Role { Write, Command, FileAudio, RecordAudio }
+
+priv fn marks(role: Role) -> Vec<str> {
+    match role {
+        .Write => ["0011202a", "b0b1", "e8a1"]
+        .Command => ["0011203a", "b0b2", "e8a2"]
+        .FileAudio => ["0011204a", "b0b4", "e8a4"]
+        .RecordAudio => ["0011201a", "b0b3", "e8a3"]
+    }
+}
+
+pub fn role_of(uuid: str) -> Option<Role> {
+    let low = std.text.ascii_lower_str(uuid)
+    for role in [Role.Write, Role.Command, Role.FileAudio, Role.RecordAudio] {
+        for mark in marks(role) {
+            if low.contains(mark) { return .Some(role) }
+        }
+    }
+    .None
+}
+
+/// The name of the source in the journal: the first mark of the role, whichever matched.
+pub fn source_of(role: Role) -> str { marks(role)[0].clone() }
+
+priv fn label(role: Option<Role>) -> str {
+    match role {
+        .Some(.Write) => "WRITE"
+        .Some(.Command) => "COMMAND"
+        .Some(.FileAudio) => "FILE_AUDIO"
+        .Some(.RecordAudio) => "RECORD_AUDIO"
+        .None => "-"
+    }
+}
+
+pub fn channel_of(role: Role) -> Option<box.Channel> {
+    match role {
+        .Write => .None
+        .Command => .Some(.Command)
+        .FileAudio => .Some(.FileAudio)
+        .RecordAudio => .Some(.RecordAudio)
+    }
+}
+
+/// A characteristic as Android lists it; `handle` is its instance id.
+@derive(Eq, Show)
+pub struct Characteristic {
+    pub uuid: str
+    pub handle: i32
+    pub properties: i32
+}
+
+pub fn notifies(c: Characteristic) -> bool { c.properties & NOTIFY != 0 }
+
+priv fn hex(value: i32, width: u64) -> str {
+    let digits = std.text.fmt_hex_u64(value.to_u32().to_u64(), 1)
+    while digits.len() < width { digits = "0$digits" }
+    digits
+}
+
+pub fn characteristic_line(c: Characteristic) -> str {
+    "caractéristique ${c.uuid} handle 0x${hex(c.handle, 4)} propriétés 0x${hex(c.properties, 2)} rôle ${label(role_of(c.uuid))}"
+}
+
+pub fn subscribed_line(c: Characteristic, status: str) -> str {
+    "notifications activées sur ${c.uuid} (handle 0x${hex(c.handle, 4)}, statut $status)"
+}
+
+/// What a callback of the GATT says.
+@derive(Eq)
+pub enum GattEvent {
+    Connection { status: i32, state: i32 }
+    Mtu { mtu: i32, status: i32 }
+    Services { status: i32 }
+    /// A descriptor or a characteristic was written.
+    Written { status: i32 }
+    Changed { uuid: str, value: Vec<u8> }
+}
+
+/// One advertisement heard during a search.
+@derive(Eq)
+pub struct Heard {
+    pub address: str
+    pub name: Option<str>
+    /// The advertisement carries data of one of [MAKER_IDS].
+    pub maker: bool
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    pub name: str
+    pub address: str
+}
+
+/// The boxes of one search: each one is told once.
+pub struct Search {
+    priv seen: Vec<str> = []
+    priv found: Vec<str> = []
+}
+
+pub fn Search.seen_count(s: Search) -> u64 { s.seen.len() }
+
+pub fn Search.take(mut s: Search, heard: Heard) -> Option<Found> {
+    if !s.seen.contains(heard.address) { s.seen.push(heard.address.clone()) }
+    let named = if heard.name is .Some(n) { n.starts_with(NAME_PREFIX) } else { false }
+    if !(named || heard.maker) || s.found.contains(heard.address) { return .None }
+    s.found.push(heard.address.clone())
+    .Some(Found { name: heard.name.clone() ?? NAME_PREFIX.clone(), address: heard.address.clone() })
+}
+
+/// Of the devices already connected, those whose name says they are boxes.
+pub fn connected_only(devices: Vec<Found>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for d in devices {
+        if d.name.starts_with(NAME_PREFIX) { out.push(Found { name: d.name.clone(), address: d.address.clone() }) }
+    }
+    out
+}

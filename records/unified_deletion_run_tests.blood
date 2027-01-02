@@ -1,0 +1,145 @@
+namespace records
+
+priv const UR_A: str = "20261117120000"
+priv const UR_B: str = "20261117120100"
+
+priv struct Faults {
+    trash: str = ""
+    receipts: str = ""
+    phone: Option<model.Why> = .None
+    skip_phone: bool = false
+    box: Option<model.Why> = .None
+}
+
+priv fn ur_err(why: model.Why, message: str) -> model.Failed { model.Failed { why, message: message.clone() } }
+
+priv fn ur_plan() -> model.UnifiedDeletionPlan {
+    let vtt = model.DriveFile { id: "v", name: "a.vtt", size: 1 }
+    let md = model.DriveFile { id: "m", name: "a.md", size: 1 }
+    model.UnifiedDeletionPlan {
+        mode: .Everywhere,
+        targets: [
+            model.DeletionTarget { name: UR_A, box: true, phone: true, drive_files: [vtt.clone(), md, vtt] },
+            model.DeletionTarget { name: UR_B, box: true, phone: false, drive_files: [] },
+        ],
+        blocked_names: [], drive_skipped: false, box_address: .None, folder_uri: .None,
+    }
+}
+
+priv fn ur_run(plan: model.UnifiedDeletionPlan, faults: Faults, mut calls: Vec<str>) -> Vec<str> fails { model.Failed } {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let done = try execute_unified_deletion(
+        plan,
+        { f =>
+            ur_note(seen, "drive ${f.id}")
+            if f.id == faults.trash { Result<(), model.Failed>.Err(ur_err(.Drive { code: 403 }, "accès refusé")) } else { .Ok(()) }
+        },
+        { names =>
+            ur_note(seen, "phone ${std.text.join(names, ",")}")
+            if faults.phone is .Some(why) {
+                Result<Option<model.PhoneDeletionResult>, model.Failed>.Err(ur_err(why, "dossier perdu"))
+            } else if faults.skip_phone {
+                .Ok(.None)
+            } else {
+                let failures: Map<str, str> = Map.new()
+                failures.insert("x.mp3", "refus")
+                .Ok(.Some(model.PhoneDeletionResult { deleted: [], failures }))
+            }
+        },
+        { names =>
+            ur_note(seen, "box ${std.text.join(names, ",")}")
+            if faults.box is .Some(why) {
+                Result<model.BoxDeletionResult, model.Failed>.Err(ur_err(why, "hors de portée"))
+            } else {
+                let refused: Map<str, i32> = Map.new()
+                refused.insert(UR_A.clone(), 2)
+                .Ok(model.BoxDeletionResult { confirmed: [], refused, unverified: [], untreated: [], error: .Some("liaison coupée") })
+            }
+        },
+        { ids =>
+            ur_note(seen, "receipts ${std.text.join(ids, ",")}")
+            if faults.receipts.is_empty() { Result<(), model.Failed>.Ok(()) } else { .Err(ur_err(.Other, faults.receipts)) }
+        },
+    )
+    for s in std.sync.Shared.with_mutex(seen, { mut v => v.clone() }) { calls.push(s.clone()) }
+    match move done {
+        .Ok(outcome) => outcome.failures.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn ur_note(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, call: str) {
+    std.sync.Shared.with_mutex(seen, { mut v => v.push(call.clone()) })
+}
+
+test "Drive once per file, its receipts, then phone, then box, with their failures" {
+    let calls: Vec<str> = []
+    let failures = ur_run(ur_plan(), Faults {}, mut calls)?
+    assert calls == ["drive v", "drive m", "receipts v,m", "phone $UR_A", "box $UR_A,$UR_B"]
+    assert failures == [
+        "Téléphone : x.mp3 : refus", "Boîtier : $UR_A : refusé (code 2)", "Boîtier : liaison coupée",
+    ]
+}
+
+test "a failed level does not stop the next ones" {
+    let calls: Vec<str> = []
+    let faults = Faults { trash: "v", receipts: "disque", phone: .Some(.Phone), box: .Some(.Session) }
+    let failures = ur_run(ur_plan(), faults, mut calls)?
+    assert calls == ["drive v", "drive m", "receipts m", "phone $UR_A", "box $UR_A,$UR_B"]
+    assert failures == [
+        "Drive : a.vtt : accès refusé", "Drive : reçus non mis à jour : disque",
+        "Téléphone : dossier perdu", "Boîtier : hors de portée",
+    ]
+    calls.clear()
+    assert ur_run(ur_plan(), Faults { skip_phone: true, box: .Some(.Session) }, mut calls)?[0] == "Téléphone : suppression annulée"
+}
+
+test "a blocked plan does nothing and an unreadable Drive is said first" {
+    let plan = ur_plan()
+    plan.blocked_names = [UR_A]
+    plan.drive_unreadable = true
+    let calls: Vec<str> = []
+    assert ur_run(plan, Faults {}, mut calls)?.is_empty() && calls.is_empty()
+    plan.blocked_names = []
+    assert ur_run(plan, Faults {}, mut calls)?[0] == "Drive : liste illisible, ses copies n'ont pas été touchées"
+}
+
+test "a cancellation goes up at once" {
+    let calls: Vec<str> = []
+    let done = try ur_run(ur_plan(), Faults { phone: .Some(.Cancelled) }, mut calls)
+    assert done is .Err(e) && e.why == .Cancelled
+    assert calls.len() == 4
+}
+
+test "a task cancelled during a level does not start the next one" {
+    provide { std.tasks.PoolTasks } {
+        assert ur_cancel_in_drive() == 0
+    }
+}
+
+// The number of levels entered after the cancellation.
+priv fn ur_cancel_in_drive() -> u64 needs { std.tasks.Tasks } {
+    let later = std.sync.Atomic.new(0u64)
+    scope {
+        let token = std.tasks.scope_token()
+        let done = try execute_unified_deletion(
+            ur_plan(),
+            { _ =>
+                token.cancel()
+                Result<(), model.Failed>.Ok(())
+            },
+            { _ =>
+                let _ = later.fetch_add(1, std.sync.Ordering.SeqCst)
+                Result<Option<model.PhoneDeletionResult>, model.Failed>.Ok(.None)
+            },
+            { _ =>
+                let _ = later.fetch_add(1, std.sync.Ordering.SeqCst)
+                Result<model.BoxDeletionResult, model.Failed>.Err(ur_err(.Other, "x"))
+            },
+            { _ => Result<(), model.Failed>.Ok(()) },
+        )
+        assert done is .Err(e) && e.why == .Cancelled
+    }
+    later.load(std.sync.Ordering.SeqCst)
+}

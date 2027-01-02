@@ -1,0 +1,173 @@
+/// What shows of the text of a field: the scene paints it at rest, the native editor when it has the focus.
+namespace screens
+
+/// The curve of the phone at this font scale.
+fn enlarged(mut s: screens.Screen, scale: f32, t: u64) needs { ui.WindowHost } {
+    scale_told(mut s, scale, t)
+    let _ = frame(mut s, t)
+}
+
+/// The frame of the field `name` and the place its text is painted at, in the last frame.
+fn field_at(s: ui.android.Surface<screens.Act>, name: str) -> Option<(ui.Rect, ui.Rect)> {
+    let w = s.inner.window
+    for f in w.slab.v.fields {
+        if screens.label_of(w, f.id) != name { continue }
+        let n = f.node.to_u64()
+        for r in s.inner.shell.core.fb.runs {
+            if r.byte_off != w.slab.v.decl.text_at[n] || r.byte_len == 0u32 { continue }
+            let at = std.simd.f32x4.to_array(r.rect)
+            return .Some((w.slab.shown.presented[n], ui.Rect { x: at[0u64], y: at[1u64], w: at[2u64], h: at[3u64] }))
+        }
+    }
+    .None
+}
+
+/// What is wrong with the text of a field of this page, or "". The face takes 0.95 of its size above the line and
+/// 0.25 under it: `Kit.line_box`, 1.2 for Figtree.
+priv fn spoiled(s: screens.Screen, wanted: u64) -> str {
+    let w = s.surface.inner.window
+    let fb = s.surface.inner.shell.core.fb
+    let k = screens.kit(s.shown)
+    let tall = k.line_box(BODY)
+    let seen: u64 = 0
+    for f in w.slab.v.fields {
+        let i = f.node.to_u64()
+        seen += 1u64
+        let at = w.slab.shown.presented[i]
+        let held = screens.label_of(w, f.id) == k.focused
+        let ink = screens.color(if held { k.t.field_focused } else { k.t.field })
+        let probe = ui.engine.quad(ui.Rect.zero(), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, ink, ink, 0.0, 0.0, 0.0, 1.0)
+        let grounds: u64 = 0
+        for q in fb.quads {
+            let r = std.simd.f32x4.to_array(q.rect)
+            // Inside the frame and under the start of the text.
+            let inside = r[0u64] >= at.x && r[1u64] >= at.y && r[0u64] + r[2u64] <= at.x + at.w && r[1u64] + r[3u64] <= at.y + at.h
+            let under = r[0u64] <= at.x + 16.0 && r[1u64] <= at.y + 20.0 && r[0u64] + r[2u64] > at.x + 16.0 && r[1u64] + r[3u64] > at.y + 20.0
+            if !inside || !under || std.simd.f16x4.to_array(q.fill)[3u64].to_f32() == 0.0 { continue }
+            grounds += 1u64
+            for c in 0..4u64 {
+                if std.simd.f16x4.to_array(q.fill)[c] != std.simd.f16x4.to_array(probe.fill)[c] { return "autre fond sous le champ $i" }
+            }
+        }
+        if grounds != 1u64 { return "$grounds fonds sous le champ $i" }
+        for r in fb.runs {
+            if r.byte_off != w.slab.v.decl.text_at[i] || r.byte_len == 0u32 { continue }
+            let clip = std.simd.f32x4.to_array(r.clip)
+            if (r.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+                let slot = clip[0u64].to_bits()
+                if slot == ui.engine.NO_CLIP { continue }
+                clip = std.simd.f32x4.to_array(fb.clips[slot.to_u64()].rect)
+            }
+            let place = std.simd.f32x4.to_array(r.rect)
+            if clip[3u64] < tall - 0.01 { return "champ $i rogné à ${clip[3u64]} pour $tall" }
+            if !near(place[0u64], at.x + if held { 13.0 } else { 14.0 }) { return "texte du champ $i à ${place[0u64] - at.x} du bord" }
+        }
+    }
+    if seen == wanted { "" } else { "$seen champs" }
+}
+
+/// The place, the clip and the size the native editor gets.
+priv fn native_place(mut s: screens.Screen) -> [f32; 10] {
+    let bytes: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let _ = s.editor(mut bytes)
+    let out: [f32; 10] = [0.0; 10]
+    for i in 0..10u64 { out[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, 24u64 + 4u64 * i)) }
+    out
+}
+
+test "the text of every field shows whole on the ground of its field, light and dark, up to twice the size" {
+    provide { ui.WindowHost } {
+        for dark in [false, true] {
+            for scale in [1.0f32, 1.3, 2.0] {
+                let m = configured()
+                m.dark = dark
+                let s = on_page(m.clone(), ["Transcription"])
+                enlarged(mut s, scale, 30_000_000_000u64)
+                assert ("$dark $scale", spoiled(s, 5u64)) == ("$dark $scale", "")
+                let s = on_page(m.clone(), ["Synthèse"])
+                enlarged(mut s, scale, 30_000_000_000u64)
+                assert ("$dark $scale", spoiled(s, 3u64)) == ("$dark $scale", "")
+                let s = on_page(m, ["Synthèse", "Prompt et format"])
+                enlarged(mut s, scale, 30_000_000_000u64)
+                assert spoiled(s, 1u64) == ""
+            }
+        }
+    }
+}
+
+test "the native editor takes the place of the text, whole, on the same ground" {
+    provide { ui.WindowHost } {
+        for (rows, name) in [(["Transcription"].to_vec(), URL_FIELD), (["Transcription"].to_vec(), KEY_FIELD),
+            (["Synthèse", "Prompt et format"].to_vec(), PROMPT_FIELD)] {
+            for scale in [1.0f32, 1.3, 2.0] {
+                let s = on_page(configured(), rows.view_of())
+                enlarged(mut s, scale, 30_000_000_000u64)
+                let node = Option<ui.Rect>.None
+                for i in 0..s.surface.inner.window.slab.v.decl.len() {
+                    let id = s.surface.inner.window.slab.v.decl.id[i]
+                    let mine = s.surface.inner.window.slab.v.decl.marks.any({ m => m.node.to_u64() == i && m.field_label is .Some(_) })
+                    if mine && label_of(s.surface.inner.window, id) == name {
+                        node = .Some(s.surface.inner.window.slab.shown.presented[i])
+                    }
+                }
+                if node is .Some(r) {
+                    let (x, y) = (((r.x + 20.0) * 16.0).to_i32(), ((r.y + 8.0) * 16.0).to_i32())
+                    let _ = send(mut s, ui.engine.EV_DOWN, x, y, 30_500_000_000u64)
+                    let _ = send(mut s, ui.engine.EV_UP, x, y, 30_500_000_001u64)
+                }
+                let _ = frame(mut s, 31_000_000_000u64)
+                let _ = frame(mut s, 32_000_000_000u64)
+                let at = native_place(mut s)
+                let k = screens.kit(s.shown)
+                assert k.focused == name && spoiled(s, if name == PROMPT_FIELD { 1u64 } else { 5u64 }) == ""
+                let .Some(rest) = node else { assert false
+                    return }
+                assert near(at[0u64], rest.x + 13.0) && near(at[2u64], rest.w - 26.0)
+                // One line in the middle of its frame, several from 9 dp under its top.
+                let .Some((held, _)) = field_at(s.surface, name) else { assert false
+                    return }
+                assert near(at[1u64], held.y + if name == PROMPT_FIELD { 9.0 } else { (held.h - k.line_box(BODY)) / 2.0 })
+                // The page ends above the navigation bar: at twice the size, the prompt is taller than it.
+                let shown = std.num.min<f32>(at[3u64], 2552.0 - at[1u64])
+                assert at[3u64] >= k.line_box(BODY) - 0.01 && near(at[7u64], shown) && near(at[8u64], k.font(BODY).size_pt)
+                // Lines one interline apart in the prompt, one line as high as the view elsewhere.
+                assert near(at[9u64], if name == PROMPT_FIELD { k.font(BODY).line_height } else { k.line_box(BODY) })
+            }
+        }
+    }
+}
+
+
+test "an empty field shows its hint in the secondary ink, light and dark, and its value in the ink of the text" {
+    provide { ui.WindowHost } {
+        for dark in [false, true] {
+            let m = configured()
+            m.dark = dark
+            let s = on_page(m, ["Transcription"])
+            assert written_in(s, TERM_FIELD) == "indication"
+            s.shown.fields.write(TERM_FIELD, "Terme")
+            s.surface.inner.window.invalidate()
+            let _ = frame(mut s, 60_000_000_000u64)
+            assert written_in(s, TERM_FIELD) == "texte"
+        }
+    }
+}
+
+/// Which ink of the theme paints the text of the field `name`.
+priv fn written_in(s: screens.Screen, name: str) -> str {
+    let w = s.surface.inner.window
+    let t = screens.kit(s.shown).t
+    for f in w.slab.v.fields {
+        if screens.label_of(w, f.id) != name { continue }
+        for r in s.surface.inner.shell.core.fb.runs {
+            if r.byte_off != w.slab.v.decl.text_at[f.node.to_u64()] || r.byte_len == 0u32 { continue }
+            for (ink, called) in [(t.text_secondary, "indication"), (t.text, "texte")] {
+                let apart: f32 = 0.0
+                for i in 0..3u64 { apart += std.f32.abs(r.rgba[i].to_f32() - ((ink >> (16u32 - 8u32 * i.to_u32())) & 255u32).to_f32()) }
+                if apart < 6.0 { return called.clone() }
+            }
+            return "autre : ${r.rgba[0u64]} ${r.rgba[1u64]} ${r.rgba[2u64]}"
+        }
+    }
+    "aucun"
+}

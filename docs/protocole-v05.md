@@ -157,7 +157,7 @@ Chaque commande attend sa réponse 5 secondes au plus. Une seule commande est en
 
 ## Déroulé d'une connexion
 
-1. L'application se connecte au boîtier (15 secondes au plus), demande le MTU, découvre les services et active les notifications.
+1. L'application se connecte au boîtier (15 secondes au plus), demande le MTU, découvre les services (10 secondes au plus) et active les notifications.
 2. Elle envoie `0x02`, puis `0x03` avec l'identifiant reçu. Un statut différent de `00` arrête la session avec l'erreur « appairage refusé ».
 3. Elle envoie `0x01` et `0x05` pour le journal, puis `0x04` avec l'heure du téléphone.
 4. Elle envoie `0x18` avec `00` et attend la réponse, puis elle envoie `0x0a` et lit la liste jusqu'à la notification de fin.

@@ -1,0 +1,28 @@
+namespace model
+
+/// The useful class of a failure.
+@derive(std.Json, Eq, Copy)
+pub enum Why {
+    Phone
+    Session
+    Guard
+    Key
+    Address
+    Vtt
+    Http { code: i32 }
+    Network
+    Protocol
+    Synthesis { kind: SynthesisFailureKind }
+    Drive { code: i32 }
+    StateNotPublished
+    Cancelled
+    Other
+}
+
+/// The only business failure. `message` is shown to the user, `detail` goes to the journal.
+@derive(std.Json, Eq)
+pub struct Failed {
+    pub why: Why
+    pub message: str
+    pub detail: str = ""
+}

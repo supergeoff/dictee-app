@@ -1,0 +1,84 @@
+/// The left swipe of a tile, asked again and again by one finger.
+namespace app
+
+test "a tile held past its middle asks at each move, and processes once" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/staged-r")
+        FlScript.say("submit", "held")
+        try { read_phone(core)? } catch { _ => { assert false } }
+        // All the asks of the finger arrive before the state says that anything started.
+        let jobs: Vec<app.Job> = []
+        for _ in 0..13u64 { for job in process_one(core, FL_NAME) { jobs.push(job.clone()) } }
+        assert jobs.len() == 13u64 && jobs.all({ j => j == app.Job.Flow { job: fl_byhand() } })
+        let cores: std.sync.Channel<app.Core> = std.sync.Channel.unbounded()
+        let both: std.sync.Channel<app.Flows> = std.sync.Channel.unbounded()
+        fl_core(cores, core.share())
+        fl_give(both, flows.share())
+        scope {
+            let first = fork { fl_twin(cores, both) }
+            // The server has not answered the first one when the others run.
+            assert fl_await("submit")
+            for _ in 0..12u64 { fl_job(core, flows, fl_byhand()) }
+            FlScript.record("let go")
+            std.tasks.Task.join_ok(move first)
+        }
+        cores.close_drain({ move left => left.release() })
+        both.close_drain({ move left => left.release() })
+        assert fl_count("submit") == 1 && fl_count("complete") == 1
+        // One more runs late, on what the screen still believes.
+        for _ in 0..1u64 { fl_job(core, flows, fl_byhand()) }
+        assert fl_count("submit") == 1 && fl_count("complete") == 1 && fl_submitted().len() == 1u64
+        assert core.repo.get().synthesis_provenance.len() == 1
+        assert core.live.with({ mut v => (v.works, v.follower) }) == (0, 0)
+        flows.release()
+        core.release()
+    }
+}
+
+test "the asks that come once a processing or a recovery runs only say so" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        try { read_phone(core)? } catch { _ => { assert false } }
+        core.live.with({ mut v => v.live.recovery_names = [FL_NAME.clone()] })
+        for _ in 0..3u64 { assert process_one(core, FL_NAME).is_empty() && ck_live(core).notice == .Some("Traitement en cours") }
+        // Two recoveries at once: the second finds the first and leaves.
+        core.live.with({ mut v =>
+            v.live.recovery_names = []
+            v.live.recovering = true
+        })
+        let connected = core.live.with({ mut v => v.works })
+        try { recover_ready(core, .Some([FL_NAME.clone()]), true)? } catch { _ => { assert false } }
+        assert core.live.with({ mut v => v.works }) == connected && ck_live(core).recovering
+        core.release()
+    }
+}
+
+/// `TranscriptionCoordinator.start` leaves out the recordings of the tasks `filterNot { it.phase.isTerminal() }`, and
+/// `submit` ends a refused task as FAILED, which is terminal: the next ask of the finger sends again. A lost answer
+/// (UNKNOWN_SUBMISSION, suspended) and a busy server (PENDING) are not terminal: the next asks find the task.
+test "after a first failure the finger still moving sends again" {
+    // How many refusals, the answer after them, then the sends and the tasks that 13 asks make. The clock of the
+    // test goes past the minute of a busy server: its second send is the new attempt of the only task.
+    for (refusals, last, sends, tasks) in [(1u64, "direct", 2u64, 2u64), (3u64, "direct", 4u64, 4u64), (0u64, "", 1u64, 1u64), (0u64, "busy", 2u64, 1u64)] {
+        provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        provide { state.Disk.Memory, model.Bell.Memory, model.Folder.Memory, model.Now.Walking, model.Ids.Memory, model.Keys.Memory, FlScript.Memory } {
+        provide { state.Journal.Live("/journal"), box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, net.Http.Memory } {
+        provide { work.Stt.Memory, work.Llm.Memory, work.Schedule.Memory, work.Told.Memory, app.Google.Memory, app.Scanner.Memory, app.Screenless.Memory } {
+            let core = ck_core(fl_state())
+            let flows = app.Flows.new(core, "/staged-r")
+            for _ in 0..refusals { FlScript.say("submit", "refused") }
+            FlScript.say("submit", last)
+            try { read_phone(core)? } catch { _ => { assert false } }
+            // All asked before the first failure is known.
+            for _ in 0..13u64 { assert process_one(core, FL_NAME) == [app.Job.Flow { job: fl_byhand() }] }
+            for _ in 0..13u64 { fl_job(core, flows, fl_byhand()) }
+            assert fl_count("submit") == sends && core.repo.get().transcription_tasks.len() == tasks && fl_count("misplaced") == 0u64
+            flows.release()
+            core.release()
+        }
+        }
+        }
+        }
+    }
+}

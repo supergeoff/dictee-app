@@ -1,0 +1,186 @@
+/// What the host of Android receives for a screen reader: the projection, read back node by node.
+namespace screens
+
+struct Told {
+    role: u32
+    label: str
+    value: str = ""
+    locale: str = ""
+    /// The name of the long press, "" without one.
+    hold: str = ""
+    /// The name of the pane, "" without one, and the word for its end.
+    pane: str = ""
+    dismiss: str = ""
+    /// Where a progress is, from what to what.
+    range: Option<(f32, f32, f32)> = .None
+}
+
+priv fn u32_at(b: [u8], mut at: u64) -> u32 {
+    let v = std.bytes.load_u32_le(b, at)
+    at += 4u64
+    v
+}
+
+priv fn span_at(b: [u8], mut at: u64) -> str {
+    let len = u32_at(b, mut at).to_u64()
+    let text = std.text.from_utf8_slice(b[at..at + len]) ?? ""
+    at += len
+    text
+}
+
+/// The bytes `BloodAccessibility.java` reads, in its order.
+fn reader_nodes(mut s: screens.Screen, t: u64) -> Vec<screens.Told> needs { ui.WindowHost } {
+    let _ = send(mut s, ui.android.EV_ACCESS, 1, 0, t)
+    let _ = frame(mut s, t + 1u64)
+    told_in(projected(s))
+}
+
+fn told_in(all: Vec<u8>) -> Vec<screens.Told> {
+    let b = all.view_of()
+    let out: Vec<screens.Told> = []
+    let at: u64 = 12u64
+    while at < b.len() {
+        at += 8u64
+        let role = u32_at(b, mut at)
+        at += 12u64
+        if role == 2u32 || role == 3u32 { at += 8u64 }
+        at += 16u64
+        let label = span_at(b, mut at)
+        let value = span_at(b, mut at)
+        let node = screens.Told { role, label, value }
+        while at < b.len() {
+            let tag = u32_at(b, mut at)
+            if tag == 0u32 { break }
+            if tag == 11u32 {
+                at += 4u64
+                let (now, least) = (std.f32.from_bits(u32_at(b, mut at)), std.f32.from_bits(u32_at(b, mut at)))
+                node.range = .Some((now, least, std.f32.from_bits(u32_at(b, mut at))))
+            }
+            else if tag == 12u32 { at += 4u64 }
+            else if tag == 13u32 { at += 8u64 }
+            else {
+                let text = span_at(b, mut at)
+                if tag == 15u32 { node.locale = text.clone() }
+                if tag == ui.android.LONG_CLICK { node.hold = text.clone() }
+                if tag == 14u32 { node.pane = text.clone() }
+                if tag == 18u32 { node.dismiss = text }
+            }
+        }
+        out.push(move node)
+    }
+    out
+}
+
+/// How many nodes have this name, and whether Android gets each as a text: a language, and no state but that of a
+/// choice.
+priv fn told(nodes: Vec<screens.Told>, wanted: str) -> (u64, bool) {
+    let count: u64 = 0
+    let text = true
+    for n in nodes {
+        if n.label != wanted { continue }
+        count += 1u64
+        let choice = n.role == SWITCH || n.role == RADIO
+        if (!choice && (n.value != "" || !n.locale.starts_with("fr"))) { text = false }
+    }
+    (count, text)
+}
+
+test "each text is one node, told as a text without a state; an icon keeps its description" {
+    provide { ui.WindowHost } {
+        let s = opened(screens.Model { dark: false })
+        let welcome = reader_nodes(mut s, T)
+        for name in ["DICTÉE", "Aucun boîtier", "Associe ton enregistreur", "Rechercher le boîtier"] {
+            assert ("$name", told(welcome, "$name")) == ("$name", (1u64, true))
+        }
+        assert told(welcome, "Réglages") == (1u64, false)
+        let s = opened(full())
+        let list = reader_nodes(mut s, T)
+        for name in ["MECHEN essai", "Tout", "Boîtier", "Téléphone", "Drive"] {
+            assert ("$name", told(list, "$name")) == ("$name", (1u64, true))
+        }
+        let s = on_page(screens.Model { dark: false }, [])
+        let settings = reader_nodes(mut s, 4_000_000_000u64)
+        for name in ["Boîtier", "Transcription", "Synthèse", "Journal", "Version", "Clair", "Système"] {
+            assert ("$name", told(settings, "$name")) == ("$name", (1u64, true))
+        }
+        assert marked(settings, "Système") == " Sélectionné" && marked(settings, "Clair") == " Non sélectionné"
+        assert marked(settings, "Journal") == "fr "
+    }
+}
+
+/// The language of the first node of this name, and its state.
+fn marked(nodes: Vec<screens.Told>, wanted: str) -> str {
+    for n in nodes { if n.label == wanted { return "${n.locale} ${n.value}" } }
+    ""
+}
+
+/// The roles of `ui` as the host writes them.
+priv const BUTTON: u32 = 7u32
+priv const SWITCH: u32 = 9u32
+priv const RADIO: u32 = 12u32
+
+priv fn button_named(nodes: Vec<screens.Told>, wanted: str) -> Option<screens.Told> {
+    for n in nodes { if n.role == BUTTON && n.label == wanted { return .Some(n.clone()) } }
+    .None
+}
+
+test "a recording is one control for a screen reader, with its press and its long press" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        let nodes = reader_nodes(mut s, T)
+        assert told(nodes, line_a()) == (1u64, false)
+        assert button_named(nodes, line_a()) is .Some(n) && n.hold == HOLD
+        // The press without a finger opens it.
+        press(mut s, line_a(), T + SEC)
+        assert s.shown.nav.top().page == .Detail
+    }
+}
+
+test "a cue that plays is a control read by its texts in their order, and its speaker another one" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), spoken())
+        press(mut s, "Transcription", T)
+        let nodes = reader_nodes(mut s, T + SEC)
+        assert button_named(nodes, "Bonjour.") is .Some(_)
+        let words = [n.label.clone() for n in nodes if n.locale == "fr"]
+        let from = words.find_index({ w => w == "0:00" }) ?? 0u64
+        assert words[from + 1u64] == " · " && words[from + 2u64] == "Alix" && words[from + 3u64] == "Bonjour."
+        assert told(nodes, "Alix") == (1u64, true) && button_named(nodes, "Alix") is .Some(_)
+        assert told(nodes, "0:00") == (1u64, true)
+        // The only state left is a real one.
+        for n in nodes { assert n.value == "" || n.label == SEEK_BAR && n.value == "65 pour cent." }
+    }
+}
+
+test "a cue that cannot play is told as off, its speaker still opens the names" {
+    provide { ui.WindowHost } {
+        let v = spoken()
+        v.player = .Some(screens.PlayerView { status: .Failed })
+        let s = open_sheet(sheet_model(), v)
+        press(mut s, "Transcription", T)
+        let nodes = reader_nodes(mut s, T + SEC)
+        assert button_named(nodes, "Bonjour.") is .None
+        assert button_named(nodes, "Alix") is .Some(_)
+    }
+}
+
+test "the position is told in percent, 0 and 100 for the ends alone" {
+    assert told_percent(0.0) == 0 && told_percent(0.001) == 1 && told_percent(0.256) == 26
+    assert told_percent(0.999) == 99 && told_percent(1.0) == 100
+}
+
+priv fn untitled(move s: screens.Screen) -> bool needs { ui.WindowHost } {
+    let nodes = reader_nodes(mut s, 90u64 * SEC)
+    // 5 is a heading for `BloodAccessibility`.
+    nodes.len() > 3u64 && !nodes.any({ n => n.role == 5u32 })
+}
+
+test "no text is told as a heading" {
+    provide { ui.WindowHost } {
+        assert untitled(opened(full()))
+        assert untitled(on_page(configured(), []))
+        assert untitled(on_page(configured(), ["Transcription"]))
+        assert untitled(speakers_open())
+        assert untitled(open_sheet(sheet_model(), spoken()))
+    }
+}

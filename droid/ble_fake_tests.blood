@@ -1,0 +1,238 @@
+/// A radio in memory that plays a whole box, on the virtual time of `model.Now.Memory`.
+namespace droid.ble
+
+const ADDRESS: str = "AA:BB:CC:00:11:22"
+const WRITE_UUID: str = "0000b0b1-0000-1000-8000-00805f9b34fb"
+const COMMAND_UUID: str = "0000b0b2-0000-1000-8000-00805f9b34fb"
+const AUDIO_UUID: str = "0000b0b4-0000-1000-8000-00805f9b34fb"
+
+fn box_characteristics() -> Vec<Characteristic> {
+    [
+        Characteristic { uuid: "00001800-0000-1000-8000-00805f9b34fb", handle: 1, properties: 0x02 },
+        Characteristic { uuid: WRITE_UUID.clone(), handle: 11, properties: 0x04 },
+        Characteristic { uuid: COMMAND_UUID.clone(), handle: 12, properties: 0x10 },
+        Characteristic { uuid: AUDIO_UUID.clone(), handle: 13, properties: 0x10 },
+    ]
+}
+
+/// What the fake does after a delay: a callback, or the cancellation of the task.
+struct Later {
+    delay_ms: i64 = 0
+    event: Option<GattEvent> = .None
+}
+
+fn say(move event: GattEvent) -> Later { Later { event: .Some(move event) } }
+fn notify(uuid: str, move bytes: Vec<u8>) -> Later { say(.Changed { uuid: uuid.clone(), value: move bytes }) }
+fn frame_reply(cmd: u8, payload: [u8]) -> Later { notify(COMMAND_UUID, box.device_frame(cmd, payload)) }
+fn drop_link(status: i32) -> Later { say(.Connection { status, state: 0 }) }
+
+struct Due {
+    at: i64
+    event: Option<GattEvent>
+}
+
+struct Air {
+    adapter: Adapter = .On
+    refuses: Vec<str> = []
+    silent: Vec<str> = []
+    characteristics: Vec<Characteristic> = []
+    no_descriptor: bool = false
+    services: i32 = 0
+    /// Replies to the frame of each command, after the callback of its write.
+    replies: Map<u8, Vec<Later>> = Map.new()
+    queue: Vec<Due> = []
+    calls: Vec<str> = []
+    /// What the search hears, each after its delay.
+    heard: Vec<(i64, Heard)> = []
+    watch: Option<Watch> = .None
+    close_error: Option<str> = .None
+    scan_refused: bool = false
+    devices: Vec<Found> = []
+}
+
+priv shareable service RadioFake {
+    fn adapter_is(adapter: Adapter);
+    /// The call is refused at once.
+    fn refuse(call: str);
+    /// The call starts and no callback comes.
+    fn silence(call: str);
+    fn table(characteristics: Vec<Characteristic>);
+    fn without_descriptor();
+    fn discovery_status(status: i32);
+    fn on(cmd: u8, replies: Vec<Later>);
+    fn later(event: Later);
+    fn close_fails(message: str);
+    fn refuse_scan();
+    fn advertise(delay_ms: i64, heard: Heard);
+    fn hold_devices(devices: Vec<Found>);
+    fn calls() -> Vec<str>;
+}
+
+priv fn push(mut air: Air, now: i64, later: Later) {
+    let at = now
+    if !air.queue.is_empty() { at = std.num.max(now, air.queue[air.queue.len() - 1].at) }
+    air.queue.push(Due { at: at + later.delay_ms, event: later.event.clone() })
+}
+
+priv fn drop_air(move air: std.sync.Shared<std.sync.Mutex<Air>>) {
+    std.sync.Shared.release_mutex_with(move air) { move a =>
+        let Air { watch, .. } = move a
+        if move watch is .Some(w) { w.release() }
+    }
+}
+
+/// Keeps the watch of the link; the one it replaces is reported and released.
+priv fn put_watch(mut air: Air, move watch: Option<Watch>) {
+    let old = std.mem.replace(mut air.watch, move watch)
+    if move old is .Some(w) {
+        w.report()
+        w.release()
+    }
+}
+
+/// Notes the call, then answers with `events` unless the call is refused or silent.
+priv fn started(mut air: Air, call: str, now: i64, events: Vec<Later>) -> bool {
+    air.calls.push(call.clone())
+    if air.refuses.contains(call) { return false }
+    if !air.silent.contains(call) {
+        for e in events { push(mut air, now, Later { delay_ms: e.delay_ms, event: e.event.clone() }) }
+    }
+    true
+}
+
+layer Radio.Memory: Radio, RadioFake needs { model.Now, model.NowFake } {
+    let air: std.sync.Shared<std.sync.Mutex<Air>> = std.sync.Shared.new_mutex<Air>(Air { characteristics: box_characteristics() })
+    defer drop_air(move air)
+
+    fn adapter_is(adapter: Adapter) { std.sync.Shared.with_mutex(air, { mut a => a.adapter = adapter }) }
+    fn refuse(call: str) { std.sync.Shared.with_mutex(air, { mut a => a.refuses.push(call.clone()) }) }
+    fn silence(call: str) { std.sync.Shared.with_mutex(air, { mut a => a.silent.push(call.clone()) }) }
+    fn table(characteristics: Vec<Characteristic>) {
+        std.sync.Shared.with_mutex(air, { mut a => a.characteristics = characteristics.clone() })
+    }
+    fn without_descriptor() { std.sync.Shared.with_mutex(air, { mut a => a.no_descriptor = true }) }
+    fn discovery_status(status: i32) { std.sync.Shared.with_mutex(air, { mut a => a.services = status }) }
+    fn on(cmd: u8, replies: Vec<Later>) {
+        std.sync.Shared.with_mutex(air, { mut a => a.replies.insert(cmd, replies.clone()) })
+    }
+    fn later(event: Later) {
+        let now = model.Now.ms()
+        std.sync.Shared.with_mutex(air, { mut a => push(mut a, now, Later { delay_ms: event.delay_ms, event: event.event.clone() }) })
+    }
+    fn close_fails(message: str) { std.sync.Shared.with_mutex(air, { mut a => a.close_error = .Some(message.clone()) }) }
+    fn refuse_scan() { std.sync.Shared.with_mutex(air, { mut a => a.scan_refused = true }) }
+    fn advertise(delay_ms: i64, heard: Heard) {
+        std.sync.Shared.with_mutex(air, { mut a =>
+            a.heard.push((delay_ms, Heard { address: heard.address.clone(), name: heard.name.clone(), maker: heard.maker }))
+        })
+    }
+    fn hold_devices(devices: Vec<Found>) { std.sync.Shared.with_mutex(air, { mut a => a.devices = devices.clone() }) }
+    fn calls() -> Vec<str> { std.sync.Shared.with_mutex(air, { mut a => a.calls.clone() }) }
+
+    fn adapter() -> Adapter fails { model.Failed } { std.sync.Shared.with_mutex(air, { mut a => a.adapter }) }
+
+    fn connect(address: str, move watch: Watch) -> bool fails { model.Failed } {
+        let now = model.Now.ms()
+        std.sync.Shared.with_mutex(air, { mut a =>
+            put_watch(mut a, .Some(move watch))
+            started(mut a, "connect", now, [say(.Connection { status: 0, state: 2 })])
+        })
+    }
+    fn request_mtu(mtu: i32) -> bool fails { model.Failed } {
+        let now = model.Now.ms()
+        std.sync.Shared.with_mutex(air, { mut a => started(mut a, "mtu", now, [say(.Mtu { mtu, status: 0 })]) })
+    }
+    fn discover() -> bool fails { model.Failed } {
+        let now = model.Now.ms()
+        std.sync.Shared.with_mutex(air, { mut a => started(mut a, "discover", now, [say(.Services { status: a.services })]) })
+    }
+    fn characteristics() -> Vec<Characteristic> fails { model.Failed } {
+        std.sync.Shared.with_mutex(air, { mut a => a.characteristics.clone() })
+    }
+    fn subscribe(at: u64) -> Subscription fails { model.Failed } {
+        let now = model.Now.ms()
+        std.sync.Shared.with_mutex(air, { mut a =>
+            let call = "subscribe ${a.characteristics[at].handle}"
+            if a.no_descriptor { return Subscription.NoDescriptor }
+            if started(mut a, call, now, [say(.Written { status: 0 })]) { .Started } else { .Refused }
+        })
+    }
+    fn write(at: u64, bytes: [u8]) -> bool fails { model.Failed } {
+        let now = model.Now.ms()
+        std.sync.Shared.with_mutex(air, { mut a =>
+            let events: Vec<Later> = [say(.Written { status: 0 })]
+            for e in a.replies.get_cloned(bytes[3]) ?? [] { events.push(Later { delay_ms: e.delay_ms, event: e.event.clone() }) }
+            started(mut a, "write ${std.text.fmt_hex_u64(bytes[3].to_u64(), 2)}", now, events)
+        })
+    }
+    fn decimal(n: i32) -> str { "$n" }
+    fn wait(timeout_ms: i64) -> Waited {
+        let now = model.Now.ms()
+        let (waited, result) = std.sync.Shared.with_mutex(air, { mut a =>
+            if !a.queue.is_empty() && a.queue[0].at <= now + timeout_ms {
+                let waited = std.num.max(a.queue[0].at - now, 0)
+                let event = a.queue[0].event.clone()
+                a.queue = a.queue.slice(1, a.queue.len())
+                if event is .Some(e) {
+                    // The callback reports the cut as it arrives.
+                    if e is .Connection { state, .. } && state == 0 && a.watch is .Some(w) { w.report() }
+                    (waited, Waited.Got(e.clone()))
+                } else {
+                    (waited, Waited.Cancelled)
+                }
+            } else {
+                (timeout_ms, Waited.TimedOut)
+            }
+        })
+        model.NowFake.advance(waited)
+        result
+    }
+    fn close() -> Option<str> {
+        std.sync.Shared.with_mutex(air, { mut a =>
+            a.calls.push("close")
+            a.queue = []
+            put_watch(mut a, .None)
+            a.close_error.clone()
+        })
+    }
+    fn scan_start() -> bool {
+        std.sync.Shared.with_mutex(air, { mut a =>
+            a.calls.push("scan")
+            !a.scan_refused && a.adapter == .On
+        })
+    }
+    fn scan_wait(timeout_ms: i64) -> Scanned {
+        let (waited, result) = std.sync.Shared.with_mutex(air, { mut a =>
+            if !a.heard.is_empty() && a.heard[0].0 <= timeout_ms {
+                let (delay, heard) = (a.heard[0].0, Heard { address: a.heard[0].1.address.clone(), name: a.heard[0].1.name.clone(), maker: a.heard[0].1.maker })
+                a.heard = a.heard.slice(1, a.heard.len())
+                (delay, Scanned.Got(move heard))
+            } else {
+                (timeout_ms, Scanned.TimedOut)
+            }
+        })
+        model.NowFake.advance(waited)
+        result
+    }
+    fn scan_stop() { std.sync.Shared.with_mutex(air, { mut a => a.calls.push("stop scan") }) }
+    fn connected() -> Vec<Found> { std.sync.Shared.with_mutex(air, { mut a => a.devices.clone() }) }
+}
+
+fn status_payload(noise: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(52, 0)
+    out[9] = 80
+    out[39] = noise
+    out[41] = 1
+    out[42] = 1
+    out
+}
+
+/// The box answers the handshake, the listing and the settings.
+fn answering() needs { RadioFake } {
+    RadioFake.on(box.CMD_BIND_READ, [frame_reply(box.CMD_BIND_READ, [49, 50, 51, 52])])
+    RadioFake.on(box.CMD_BIND, [frame_reply(box.CMD_BIND, [0])])
+    RadioFake.on(box.CMD_SERIAL, [frame_reply(box.CMD_SERIAL, [65, 66])])
+    // Battery, total and free megabytes, noise, segment and backlight.
+    RadioFake.on(box.CMD_INFO, [frame_reply(box.CMD_INFO, status_payload(5))])
+    RadioFake.on(box.CMD_TIME, [frame_reply(box.CMD_TIME, [0])])
+}

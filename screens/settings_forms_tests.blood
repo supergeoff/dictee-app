@@ -1,0 +1,351 @@
+/// The drafts of the two forms, and their pages.
+namespace screens
+
+fn loaded_draft() -> screens.TranscriptionDraft {
+    let d = screens.TranscriptionDraft {}
+    d.initialize(model.TranscriptionSettings { base_url: "https://stt.example.invalid/v1", glossary: "un" })
+    d
+}
+
+fn request_of(ask: Option<screens.SettingsAsk>) -> u64 {
+    match ask {
+        .Some(.SaveTranscription { request, .. }) => request
+        .Some(.SaveSynthesis { request, .. }) => request
+        .Some(.TestSynthesis { request, .. }) => request
+        .Some(.SavePrompt { request, .. }) => request
+        _ => 0
+    }
+}
+
+fn says_message(message: Option<str>, wanted: str) -> bool { message is .Some(m) && m == wanted }
+
+test "the draft is read once and an edit clears the message" {
+    let d = loaded_draft()
+    d.initialize(model.TranscriptionSettings { base_url: "https://other.example.invalid/v1" })
+    assert d.base_url == "https://stt.example.invalid/v1" && d.language == "auto" && d.model_name == "dictee-diarize"
+    d.message = .Some("x")
+    d.edit(.Language, "fr")
+    assert d.language == "fr" && d.message is .None
+    let empty = screens.TranscriptionDraft {}
+    empty.edit(.Language, "fr")
+    assert empty.language == "auto" && empty.submit(1) is .None
+}
+
+test "saving sends the trimmed settings with the pending term, then forgets the key" {
+    let d = loaded_draft()
+    d.edit(.ModelName, " m ")
+    d.edit(.Secret, " cle-inventee ")
+    d.edit(.GlossaryInput, "deux")
+    let ask = d.submit(7)
+    assert ask is .Some(.SaveTranscription { .. })
+    if ask is .Some(.SaveTranscription { settings, secret, .. }) {
+        assert settings.model == "m" && settings.glossary == "un\ndeux" && secret.text == " cle-inventee "
+        assert settings.credential_ref is .None
+    }
+    assert d.saving
+    // Edits and a second save are ignored while saving.
+    d.edit(.Language, "en")
+    assert d.language == "auto" && d.submit(8) is .None
+    d.finish(screens.TranscriptionDone { request: 3, outcome: .Saved })
+    assert d.saving
+    d.finish(screens.TranscriptionDone { request: 7, outcome: .Saved })
+    assert !d.saving && d.secret == "" && d.glossary == "un\ndeux" && d.glossary_input == ""
+    assert says_message(d.message, "Réglages de transcription enregistrés")
+}
+
+test "a save that fails keeps the draft and says why" {
+    let outcomes: [screens.TranscriptionOutcome; 3] = [.Interrupted, .InvalidAddress, .Failed]
+    let messages: [str; 3] = ["Enregistrement interrompu. Réessaie.",
+        "Adresse invalide. Utilise une adresse HTTP(S) terminée par /v1, sans identifiants, requête ni fragment.",
+        "Impossible d’enregistrer les réglages de transcription. Réessaie."]
+    for i in 0..3u64 {
+        let d = loaded_draft()
+        d.edit(.Secret, "cle-inventee")
+        let request = request_of(d.submit(i + 1))
+        d.finish(screens.TranscriptionDone { request, outcome: outcomes[i] })
+        assert d.secret == "cle-inventee" && !d.saving
+        assert says_message(d.message, messages[i])
+    }
+    let d = loaded_draft()
+    d.edit(.BaseUrl, "stt/v1")
+    assert d.submit(1) is .None && !d.saving
+    assert says_message(d.message, messages[1u64])
+}
+
+test "terms are added as typed, over the limit the input stays, and each is removed alone" {
+    let d = loaded_draft()
+    d.edit(.GlossaryInput, "deux\ntrois")
+    d.add_entry()
+    assert d.glossary == "un\ndeux\ntrois" && d.glossary_input == ""
+    d.remove_entry(1)
+    assert d.glossary == "un\ntrois"
+    let many = "a\n".repeat(500)
+    d.edit(.GlossaryInput, many)
+    d.add_entry()
+    assert d.glossary == "un\ntrois" && d.glossary_input == many
+    assert says_message(d.message, "Le glossaire ne peut pas dépasser 500 lignes.")
+    assert d.submit(1) is .None
+}
+
+fn task(name: str, suspended: bool, reason: Option<str>, address: str, phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    model.TranscriptionTask { local_id: name.clone(), recording_name: name.clone(), mp3_name: "a.mp3", vtt_name: "a.vtt",
+        folder_uri: "content://essai", mp3_sha256: "0", server_address: address.clone(), encrypted_key_ref: "k",
+        language: "auto", model: "m", phase, suspended, suspension_reason: reason.clone() }
+}
+
+test "the tasks to fix and the abandons are listed" {
+    let warning: str = "Abandon local. L'arrêt côté serveur n'est pas confirmé."
+    let tail = " : adresse de serveur invalide. Cette tâche ne peut pas changer de serveur ; crée une nouvelle tâche après avoir vérifié les réglages."
+    let tasks: Vec<model.TranscriptionTask> = [
+        task("a", true, .Some(warning.clone()), "https://x.invalid/v1", .Cancelled),
+        task("b", true, .Some("Clé inaccessible."), "https://x.invalid/v1", .Pending),
+        task("c", true, .Some("autre"), "", .Pending),
+        task("d", false, .Some("Clé inaccessible."), "", .Pending),
+    ]
+    let lines = transcription_task_messages(tasks.view_of())
+    assert lines.len() == 3
+    assert lines[0u64] == "a : $warning"
+    assert lines[1u64] == "b : clé inaccessible. La nouvelle clé ne modifie pas cette tâche ; il faudra la relancer avec les nouveaux réglages."
+    assert lines[2u64] == "c$tail"
+    // A lone abandon: no sum, so no complete context. The reason leads, unless it says the same.
+    let context = state.INVALID_TASK_CONTEXT_REASON.clone()
+    let reasons: [Option<str>; 4] = [.None, .Some(context.clone()), .Some(state.INVALID_TASK_ADDRESS_REASON.clone()), .Some("Motif.")]
+    let leads: [str; 4] = ["", "", "${tail[3..]} ", "Motif. "]
+    for i in 0..4u64 {
+        let lost = task("e", true, reasons[i], "", .Pending)
+        lost.mp3_sha256 = ""
+        assert transcription_task_messages([lost]) == ["e : ${leads[i]}$context"]
+    }
+}
+
+fn synthesis() -> screens.SynthesisDraft {
+    let d = screens.SynthesisDraft {}
+    d.initialize(model.SynthesisSettings { base_url: "https://llm.example.invalid/v1", model: "s" })
+    d
+}
+
+test "one synthesis operation at a time, and the key stays after a test" {
+    let unread = screens.SynthesisDraft {}
+    assert unread.operate(.Test, 1) is .None
+    let d = synthesis()
+    d.edit(.Secret, "cle-inventee")
+    let request = request_of(d.operate(.Test, 4))
+    assert request == 4 && !d.editable() && d.operate(.Service, 5) is .None
+    d.finish(screens.SynthesisDone { request, outcome: .Done })
+    assert says_message(d.message, "Test de synthèse réussi.") && d.secret == "cle-inventee"
+    let request = request_of(d.operate(.Service, 6))
+    d.finish(screens.SynthesisDone { request, outcome: .Done })
+    assert says_message(d.message, "Réglages de synthèse enregistrés") && d.secret == ""
+}
+
+test "each failure of the synthesis has its message" {
+    let kinds: [Option<model.SynthesisFailureKind>; 5] = [.Some(.Transient), .Some(.Permanent), .Some(.InvalidResponse),
+        .Some(.Credential), .None]
+    let reasons: [str; 5] = ["La connexion au service de synthèse a échoué ou a expiré.",
+        "La requête de synthèse a été refusée ou sa configuration est invalide.",
+        "La réponse du service de synthèse est invalide ou incomplète.", "Clé de synthèse inaccessible ou invalide.",
+        "Vérifie les réglages."]
+    for i in 0..5u64 {
+        let d = synthesis()
+        let request = request_of(d.operate(.Test, 1))
+        d.finish(screens.SynthesisDone { request, outcome: .Failed { kind: kinds[i] } })
+        assert says_message(d.message, "Test de synthèse échoué. ${reasons[i]}")
+    }
+    let ops: [screens.SynthesisOp; 2] = [.Service, .Prompt]
+    let failed: [str; 2] = ["Impossible d’enregistrer les réglages de synthèse. Réessaie.",
+        "Impossible d’enregistrer le prompt. Réessaie."]
+    for i in 0..2u64 {
+        let d = synthesis()
+        let request = request_of(d.operate(ops[i], 1))
+        d.finish(screens.SynthesisDone { request, outcome: .Failed { kind: .None } })
+        assert says_message(d.message, failed[i])
+        let request = request_of(d.operate(ops[i], 2))
+        d.finish(screens.SynthesisDone { request, outcome: .Interrupted })
+        assert says_message(d.message, "Opération interrompue. Réessaie.")
+    }
+}
+
+test "an empty prompt and a bad address are refused; the prompt needs no address" {
+    let d = synthesis()
+    d.edit(.Prompt, "  ")
+    assert d.operate(.Prompt, 1) is .None && says_message(d.message, "Le prompt ne peut pas être vide.")
+    d.edit(.BaseUrl, "nulle part")
+    assert d.operate(.Test, 2) is .None
+    assert says_message(d.message, "Adresse invalide. Utilise une adresse HTTP(S) terminée par /v1, sans identifiants, requête ni fragment.")
+    d.edit(.Prompt, " garder les espaces ")
+    let ask = d.operate(.Prompt, 3)
+    assert ask is .Some(.SavePrompt { .. })
+    if ask is .Some(.SavePrompt { prompt, .. }) { assert prompt == " garder les espaces " }
+    d.finish(screens.SynthesisDone { request: 3, outcome: .Done })
+    assert says_message(d.message, "Prompt enregistré pour les prochaines synthèses.")
+    d.edit(.BaseUrl, " https://llm.example.invalid/v1 ")
+    d.edit(.ModelName, " s ")
+    let ask = d.operate(.Service, 4)
+    assert ask is .Some(.SaveSynthesis { .. })
+    if ask is .Some(.SaveSynthesis { base_url, model_name, .. }) {
+        assert base_url == "https://llm.example.invalid/v1" && model_name == "s"
+    }
+}
+
+test "the default prompt is the one of the app" {
+    assert model.DEFAULT_SYNTHESIS_PROMPT.starts_with("Rédige une synthèse fidèle en français à partir de la transcription.\n")
+    assert model.DEFAULT_SYNTHESIS_PROMPT.ends_with("Type : {{type}}\nDate : {{date}}\nDurée : {{duree}}\nIntervenants : {{intervenants}}")
+}
+
+fn configured() -> screens.Model {
+    screens.Model { dark: false, local: model.LocalState { transcription_address_needs_review: true,
+        transcription_settings: model.TranscriptionSettings { base_url: "https://stt.example.invalid/v1", credential_ref: .Some("k"),
+            glossary: "Alpha\nBêta" },
+        speaker_names: [model.SpeakerName { name: "Ancien", last_used_at: 1 }, model.SpeakerName { name: "Récent", last_used_at: 2 }] } }
+}
+
+fn typed(mut s: screens.Screen, name: str, value: str, t_ns: u64) needs { ui.WindowHost } {
+    s.shown.fields.write(name, value)
+    settings_typed(mut s.shown, name, value)
+    s.surface.inner.window.invalidate()
+    let _ = frame(mut s, t_ns)
+}
+
+test "the transcription page shows its texts and fields" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Transcription"])
+        assert missing(s, ["Créer le VTT et le MD après récupération",
+            "Après chaque récupération, crée les fichiers manquants. L’envoi sur Drive reste manuel.",
+            "L’ancienne adresse de transcription était invalide. Saisis une adresse de serveur et enregistre les réglages.",
+            "Adresse du serveur (/v1)", "Clé", "Une clé est enregistrée. Saisis une nouvelle clé pour la remplacer.", "Langue",
+            "auto : détection automatique (français et anglais).", "Modèle", "Glossaire complémentaire",
+            "Terme du glossaire complémentaire", "Ajouter", "Alpha", "Retirer Bêta", "Locuteurs", "Enregistrer",
+            "Le test de connexion sera disponible ultérieurement."]) == ""
+        assert s.shown.fields.value("Adresse du serveur (/v1)") == "https://stt.example.invalid/v1"
+        assert s.shown.fields.value("Clé") == ""
+        let key = s.shown.fields.list[s.shown.fields.index("Clé")].editor
+        assert key.placeholder == "••••••••" && key.keyboard is .Password
+        assert !says(s, work.GLOSSARY_ADVISORY)
+        assert says(s, work.glossary_counter("Alpha\nBêta"))
+        typed(mut s, "Terme du glossaire complémentaire", "une phrase qui finit par un point.", 8_000_000_000u64)
+        assert says(s, work.GLOSSARY_ADVISORY)
+        click(mut s, "Retirer Alpha", 9_000_000_000u64)
+        assert s.shown.settings.transcription.glossary == "Bêta"
+        click(mut s, "Créer le VTT et le MD après récupération", 10_000_000_000u64)
+        assert last_ask(s) is .Some(.SetAutoProcess { enabled: true })
+    }
+}
+
+test "a typed key is sent once and leaves the model, the field and the page" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Transcription"])
+        typed(mut s, "Clé", "cle-inventee", 8_000_000_000u64)
+        // Left and reopened, the unsaved draft is still there, the key in its masked field only.
+        click(mut s, "Retour", 9_000_000_000u64)
+        assert s.shown.fields.value("Clé") == ""
+        click(mut s, "Transcription", 10_000_000_000u64)
+        assert s.shown.fields.value("Clé") == "cle-inventee"
+        click(mut s, "Enregistrer", 11_000_000_000u64)
+        assert says(s, "Enregistrement…")
+        let ask = last_ask(s)
+        assert ask is .Some(.SaveTranscription { .. })
+        let m = configured()
+        m.settings.transcription_done = .Some(screens.TranscriptionDone { request: request_of(ask), outcome: .Saved })
+        s.show(m)
+        let _ = frame(mut s, 12_000_000_000u64)
+        assert says(s, "Réglages de transcription enregistrés")
+        assert s.shown.fields.value("Clé") == "" && s.shown.settings.transcription.secret == ""
+    }
+}
+
+test "speakers are listed latest first, renamed and removed through dialogs" {
+    provide { ui.WindowHost } {
+        let empty = on_page(screens.Model { dark: false }, ["Transcription"])
+        assert says(empty, "Aucun nom enregistré. Nomme un locuteur depuis l'onglet Transcription d'un enregistrement.")
+        let s = on_page(configured(), ["Transcription"])
+        let .Some((_, recent)) = find(s, "Récent") else {
+            assert false
+            return
+        }
+        let .Some((_, old)) = find(s, "Ancien") else {
+            assert false
+            return
+        }
+        assert recent < old
+        // The first "Renommer" is the one of the latest name.
+        click(mut s, "Renommer", 8_000_000_000u64)
+        assert says(s, "Renommer le locuteur") && s.shown.fields.value("Nouveau nom du locuteur") == "Récent"
+        assert says(s, "40 caractères au plus, sans « < », « > », « & » ni saut de ligne.")
+        typed(mut s, "Nouveau nom du locuteur", "<non>", 9_000_000_000u64)
+        click(mut s, "Valider", 10_000_000_000u64)
+        assert asks(s).is_empty()
+        typed(mut s, "Nouveau nom du locuteur", "Ancien", 11_000_000_000u64)
+        click(mut s, "Valider", 12_000_000_000u64)
+        assert last_ask(s) is .Some(.RenameSpeaker { .. }) && !says(s, "Renommer le locuteur")
+        click(mut s, "Supprimer", 13_000_000_000u64)
+        assert says(s, "Supprimer « Récent » ?")
+        assert says(s, "Le nom disparaît du carnet. Les VTT et MD déjà nommés ne changent pas.")
+        back_key(mut s, 14_000_000_000u64)
+        let _ = frame(mut s, 15_000_000_000u64)
+        let _ = frame(mut s, 16_000_000_000u64)
+        assert s.shown.settings.removing is .None
+        assert !says(s, "Supprimer « Récent » ?")
+        assert says(s, "Locuteurs")
+    }
+}
+
+test "a field that comes filled takes what is typed after its text" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Synthèse"])
+        let address = s.shown.fields.list[s.shown.fields.index("Adresse du serveur (/v1)")]
+        assert !address.editor.value.is_empty() && address.editor.selection.caret == address.editor.value.len
+    }
+}
+
+test "the synthesis page tests and saves, its controls off meanwhile" {
+    provide { ui.WindowHost } {
+        let local = model.LocalState { synthesis_settings: model.SynthesisSettings { base_url: "https://llm.example.invalid/v1", model: "s" } }
+        let s = on_page(screens.Model { dark: false, local }, ["Synthèse"])
+        assert missing(s, ["Service compatible OpenAI. Le VTT et le prompt sont envoyés au service que tu configures.",
+            "Adresse du serveur (/v1)", "Clé", "Modèle", "Aucune clé enregistrée. La clé est protégée par Android Keystore.",
+            "Tester", "Enregistrer", "Prompt et format", "Instructions et structure du Markdown",
+            "« Tester » envoie une courte requête au modèle et peut entraîner un coût. Ce test ne vérifie pas qu’un VTT de deux heures tient dans son contexte.",
+            "En cas d’interruption, la tâche est conservée. Dictée effectue au plus deux relances automatiques, puis attend une relance manuelle. Une tentative interrompue peut être facturée."]) == ""
+        click(mut s, "Tester", 8_000_000_000u64)
+        assert says(s, "Test…") && last_ask(s) is .Some(.TestSynthesis { .. })
+        click(mut s, "Enregistrer", 9_000_000_000u64)
+        click(mut s, "Prompt et format", 10_000_000_000u64)
+        assert asks(s).len() == 1 && says(s, "Synthèse")
+    }
+}
+
+test "the prompt page inserts variables, resets and saves" {
+    provide { ui.WindowHost } {
+        let local = model.LocalState { synthesis_settings: model.SynthesisSettings { prompt: "ab" } }
+        let s = on_page(screens.Model { dark: false, local }, ["Synthèse", "Prompt et format"])
+        assert missing(s, ["Prompt et format",
+            "Ces instructions et le format attendu sont envoyés dans le message system. Le VTT complet est envoyé séparément dans le message user.",
+            "{{type}}", "{{date}}", "{{duree}}", "{{intervenants}}",
+            "Les valeurs sont tirées de l’enregistrement et du VTT. Les intervenants sont les étiquettes du VTT, pas des identités déduites.",
+            "Instructions et format Markdown", "Rétablir le prompt par défaut", "Enregistrer le prompt",
+            "Le nouveau prompt sera utilisé pour les prochaines synthèses. Les tâches déjà lancées gardent leurs instructions."]) == ""
+        let i = s.shown.fields.index("Instructions et format Markdown")
+        s.shown.fields.list[i].editor.set("ab", 1, 2)
+        click(mut s, "{{date}}", 8_000_000_000u64)
+        assert s.shown.settings.synthesis.prompt == "a{{date}}"
+        assert s.shown.fields.list[i].editor.selection.caret == 9
+        click(mut s, "Rétablir le prompt par défaut", 9_000_000_000u64)
+        assert s.shown.settings.synthesis.prompt == model.DEFAULT_SYNTHESIS_PROMPT && asks(s).is_empty()
+        assert s.shown.fields.list[i].editor.selection.caret == model.DEFAULT_SYNTHESIS_PROMPT.len()
+        click(mut s, "Enregistrer le prompt", 10_000_000_000u64)
+        let ask = last_ask(s)
+        assert ask is .Some(.SavePrompt { .. }) && says(s, "Enregistrement…")
+        let m = screens.Model { dark: false }
+        m.settings.synthesis_done = .Some(screens.SynthesisDone { request: request_of(ask), outcome: .Done })
+        s.show(m)
+        let _ = frame(mut s, 11_000_000_000u64)
+        assert says(s, "Prompt enregistré pour les prochaines synthèses.")
+    }
+}
+
+test "the names of a model and of a language are typed without correction" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Transcription"])
+        for name in ["Langue", "Modèle"] { assert s.shown.fields.list[s.shown.fields.index(name)].editor.keyboard is .Plain }
+    }
+}

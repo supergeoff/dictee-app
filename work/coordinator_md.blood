@@ -1,0 +1,140 @@
+/// Puts the staged synthesis into the phone folder.
+namespace work
+
+priv fn save_synthesis(c: Coordinator, task: model.TranscriptionTask) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let id = task.local_id
+    let .Some(work) = task.synthesis else { return .Suspended }
+    let .Some(context) = work.context else { return suspend_synthesis(c, id, "Contexte de synthèse absent.")? }
+    let .Some(expected) = work.staged_sha256 else { return suspend_synthesis(c, id, "Synthèse temporaire absente.")? }
+    let written = try write_md(c, task, work, context, expected)
+    if written is .Err(e) {
+        if e.why == .Cancelled { fail e }
+        return suspend_synthesis(c, id, WRITE_FAILED)?
+    }
+    note(.Llm, task, "MD enregistré")
+    .Finished
+}
+
+priv fn vtt_changed(message: str) -> model.Failed { model.Failed { why: .Phone, message: message.clone() } }
+
+priv fn write_md(
+    c: Coordinator,
+    task: model.TranscriptionTask,
+    work: model.SynthesisWork,
+    context: model.SynthesisContext,
+    expected: str,
+) needs { QueueEnv } fails { model.Failed } {
+    let folder = task.folder_uri
+    if context.vtt_sha256 != Option.Some(file_sha256(folder, task.vtt_name)?) { fail vtt_changed("Le VTT a changé.") }
+    let final_hash: Option<str> = .None
+    if in_folder(folder, work.md_name)? { final_hash = .Some(file_sha256(folder, work.md_name)?) }
+    let promoted = false
+    if final_hash != .Some(expected.clone()) {
+        promote_md(c, task, work, context, expected)?
+        promoted = true
+    }
+    if promoted { files_promoted(folder)? }
+    finish_md(c, task, work, context, expected, promoted)?
+    if !promoted { files_promoted(folder)? }
+}
+
+priv fn promote_md(
+    c: Coordinator,
+    task: model.TranscriptionTask,
+    work: model.SynthesisWork,
+    context: model.SynthesisContext,
+    expected: str,
+) needs { QueueEnv } fails { model.Failed } {
+    let folder = task.folder_uri
+    let staged: Vec<u8> = []
+    {
+        hold_guard(c)
+        defer free_permit(c.guard)
+        staged = staged_synthesis(c.storage, task.local_id, expected)?
+    }
+    let handle = model.Folder.prepare(folder, work.md_name, .Bytes { bytes: staged })?
+    errdefer model.Folder.abandon(handle)
+    hold_guard(c)
+    defer free_permit(c.guard)
+    let current = required_task(c, task.local_id)?
+    let pending = if current.synthesis is .Some(w) { w.phase == .SavePending } else { false }
+    if current.phase != .Synthesizing || !pending { fail vtt_changed(REFUSED_PROMOTION) }
+    let .Some(now) = current.synthesis else { fail vtt_changed(REFUSED_PROMOTION) }
+    if context.vtt_sha256 != Option.Some(file_sha256(folder, task.vtt_name)?) {
+        fail vtt_changed("Le VTT a changé. Crée une nouvelle synthèse.")
+    }
+    let exists = in_folder(folder, work.md_name)?
+    if exists && !work.replace_md { fail vtt_changed("Le MD existe déjà.") }
+    let previous: Option<str> = .None
+    if exists { previous = .Some(file_sha256(folder, work.md_name)?) }
+    if previous == .Some(expected.clone()) { fail vtt_changed("La provenance du MD est inconnue.") }
+    if now.promotion_started && previous != now.previous_md_sha256 { fail vtt_changed("Le MD a changé pendant la reprise.") }
+    if !now.promotion_started {
+        let written = c.repo.update({ mut s => mark_promotion(mut s, task.local_id, previous) })
+        written?
+    }
+    model.Folder.promote(handle, work.replace_md)?
+}
+
+priv fn mark_promotion(mut s: model.LocalState, id: str, previous: Option<str>) {
+    for t in mut s.transcription_tasks {
+        if t.local_id != id || t.phase != .Synthesizing { continue }
+        if t.synthesis is .Some(w) {
+            let next = w.clone()
+            next.promotion_started = true
+            next.previous_md_sha256 = previous.clone()
+            t.synthesis = .Some(next)
+        }
+    }
+}
+
+priv fn finish_md(
+    c: Coordinator,
+    task: model.TranscriptionTask,
+    work: model.SynthesisWork,
+    context: model.SynthesisContext,
+    expected: str,
+    promoted: bool,
+) needs { QueueEnv } fails { model.Failed } {
+    let folder = task.folder_uri
+    hold_guard(c)
+    defer free_permit(c.guard)
+    if context.vtt_sha256 != Option.Some(file_sha256(folder, task.vtt_name)?) || file_sha256(folder, work.md_name)? != expected {
+        fail vtt_changed("Les fichiers ont changé.")
+    }
+    let previous: Option<model.TranscriptionTask> = .None
+    let completed: Option<model.TranscriptionTask> = .None
+    let written = c.repo.update({ mut s =>
+        for t in mut s.transcription_tasks {
+            let ready = if t.synthesis.clone() is .Some(w) { w.phase == .SavePending } else { false }
+            if t.local_id != task.local_id || t.phase != .Synthesizing || !ready { continue }
+            previous = .Some(t.clone())
+            t.phase = .Completed
+            if t.synthesis is .Some(w) {
+                let done = w.clone()
+                done.phase = .Completed
+                t.synthesis = .Some(done)
+            }
+            completed = .Some(t.clone())
+        }
+        if completed.is_some() {
+            // Without a promotion the provenance of this MD is forgotten: nothing proves who wrote it.
+            let kept: Vec<model.SynthesisProvenance> = [
+                p.clone() for p in s.synthesis_provenance if !(p.folder_uri == folder && p.md_name == work.md_name)
+            ]
+            if promoted {
+                kept.push(model.SynthesisProvenance {
+                    folder_uri: folder.clone(),
+                    md_name: work.md_name.clone(),
+                    model: context.model.clone(),
+                    vtt_sha256: or_empty(context.vtt_sha256),
+                    md_sha256: expected.clone(),
+                })
+            }
+            s.synthesis_provenance = kept
+        }
+    })
+    written?
+    if previous is .Some(p) && completed is .Some(n) { announce(p, n) }
+    discard_synthesis(c.storage, task.local_id)?
+}

@@ -1,0 +1,88 @@
+namespace state
+
+priv fn refused() -> model.Failed { model.Failed { why: .StateNotPublished, message: "Impossible de remplacer state.json" } }
+
+@derive(Copy)
+priv struct Stop {}
+
+test "a change is saved, then published, and an unchanged state is not saved" {
+    provide { Disk.Memory, model.Bell.Memory } {
+        let repo = Repo.open()
+        defer repo.release()
+        let done = repo.update({ mut s => s.drive_enabled = true })
+        assert done.is_ok()
+        assert repo.get().drive_enabled
+        assert DiskFake.stored().drive_enabled
+        let _ = repo.update({ mut s => s.drive_enabled = true })
+        assert DiskFake.saves() == 1
+        assert model.BellFake.rings() == 1
+        let again = repo.update_durably({ mut s => s.drive_enabled = true })?
+        assert again.drive_enabled
+        assert DiskFake.saves() == 2
+    }
+}
+
+test "a save that fails publishes nothing" {
+    provide { Disk.Memory, model.Bell.Memory } {
+        let repo = Repo.open()
+        defer repo.release()
+        DiskFake.fail_with(.Some(refused()))
+        let done = repo.update({ mut s => s.drive_enabled = true })
+        assert done.is_err()
+        assert !repo.get().drive_enabled
+        assert DiskFake.failed_saves().len() == 1
+        let durable = try repo.update_durably({ mut s => s.drive_enabled = true })
+        assert durable.is_err()
+        assert DiskFake.failed_saves().len() == 1
+        assert model.BellFake.rings() == 0
+    }
+}
+
+test "a closure that fails writes nothing, and shared handles see the same state" {
+    provide { Disk.Memory, model.Bell.Memory } {
+        let repo = Repo.open()
+        defer repo.release()
+        let other = repo.share()
+        let stopped = try {
+            let _ = repo.update_durably({ mut s =>
+                s.theme = .Dark
+                fail Stop {}
+            })?
+            false
+        } catch {
+            Stop {} => true
+            model.Failed { .. } => false
+        }
+        assert stopped
+        assert DiskFake.saves() == 0
+        assert repo.get().theme == .System
+        let _ = other.update({ mut s => s.theme = .Light })
+        assert repo.get().theme == .Light
+        other.release()
+    }
+}
+
+test "a failed load is kept, refuses every change and can be tried again" {
+    provide { Disk.Memory, model.Bell.Memory } {
+        DiskFake.fail_with(.Some(refused()))
+        let repo = Repo.open()
+        defer repo.release()
+        assert repo.problem() == .Some(refused())
+        let done = repo.update({ mut s => s.drive_enabled = true })
+        assert done.is_err()
+        assert DiskFake.failed_saves().len() == 1
+        let durable = try repo.update_durably({ mut s => s.drive_enabled = true })
+        assert durable.is_err()
+        assert DiskFake.failed_saves().len() == 1
+        assert repo.retry()
+        assert repo.problem() == .Some(refused())
+        DiskFake.fail_with(.None)
+        DiskFake.put(model.LocalState { theme: .Dark })
+        assert repo.retry()
+        assert repo.problem() == .None
+        assert repo.get().theme == .Dark
+        assert !repo.retry()
+        assert DiskFake.saves() == 0
+        assert model.BellFake.rings() == 2
+    }
+}

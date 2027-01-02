@@ -1,0 +1,271 @@
+/// The folder of the phone, through the Storage Access Framework. Its address is the text of the tree `Uri`.
+namespace droid
+
+const CONTRACT: str = "android/provider/DocumentsContract"
+const RESOLVER: str = "android/content/ContentResolver"
+const URI: str = "android/net/Uri"
+const CURSOR: str = "android/database/Cursor"
+pub const PHONE_INACCESSIBLE: str = "Dossier du téléphone inaccessible. Choisis-le de nouveau dans Réglages."
+
+/// The name Java gives by `getSimpleName`.
+pub fn simple_name(class: str) -> str {
+    let out: str = class.clone()
+    for mark in [".", "$$"] {
+        if (try out.rfind(mark)).ok() is .Some(at) { out = out[at + 1..].clone() }
+    }
+    out
+}
+
+/// What the journal gets: the message, then the cause when there is one.
+pub fn journal_text(message: str, class: Option<str>, reason: Option<str>) -> str {
+    let .Some(cause) = class else { return message.clone() }
+    let tail: str = if reason is .Some(r) { " : $r" } else { "" }
+    "$message (cause : ${simple_name(cause)}$tail)"
+}
+
+/// The path shown in the settings: `primary:Download/Dictée` gives `Download/Dictée`.
+pub fn path_of_id(id: str) -> str {
+    let at = id.find(":") ?? { return id.clone() }
+    id[at + 1..].clone()
+}
+
+fn phone(message: str, class: Option<str>, reason: Option<str>) -> model.Failed {
+    model.Failed { why: .Phone, message: message.clone(), detail: journal_text(message, class, reason) }
+}
+fn inaccessible(class: str, reason: Option<str>) -> model.Failed { phone(PHONE_INACCESSIBLE, .Some(class.clone()), reason) }
+fn not_found(what: str) -> model.Failed {
+    phone(PHONE_INACCESSIBLE, .Some("java.io.FileNotFoundException"), .Some(what.clone()))
+}
+fn cannot_delete(name: str) -> model.Failed {
+    phone("Le dossier du téléphone ne permet pas de supprimer « $name ». Supprime-le à la main.", .None, .None)
+}
+
+struct Child { id: str, name: str, size: i64 }
+priv struct Staged { tree: str, name: str, part: str }
+priv struct Handles {
+    last: u64 = 0
+    /// Kept `InputStream`s.
+    readers: Map<u64, Obj> = Map.new()
+    staged: Map<u64, Staged> = Map.new()
+}
+
+pub layer Folder.Live: model.Folder needs { Java } {
+    let handles: std.sync.Shared<std.sync.Mutex<Handles>> = std.sync.Shared.new_mutex<Handles>(Handles {})
+
+    fn list(folder: str) -> Vec<model.PhoneFile> fails { model.Failed } {
+        Java.enter()
+        defer Java.leave()
+        try { known_files(folder)? } catch {
+            Thrown { class, message } => fail inaccessible(class, message)
+            _ => ?
+        }
+    }
+
+    fn open(folder: str, name: str) -> u64 fails { model.Failed } {
+        Java.enter()
+        defer Java.leave()
+        let stream = try { open_stream(folder, name)? } catch {
+            Thrown { class, message } => fail inaccessible(class, message)
+            _ => ?
+        }
+        std.sync.Shared.with_mutex(handles, { mut h =>
+            h.last += 1
+            h.readers.insert(h.last, stream)
+            h.last
+        })
+    }
+
+    fn read(handle: u64, max: u64) -> Vec<u8> fails { model.Failed } {
+        let .Some(stream) = std.sync.Shared.with_mutex(handles, { mut h => h.readers.lookup(handle) }) else {
+            fail not_found("$handle")
+        }
+        Java.enter()
+        defer Java.leave()
+        // An I/O error in the middle of a read is not a lost folder.
+        try { read_block(stream, max)? } catch {
+            e => {
+                let reason = e.reason()
+                fail model.Failed { why: .Other, message: reason.clone(), detail: reason.clone() }
+            }
+        }
+    }
+
+    fn close(handle: u64) {
+        let .Some(stream) = std.sync.Shared.with_mutex(handles, { mut h => h.readers.shift_remove(handle) }) else { return }
+        scoped() {
+            try { unit(stream, "java/io/InputStream.close()V", [])? } catch { e => logged(e) }
+            Java.release(stream)
+        }
+    }
+
+    fn write(folder: str, name: str, content: model.Content) fails { model.Failed } {
+        Java.enter()
+        defer Java.leave()
+        try { promote_part(folder, name, prepare_part(folder, name, content)?, true)? } catch {
+            Thrown { class, message } => fail inaccessible(class, message)
+            _ => ?
+        }
+    }
+
+    fn prepare(folder: str, name: str, content: model.Content) -> u64 fails { model.Failed } {
+        Java.enter()
+        defer Java.leave()
+        let part = try { prepare_part(folder, name, content)? } catch {
+            Thrown { class, message } => fail inaccessible(class, message)
+            _ => ?
+        }
+        std.sync.Shared.with_mutex(handles, { mut h =>
+            h.last += 1
+            h.staged.insert(h.last, Staged { tree: folder.clone(), name: name.clone(), part: part.clone() })
+            h.last
+        })
+    }
+
+    fn promote(handle: u64, replace: bool) fails { model.Failed } {
+        let .Some(staged) = std.sync.Shared.with_mutex(handles, { mut h => h.staged.shift_remove(handle) }) else {
+            fail not_found("$handle")
+        }
+        Java.enter()
+        defer Java.leave()
+        promote_part(staged.tree, staged.name, staged.part, replace)?
+    }
+
+    fn abandon(handle: u64) {
+        let .Some(staged) = std.sync.Shared.with_mutex(handles, { mut h => h.staged.shift_remove(handle) }) else { return }
+        scoped() { undo(.Some(staged.part.clone()), .None, staged.name) }
+    }
+
+    fn delete(folder: str, name: str) fails { model.Failed } {
+        Java.enter()
+        defer Java.leave()
+        try {
+            if find(folder, name)? is .Some(child) {
+                if !delete_document(document_uri(folder, child.id)?)? { fail cannot_delete(name) }
+            }
+        } catch {
+            Thrown { class, message } => fail inaccessible(class, message)
+            _ => ?
+        }
+    }
+}
+
+pub fn parse_uri(text: str) -> Obj needs { Java } fails { Thrown } {
+    Java.static_call("$URI.parse(Ljava/lang/String;)L$URI;", [.Text { s: text.clone() }])?.as_obj()
+}
+fn uri_text(uri: Obj) -> str needs { Java } fails { Thrown } {
+    text(uri, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? ""
+}
+pub fn resolver() -> Obj needs { Java } fails { Thrown } {
+    obj(Java.app(), "android/content/Context.getContentResolver()L$RESOLVER;", [])?
+}
+fn tree_id(tree: Obj) -> str needs { Java } fails { Thrown } {
+    Java.text(Java.static_call("$CONTRACT.getTreeDocumentId(L$URI;)Ljava/lang/String;", [.Obj { o: tree }])?.as_obj())
+}
+priv fn under_tree(tree: Obj, method: str, id: str) -> Obj needs { Java } fails { Thrown } {
+    Java.static_call("$CONTRACT.$method(L$URI;Ljava/lang/String;)L$URI;", [.Obj { o: tree }, .Text { s: id.clone() }])?.as_obj()
+}
+fn document_uri(folder: str, id: str) -> str needs { Java } fails { Thrown } {
+    uri_text(under_tree(parse_uri(folder)?, "buildDocumentUriUsingTree", id)?)?
+}
+/// The document of the folder itself.
+fn root_uri(folder: str) -> Obj needs { Java } fails { Thrown } {
+    let tree = parse_uri(folder)?
+    under_tree(tree, "buildDocumentUriUsingTree", tree_id(tree)?)?
+}
+
+/// A `Cursor` of the columns, or `null`.
+fn query(uri: Obj, columns: Vec<str>) -> Obj needs { Java } fails { Thrown } {
+    let items: Vec<Obj> = []
+    for c in columns { items.push(string(c)?) }
+    obj(resolver()?, "$RESOLVER.query(L$URI;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)L$CURSOR;",
+        [.Obj { o: uri }, .Obj { o: Java.new_array("java/lang/String", items)? }, .Obj { o: NULL }, .Obj { o: NULL }, .Obj { o: NULL }])?
+}
+fn close_quietly(cursor: Obj) needs { Java } {
+    try { unit(cursor, "$CURSOR.close()V", [])? } catch { e => logged(e) }
+}
+fn next(cursor: Obj, step: str) -> bool needs { Java } fails { Thrown } { bool(cursor, "$CURSOR.$step()Z", [])? }
+fn column(cursor: Obj, at: i32) -> Option<str> needs { Java } fails { Thrown } {
+    text(cursor, "$CURSOR.getString(I)Ljava/lang/String;", [.Int { v: at }])?
+}
+
+/// The direct children, in one query.
+fn children(folder: str) -> Vec<Child> needs { Java } fails { Thrown, model.Failed } {
+    let tree = parse_uri(folder)?
+    let at = under_tree(tree, "buildChildDocumentsUriUsingTree", tree_id(tree)?)?
+    let rows = query(at, ["document_id", "_display_name", "_size"])?
+    if rows.is_null() { fail not_found("dossier illisible") }
+    defer close_quietly(rows)
+    let out: Vec<Child> = []
+    while next(rows, "moveToNext")? {
+        Java.enter()
+        defer Java.leave()
+        let .Some(name) = column(rows, 1)? else { continue }
+        let size = if bool(rows, "$CURSOR.isNull(I)Z", [.Int { v: 2 }])? { 0 } else {
+            long(rows, "$CURSOR.getLong(I)J", [.Int { v: 2 }])?
+        }
+        out.push(Child { id: column(rows, 0)? ?? "", name: name.clone(), size })
+    }
+    out
+}
+
+priv fn known_files(folder: str) -> Vec<model.PhoneFile> needs { Java } fails { Thrown, model.Failed } {
+    let out: Vec<model.PhoneFile> = []
+    for c in children(folder)? {
+        if records.parse_file_name(c.name).is_some() { out.push(model.PhoneFile { file_name: c.name.clone(), size: c.size }) }
+    }
+    out
+}
+
+fn find(folder: str, name: str) -> Option<Child> needs { Java } fails { Thrown, model.Failed } {
+    for c in children(folder)? {
+        if c.name == name { return .Some(Child { id: c.id.clone(), name: c.name.clone(), size: c.size }) }
+    }
+    .None
+}
+
+/// The address of a file, or nothing when it is absent or the folder cannot be read.
+pub fn phone_uri(folder: str, name: str) -> Option<str> needs { Java } {
+    scoped() { try {
+        if find(folder, name)? is .Some(child) { .Some(document_uri(folder, child.id)?) } else { .None }
+    } catch {
+        model.Failed { .. } => .None
+        Thrown { .. } => .None
+    } }
+}
+
+/// The kept `InputStream` of a file.
+priv fn open_stream(folder: str, name: str) -> Obj needs { Java } fails { Thrown, model.Failed } {
+    let .Some(child) = find(folder, name)? else {
+        fail phone("Fichier absent du dossier du téléphone : $name", .None, .None)
+    }
+    let uri = parse_uri(document_uri(folder, child.id)?)?
+    let stream = obj(resolver()?, "$RESOLVER.openInputStream(L$URI;)Ljava/io/InputStream;", [.Obj { o: uri }])?
+    if stream.is_null() { fail not_found(name) }
+    Java.keep(stream)
+}
+
+fn byte_array(size: i32) -> Obj needs { Java } fails { Thrown } {
+    let kind = Java.static_field("java/lang/Byte.TYPE:Ljava/lang/Class;")?.as_obj()
+    Java.static_call("java/lang/reflect/Array.newInstance(Ljava/lang/Class;I)Ljava/lang/Object;",
+        [.Obj { o: kind }, .Int { v: size }])?.as_obj()
+}
+
+priv fn read_block(stream: Obj, max: u64) -> Vec<u8> needs { Java } fails { Thrown } {
+    let buffer = byte_array(std.num.min(max, 1048576).to_i32())?
+    let n = int(stream, "java/io/InputStream.read([B)I", [.Obj { o: buffer }])?
+    if n <= 0 { return [] }
+    let all: Vec<u8> = Java.bytes(buffer)
+    all[0..n.to_u64()].to_vec()
+}
+
+fn delete_document(uri: str) -> bool needs { Java } fails { Thrown } {
+    Java.static_call("$CONTRACT.deleteDocument(L$RESOLVER;L$URI;)Z",
+        [.Obj { o: resolver()? }, .Obj { o: parse_uri(uri)? }])?.as_bool()
+}
+
+/// The new address, or nothing when the provider gives none.
+fn rename_document(uri: str, name: str) -> Option<str> needs { Java } fails { Thrown } {
+    let out = Java.static_call("$CONTRACT.renameDocument(L$RESOLVER;L$URI;Ljava/lang/String;)L$URI;",
+        [.Obj { o: resolver()? }, .Obj { o: parse_uri(uri)? }, .Text { s: name.clone() }])?.as_obj()
+    if out.is_null() { .None } else { .Some(uri_text(out)?) }
+}

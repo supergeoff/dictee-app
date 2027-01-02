@@ -1,0 +1,24 @@
+/// SHA-256 of the audio and of the other files of the phone folder.
+namespace work
+
+priv const BLOCK: u64 = 65_536
+
+/// Read by blocks, so that a long recording is never held in memory.
+pub fn file_sha256(folder: str, name: str) -> str needs { model.Folder } fails { model.Failed } {
+    let handle = model.Folder.open(folder, name)?
+    defer model.Folder.close(handle)
+    let digest = std.crypto.Sha256.new()
+    loop {
+        let block = model.Folder.read(handle, BLOCK)?
+        if block.is_empty() { break }
+        digest.update(block)
+    }
+    let sum = digest.finish()
+    model.hex(sum)
+}
+
+/// A missing or unreadable MP3 must not be sent.
+pub fn audio_matches(task: model.TranscriptionTask) -> bool needs { model.Folder } {
+    let hash = file_sha256(task.folder_uri, task.mp3_name) catch { model.Failed { .. } => return false }
+    hash == task.mp3_sha256
+}

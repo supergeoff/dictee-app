@@ -1,0 +1,247 @@
+namespace work
+
+priv const VTT: str = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.000\r\nÉléphant synthétique\r\n"
+
+priv layer SubjectText.Fixed: SubjectText {
+    fn of(vtt: [u8]) -> str fails { model.Failed } {
+        if vtt.len() == 0 { fail model.Failed { why: .Vtt, message: "VTT invalide" } }
+        "Éléphant synthétique"
+    }
+}
+
+priv layer SubjectText.Long: SubjectText {
+    fn of(_vtt: [u8]) -> str fails { model.Failed } { "x".repeat(13_000) }
+}
+
+test "the subject is asked about 12000 characters at most" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, SubjectText.Long } {
+        provide { net.Http.Memory } {
+            provide { Llm.Live(7_200_000) } {
+                model.Keys.save(.Synthesis, "synthetic-key")?
+                say(200, answer("Projet de test"))
+                let _ = Llm.subject(context(), [1])?
+                let body = std.bytes.to_str(net.HttpFake.seen()[0].body.view_of()) ?? ""
+                assert body.contains("x".repeat(12_000)) && !body.contains("x".repeat(12_001))
+            }
+        }
+    }
+}
+
+priv fn context() -> model.SynthesisContext {
+    model.SynthesisContext {
+        base_url: "https://example.invalid/v1", credential_ref: "key-1", model: "frozen/model", prompt_template: "template",
+        metadata: model.PromptMetadata { r#type: "réunion", date: "date", duree: "durée" },
+        system_prompt: .Some("Prompt résolu"), vtt_sha256: .Some("hash"),
+    }
+}
+
+priv fn answer(content: str) -> str {
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"$content\"},\"finish_reason\":\"stop\"}]}"
+}
+
+priv fn say(code: i32, body: str) needs { net.HttpFake } {
+    net.HttpFake.answer(net.Response { code, headers: [], body: std.bytes.of_str(body) })
+}
+
+priv fn kind_of<T: ?Discard>(result: Result<T, model.Failed>) -> Option<model.SynthesisFailureKind> {
+    let .Err(e) = result else { return .None }
+    if e.why is .Synthesis { kind } { .Some(kind) } else { .None }
+}
+
+priv fn complete() -> Result<Vec<u8>, model.Failed> needs { Llm } {
+    try { Llm.complete(context(), std.bytes.of_str(VTT).view_of())? }
+}
+
+priv fn save_key() needs { model.Keys } fails { model.Failed } {
+    let _ = model.Keys.save(.Synthesis, "synthetic-secret")?
+}
+
+test "a synthesis posts the frozen prompt and the whole VTT" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, SubjectText.Fixed } {
+        provide { net.Http.Memory } {
+            provide { Llm.Live(7_200_000) } {
+                save_key()?
+                say(200, answer("Résumé é\\n"))
+                assert complete() == .Ok(std.bytes.of_str("Résumé é\n"))
+                let seen = net.HttpFake.seen()
+                let request = seen[0].request.clone()
+                assert request.method == "POST" && request.url == "https://example.invalid/v1/chat/completions"
+                assert request.headers == [
+                    net.Header { name: "Authorization", value: "Bearer synthetic-secret" },
+                    net.Header { name: "Content-Type", value: "application/json" },
+                ]
+                assert request.connect_ms == 30_000 && request.total_ms == .Some(7_200_000)
+                assert !seen[0].chunked
+                assert (std.bytes.to_str(seen[0].body.view_of()) ?? "") == "{\"model\":\"frozen/model\",\"messages\":[{\"role\":\"system\",\"content\":\"Prompt résolu\"},{\"role\":\"user\",\"content\":\"WEBVTT\\r\\n\\r\\n00:00:01.000 --> 00:00:02.000\\r\\nÉléphant synthétique\\r\\n\"}]}"
+            }
+        }
+    }
+}
+
+test "the subject asks with its own instruction and limit" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, SubjectText.Fixed } {
+        provide { net.Http.Memory } {
+            provide { Llm.Live(7_200_000) } {
+                save_key()?
+                say(200, answer("« Projet de test. »"))
+                let vtt = std.bytes.of_str(VTT)
+                assert Llm.subject(context(), vtt.view_of())? == .Some("Projet de test")
+                let seen = net.HttpFake.seen()
+                assert seen[0].request.total_ms == .Some(60_000) && seen[0].request.idle_ms == 60_000
+                assert (std.bytes.to_str(seen[0].body.view_of()) ?? "") == "{\"model\":\"frozen/model\",\"messages\":[{\"role\":\"system\",\"content\":\"${records.SUBJECT_INSTRUCTION}\"},{\"role\":\"user\",\"content\":\"Éléphant synthétique\"}]}"
+                say(200, answer("deux\\nlignes"))
+                assert Llm.subject(context(), vtt.view_of())? is .None
+                say(500, "x")
+                assert kind_of(try { Llm.subject(context(), vtt.view_of())? }) == .Some(.Transient)
+                let empty: Vec<u8> = []
+                assert kind_of(try { Llm.subject(context(), empty.view_of())? }) == .Some(.Transient)
+                assert net.HttpFake.seen().len() == 3
+            }
+        }
+    }
+}
+
+test "a subject is one line of 3 to 80 units, without quotes" {
+    assert records.clean_subject("  \"Réunion d'équipe.\"  ") == .Some("Réunion d'équipe")
+    assert records.clean_subject("“‘ Bilan ’”.") == .Some("Bilan")
+    assert records.clean_subject("ab") is .None
+    assert records.clean_subject("\"\"") is .None
+    assert records.clean_subject("abc") == .Some("abc")
+    assert records.clean_subject("x".repeat(80)) == .Some("x".repeat(80))
+    assert records.clean_subject("x".repeat(81)) is .None
+    assert records.clean_subject("a\rb c") is .None
+    assert records.clean_subject("sujet\n") == .Some("sujet")
+}
+
+test "the connection test sends the draft and checks the answer" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, SubjectText.Fixed } {
+        provide { net.Http.Memory } {
+            provide { Llm.Live(3000) } {
+                let settings = model.SynthesisSettings { base_url: "https://example.invalid/v1", model: "form-model", prompt: "form prompt" }
+                say(200, answer("oui"))
+                Llm.r#test(settings, "form-secret")?
+                let seen = net.HttpFake.seen()
+                assert seen[0].request.headers[0].value == "Bearer form-secret"
+                assert (std.bytes.to_str(seen[0].body.view_of()) ?? "") == "{\"model\":\"form-model\",\"messages\":[{\"role\":\"system\",\"content\":\"form prompt\"},{\"role\":\"user\",\"content\":\"Réponds brièvement pour confirmer la connexion.\"}]}"
+                say(401, "x")
+                assert kind_of(try { Llm.r#test(settings, "form-secret")? }) == .Some(.Permanent)
+                say(200, "{}")
+                assert kind_of(try { Llm.r#test(settings, "form-secret")? }) == .Some(.InvalidResponse)
+                assert kind_of(try { Llm.r#test(settings, "bad\nsecret")? }) == .Some(.Credential)
+                assert net.HttpFake.seen().len() == 3
+            }
+        }
+    }
+}
+
+test "statuses are transient or permanent" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, SubjectText.Fixed } {
+        provide { net.Http.Memory } {
+            provide { Llm.Live(3000) } {
+                save_key()?
+                let long = "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"m\"}}"
+                for code in [429i32, 500, 503, 599] {
+                    say(code, "provider-sensitive")
+                    assert kind_of(complete()) == .Some(.Transient)
+                    say(code, long)
+                    assert kind_of(complete()) == .Some(.Permanent)
+                }
+                for code in [302i32, 400, 401, 403, 404, 413, 600] {
+                    say(code, long)
+                    assert kind_of(complete()) == .Some(.Permanent)
+                }
+            }
+        }
+    }
+}
+
+test "the context code is read from a strict JSON body only" {
+    let code = "\"error\":{\"code\":\"context_length_exceeded\"}"
+    assert context_too_long(std.bytes.of_str("{\"other\":[true,false,null,-12.5e+3,{\"nested\":[]}],\"error\":{\"co\\u0064e\":\"context_length_exceed\\u0065d\"}}").view_of())
+    for body in [
+        "{\"error\":{\"code\":\"context_length_exceeded\"",
+        "{\"other\":{\"code\":\"context_length_exceeded\"},\"error\":{}}",
+        "{\"error\":{\"code\":\"context_length_exceeded\",\"code\":\"other\"}}",
+        "{$code,\"error\":null}",
+        "{\"error\":{\"code\":\"context_length_exceeded-extra\"}}",
+        "{\"error\":{\"code\":12e+}}",
+        "{$code} x",
+        "{$code,\"x\":[1,]}",
+        "{$code,\"x\":{\"y\":1,}}",
+        "{$code,\"x\":[{} {}]}",
+        "{$code,\"x\":\"\u{1}\"}",
+        "",
+    ] {
+        assert !context_too_long(std.bytes.of_str(body).view_of())
+    }
+    assert !context_too_long([123, 0xC3])
+    assert context_too_long(std.bytes.of_str("\u{FEFF}{$code}").view_of())
+}
+
+test "only a complete assistant text is an answer" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, SubjectText.Fixed } {
+        provide { net.Http.Memory } {
+            provide { Llm.Live(3000) } {
+                save_key()?
+                for body in [
+                    answer("ok"),
+                    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}",
+                    "{\"choices\":[{\"finish_reason\":null,\"message\":{\"role\":\"assistant\",\"content\":\"ok\",\"refusal\":null,\"tool_calls\":null}}]}",
+                ] {
+                    say(200, body)
+                    assert complete() == .Ok(std.bytes.of_str("ok"))
+                }
+                let message = "\"message\":{\"role\":\"assistant\",\"content\":\"c\"}"
+                for body in [
+                    "{}", "{\"choices\":[]}", "not json", answer(""), answer(" \\n"),
+                    "{\"choices\":[{\"message\":{\"role\":\"user\",\"content\":\"c\"}}]}",
+                    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null}}]}",
+                    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[\"t\"]}}]}",
+                    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"c\",\"refusal\":\"r\"}}]}",
+                    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"c\",\"tool_calls\":[{}]}}]}",
+                    "{\"choices\":[{\"finish_reason\":\"length\",$message}]}",
+                    "{\"choices\":[{\"finish_reason\":\"content_filter\",$message}]}",
+                ] {
+                    say(200, body)
+                    assert kind_of(complete()) == .Some(.InvalidResponse)
+                }
+                net.HttpFake.answer(net.Response { code: 200, headers: [net.Header { name: "Content-Length", value: "1" }], body: std.bytes.of_str(answer("ok")) })
+                assert kind_of(complete()) == .Some(.InvalidResponse)
+            }
+        }
+    }
+}
+
+test "messages, missing context and keys, and lost exchanges" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, SubjectText.Fixed } {
+        provide { net.Http.Memory } {
+            provide { Llm.Live(3000) } {
+                let vtt = std.bytes.of_str(VTT)
+                assert kind_of(complete()) == .Some(.Credential)
+                save_key()?
+                for bad in 0u64..6u64 {
+                    let c = context()
+                    if bad == 0 { c.system_prompt = .None }
+                    if bad == 1 { c.system_prompt = .Some(" ") }
+                    if bad == 2 { c.vtt_sha256 = .None }
+                    if bad == 3 { c.vtt_sha256 = .Some("") }
+                    if bad == 4 { c.base_url = "/v1" }
+                    if bad == 5 { c.model = "" }
+                    assert kind_of(try { Llm.complete(c, vtt.view_of())? }) == .Some(.Permanent)
+                }
+                assert kind_of(try { Llm.complete(context(), [0xC3])? }) == .Some(.Permanent)
+                assert net.HttpFake.seen().len() == 0
+                net.HttpFake.refuse(.NoResponse { detail: "provider-sensitive" })
+                let lost = complete()
+                assert lost is .Err(e) && e.message == "La connexion au service de synthèse a échoué ou a expiré." && e.detail == ""
+                net.HttpFake.refuse(.Cancelled)
+                let stopped = complete()
+                assert stopped is .Err(s) && s.why == .Cancelled
+                assert net.HttpFake.seen().len() == 2
+                assert llm_message(.Permanent) == "La requête de synthèse a été refusée ou sa configuration est invalide."
+                assert llm_message(.InvalidResponse) == "La réponse du service de synthèse est invalide ou incomplète."
+                assert llm_message(.Credential) == "Clé de synthèse inaccessible ou invalide."
+            }
+        }
+    }
+}

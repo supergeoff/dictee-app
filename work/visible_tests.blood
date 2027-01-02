@@ -1,0 +1,32 @@
+namespace work
+
+priv fn abandoned() -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "l", recording_name: "n", mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "f", mp3_sha256: "",
+        server_address: "u", encrypted_key_ref: "k", language: "fr", model: "m", phase: .Tracking, suspended: true,
+    }
+}
+
+test "a task that never left the phone is abandoned with its warning" {
+    let task = abandoned()
+    cancel_one(mut task)
+    assert task.phase == .Cancelled && !task.suspended
+    assert task.suspension_reason == .Some("Abandon local. L'arrêt côté serveur n'est pas confirmé.")
+}
+
+test "a key with a line break never goes in a header" {
+    assert key_ok("abc")
+    assert !key_ok("a\rb") && !key_ok("a\nb") && !key_ok("  ")
+}
+
+test "a notice without a readable file name still says what happened" {
+    let before = abandoned()
+    let after = abandoned()
+    after.phase = .Failed
+    after.error = .Some("panne")
+    let .Some(shown) = processing_result_notice(before, after) else {
+        assert false
+        return
+    }
+    assert shown.title == "Traitement interrompu" && shown.text == "Enregistrement — panne"
+}

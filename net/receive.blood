@@ -1,0 +1,155 @@
+namespace net
+
+/// Waits for more bytes. `true` means the peer has closed.
+priv fn receive(tok: std.tasks.CancelToken, move pipe: Pipe, mut raw: std.bytes.Bytes, idle_ms: i64, end: Option<u64>) -> (Pipe, bool)
+needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Trouble } {
+    let quiet_since = now_ms()
+    let micros: u64 = 100
+    let open = move pipe
+    loop {
+        let stop: Option<Trouble> = match (try guard(tok, end, true)) {
+            .Err(e) => .Some(e.clone())
+            .Ok(_) => if now_ms() - quiet_since >= idle_ms.to_u64() { .Some(broken(TIMEOUT)) } else { .None }
+        }
+        if stop is .Some(trouble) {
+            close_pipe(move open)
+            fail trouble.clone()
+        }
+        let (next, step) = pipe_read(move open, mut raw)
+        open = move next
+        match step {
+            .Moved { n } => if n > 0 { return (move open, false) }
+            .Blocked => pause(mut micros)
+            .Ended => return (move open, true)
+            .Broken { detail } => {
+                close_pipe(move open)
+                if tok.is_cancelled() { fail Trouble.Cancelled }
+                fail broken(detail)
+            }
+        }
+    }
+}
+
+/// Skips the 100 answers, then reads the body its framing announces, and closes.
+priv fn read_response(tok: std.tasks.CancelToken, move pipe: Pipe, idle_ms: i64, end: Option<u64>, gzip: bool, errors: ErrorBody) -> Response
+needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Trouble } {
+    let raw = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let open = move pipe
+    let head = loop {
+        let taken = try { take_answer(mut raw, mut at)? }
+        match move taken {
+            .Err(e) => {
+                close_pipe(move open)
+                fail e.clone()
+            }
+            .Ok(.Some(found)) => break move found
+            .Ok(.None) => {
+                let (next, closed) = receive(tok, move open, mut raw, idle_ms, end)?
+                open = move next
+                if closed {
+                    close_pipe(move open)
+                    fail broken(CUT)
+                }
+            }
+        }
+    }
+    // Another 1xx is an error status, as are 300 and up.
+    let failed = head.code < 200 || head.code >= 300
+    if failed && !wanted(errors, head.code) {
+        close_pipe(move open)
+        return decoded(move head, [], false)?
+    }
+    let bodyless = framing_of(head) is .Empty
+    let got = try { read_body(tok, move open, head, move raw, at, idle_ms, end)? }
+    let body = match move got {
+        .Ok(body) => move body
+        .Err(e) => {
+            // A caller that reads every error body needs it whole; for the others the status is enough.
+            if !failed || e == Trouble.Cancelled || errors == .All && head.code >= 400 { fail e.clone() }
+            std.bytes.Bytes.new()
+        }
+    }
+    decoded(move head, body.view_of(), gzip && !bodyless)?
+}
+
+priv fn wanted(errors: ErrorBody, code: i32) -> bool {
+    if code < 300 { return false }
+    match errors {
+        .All => true
+        .Busy => code == 429 || code >= 500 && code <= 599
+        .Never => false
+    }
+}
+
+/// Reads until the framing is complete. Closes the connection in every case.
+priv fn read_body(
+    tok: std.tasks.CancelToken,
+    move pipe: Pipe,
+    head: Head,
+    move raw: std.bytes.Bytes,
+    start: u64,
+    idle_ms: i64,
+    end: Option<u64>,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Trouble } {
+    let open = move pipe
+    let framing = framing_of(head)
+    let body = std.bytes.Bytes.new()
+    let chunks = http.ChunkedDecoder.new()
+    let closed = false
+    raw.consume(start)
+    loop {
+        let complete: Result<bool, str> = match framing {
+            .Empty => .Ok(true)
+            .Unreadable => .Err(UNREADABLE)
+            .Length { n } => if n > BODY_LIMIT { .Err(TOO_LARGE) } else { .Ok(raw.len() >= n) }
+            .Chunked => try {
+                let used = chunks.feed_bounded(raw.view_of(), mut body, BODY_LIMIT)?
+                raw.consume(used)
+                Result.Ok(chunks.is_done())
+            } catch {
+                http.BadReply { .. } => Result.Err(UNREADABLE)
+                http.BodyTooLarge { .. } => Result.Err(TOO_LARGE)
+            }
+            .Close => if raw.len() > BODY_LIMIT { .Err(TOO_LARGE) } else { .Ok(closed) }
+        }
+        match complete {
+            .Err(detail) => {
+                close_pipe(move open)
+                fail broken(detail)
+            }
+            .Ok(done) => if done { break }
+        }
+        if closed {
+            close_pipe(move open)
+            fail broken(CUT)
+        }
+        let (next, ended) = receive(tok, move open, mut raw, idle_ms, end)?
+        open = move next
+        closed = ended
+    }
+    close_pipe(move open)
+    match framing {
+        .Length { n } => body.push_bytes(raw.view_of()[..n])
+        .Close => body.push_bytes(raw.view_of())
+        _ => ()
+    }
+    move body
+}
+
+/// gzip is asked for by `net` and hidden: no encoding nor length header is left.
+priv fn decoded(move head: Head, body: [u8], gzip: bool) -> Response fails { Trouble } {
+    let Head { code, headers } = move head
+    let coding = header(headers.view_of(), "Content-Encoding") ?? ""
+    if !gzip || !std.text.eq_ignore_ascii_case(coding, "gzip") { return Response { code, headers, body: body.to_vec() } }
+    let plain = std.compress.gzip.decompress(body, BODY_LIMIT) catch {
+        _ => {
+            if code >= 300 { return Response { code, headers, body: [] } }
+            fail broken("Réponse compressée illisible.")
+        }
+    }
+    headers.retain({ h =>
+        !std.text.eq_ignore_ascii_case(h.name, "content-encoding") && !std.text.eq_ignore_ascii_case(h.name, "content-length")
+    })
+    Response { code, headers, body: plain }
+}

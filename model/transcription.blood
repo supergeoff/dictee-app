@@ -1,0 +1,101 @@
+namespace model
+
+/// Phases kept between launches.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum TranscriptionPhase {
+    Pending
+    Submitting
+    UnknownSubmission
+    Tracking
+    CancelRequested
+    Saving
+    Completed
+    Failed
+    Cancelled
+    Synthesizing
+}
+
+pub fn TranscriptionPhase.is_terminal(p: TranscriptionPhase) -> bool { p is .Completed | .Failed | .Cancelled }
+
+/// Frozen context of one task. `encrypted_key_ref` is a reference, never the key.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TranscriptionTask {
+    pub local_id: str
+    pub recording_name: str
+    pub mp3_name: str
+    pub vtt_name: str
+    pub folder_uri: str
+    pub mp3_sha256: str
+    pub server_address: str
+    pub encrypted_key_ref: str
+    pub language: str
+    pub model: str
+    pub phase: TranscriptionPhase
+    pub server_id: Option<str> = .None
+    /// Server progress from 0 to 1.
+    pub progress: Option<f64> = .None
+    pub error: Option<str> = .None
+    pub suspended: bool = false
+    pub suspension_reason: Option<str> = .None
+    pub replace_vtt: bool = true
+    pub submit_attempts: i32 = 0
+    pub next_attempt_at_millis: Option<i64> = .None
+    pub subject_attempted: bool = false
+    pub glossary: str = ""
+    pub synthesis: Option<SynthesisWork> = .None
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum TranscriptionExclusion { MissingMp3, RecoveryFailed, AlreadyActive, MissingVtt }
+
+@derive(std.Json, Eq)
+pub struct SelectionResult {
+    pub candidates: Vec<Recording>
+    pub excluded: Map<str, TranscriptionExclusion>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TranscriptionSettings {
+    pub base_url: str = "/v1"
+    pub language: str = "auto"
+    pub model: str = "dictee-diarize"
+    pub credential_ref: Option<str> = .None
+    pub glossary: str = ""
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum RequestedWork { Missing, RedoVttAndMd, RedoMd }
+
+@derive(std.Json, Eq)
+pub struct FilePlan {
+    pub recording: Recording
+    pub make_vtt: bool
+    pub make_md: bool
+    pub replace_vtt: bool
+    pub replace_md: bool
+}
+
+/// The step of a processing request that a recovery started.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum AutomaticProcessingPhase { Recovering, Ready, WaitingSettings }
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct AutomaticProcessingRequest {
+    pub id: str
+    pub recording_name: str
+    pub folder_uri: str
+    pub phase: AutomaticProcessingPhase
+    pub reason: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct ProcessingResultNotice {
+    pub task_id: str
+    pub title: str
+    pub text: str
+}

@@ -1,0 +1,199 @@
+/// The TextView of the synthesis, laid over the view of `ui.android`: Android gives it the styles, the links, the
+/// selection with its handles, and Copy and Share. Everything here runs on the main thread.
+namespace droid
+
+priv const TEXT: str = "android/widget/TextView"
+priv const VIEW_OF: str = "android/view/View"
+priv const MOTION: str = "android/view/MotionEvent"
+priv const SPANS: str = "android/text/SpannableStringBuilder"
+priv const SPAN: str = "android/text/style"
+
+/// Where the TextView keeps the touch that started a gesture, until the finger drags. The keys of `View.setTag` look like
+/// resources of an application.
+const PRESSED: i32 = 0x7f7f0004
+/// The selection before the gesture, as a Point.
+const BEFORE: i32 = 0x7f7f0005
+
+/// In pixels of the content of the activity.
+@derive(Copy, Eq)
+pub struct DocumentPlace { pub x: f32, pub y: f32, pub width: i32, pub clip_top: i32, pub clip_bottom: i32 }
+
+pub fn screen_density() -> f32 needs { Java } fails { Thrown } {
+    let resources = obj(Java.app(), "android/content/Context.getResources()Landroid/content/res/Resources;", [])?
+    let metrics = obj(resources, "android/content/res/Resources.getDisplayMetrics()Landroid/util/DisplayMetrics;", [])?
+    Java.field(metrics, "android/util/DisplayMetrics.density:F")?.as_float()
+}
+
+/// A selectable TextView over `host`, in its frame, which gets back the touches and the Back key it takes.
+pub fn document_create(activity: Obj, host: Obj) -> Obj needs { Java } fails { Thrown } {
+    let view = Java.make("$TEXT(Landroid/content/Context;)", [.Obj { o: activity }])?
+    unit(view, "$TEXT.setTextIsSelectable(Z)V", [.Bool { v: true }])?
+    // COMPLEX_UNIT_SP.
+    unit(view, "$TEXT.setTextSize(IF)V", [.Int { v: 2 }, .Float { v: 15.0 }])?
+    let assets = obj(activity, "android/content/Context.getAssets()Landroid/content/res/AssetManager;", [])?
+    let face = Java.static_call("android/graphics/Typeface.createFromAsset(Landroid/content/res/AssetManager;Ljava/lang/String;)Landroid/graphics/Typeface;",
+        [.Obj { o: assets }, .Text { s: "fonts/figtree_variable.ttf" }])?.as_obj()
+    unit(view, "$TEXT.setTypeface(Landroid/graphics/Typeface;)V", [.Obj { o: face }])?
+    let _ = bool(view, "$TEXT.setFontVariationSettings(Ljava/lang/String;)Z", [.Text { s: "'wght' 400" }])?
+    unit(view, "$VIEW_OF.setTag(Ljava/lang/Object;)V", [.Obj { o: host }])?
+    let listener = Java.make("top/supergeoff/dictee/Touch()", [])?
+    unit(view, "$VIEW_OF.setOnTouchListener(Landroid/view/View$$OnTouchListener;)V", [.Obj { o: listener }])?
+    // Nothing shows before its place is set.
+    let params = Java.make("android/widget/FrameLayout$$LayoutParams(II)", [.Int { v: 1 }, .Int { v: -2 }])?
+    let frame = obj(host, "$VIEW_OF.getParent()Landroid/view/ViewParent;", [])?
+    unit(frame, "android/view/ViewGroup.addView(Landroid/view/View;Landroid/view/ViewGroup$$LayoutParams;)V",
+        [.Obj { o: view }, .Obj { o: params }])?
+    document_cover(frame, true)?
+    Java.keep(view)
+}
+
+/// Android composes nothing of the window where it only holds the view of `ui.android`, and looks for that at a layout
+/// alone: a text that moves would not show out of its former place. The cover, empty, takes the whole window meanwhile.
+priv fn document_cover(frame: Obj, covers: bool) needs { Java } fails { Thrown } {
+    let cover = obj(frame, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 1 }])?
+    // VISIBLE and GONE.
+    unit(cover, "$VIEW_OF.setVisibility(I)V", [.Int { v: if covers { 0 } else { 8 } }])?
+}
+
+/// Moves and clips the view; returns the height of its text at that width, in pixels.
+pub fn document_place(view: Obj, place: DocumentPlace, ink: i32) -> i32 needs { Java } fails { Thrown } {
+    unit(view, "$TEXT.setTextColor(I)V", [.Int { v: ink }])?
+    // Underlined, in the colour of the text: it keeps its contrast in both themes.
+    unit(view, "$TEXT.setLinkTextColor(I)V", [.Int { v: ink }])?
+    let params = obj(view, "$VIEW_OF.getLayoutParams()Landroid/view/ViewGroup$$LayoutParams;", [])?
+    if Java.field(params, "android/view/ViewGroup$$LayoutParams.width:I")?.as_int() != place.width {
+        let sized = Java.make("android/widget/FrameLayout$$LayoutParams(II)", [.Int { v: place.width }, .Int { v: -2 }])?
+        unit(view, "$VIEW_OF.setLayoutParams(Landroid/view/ViewGroup$$LayoutParams;)V", [.Obj { o: sized }])?
+    }
+    // A page that scrolls under a still finger must not turn into a selection.
+    if Java.call(view, "$VIEW_OF.getY()F", [])?.as_float() != place.y { unit(view, "$VIEW_OF.cancelLongPress()V", [])? }
+    unit(view, "$VIEW_OF.setX(F)V", [.Float { v: place.x }])?
+    unit(view, "$VIEW_OF.setY(F)V", [.Float { v: place.y }])?
+    let clip = Java.make("android/graphics/Rect(IIII)",
+        [.Int { v: 0 }, .Int { v: place.clip_top }, .Int { v: place.width }, .Int { v: place.clip_bottom }])?
+    unit(view, "$VIEW_OF.setClipBounds(Landroid/graphics/Rect;)V", [.Obj { o: clip }])?
+    // MeasureSpec.EXACTLY and UNSPECIFIED.
+    unit(view, "$VIEW_OF.measure(II)V", [.Int { v: 0x40000000 | place.width }, .Int { v: 0 }])?
+    int(view, "$VIEW_OF.getMeasuredHeight()I", [])?
+}
+
+/// Behind a menu, a dialog or a sheet, which the view would cover. It comes back where it was.
+pub fn document_hide(view: Obj, hidden: bool) needs { Java } fails { Thrown } {
+    // INVISIBLE and VISIBLE.
+    unit(view, "$VIEW_OF.setVisibility(I)V", [.Int { v: if hidden { 4 } else { 0 } }])?
+}
+
+/// The text with the standard spans of Android.
+pub fn document_text(view: Obj, shown: model.MarkedText) needs { Java } fails { Thrown } {
+    let out = Java.make("$SPANS(Ljava/lang/CharSequence;)", [.Text { s: shown.text.clone() }])?
+    let indent = (16.0 * screen_density()?).to_i32()
+    for m in shown.marks {
+        Java.enter()
+        defer Java.leave()
+        let spans: Vec<Obj> = []
+        match m.kind {
+            .Bold => spans.push(Java.make("$SPAN/StyleSpan(I)", [.Int { v: 1 }])?),
+            .Italic => spans.push(Java.make("$SPAN/StyleSpan(I)", [.Int { v: 2 }])?),
+            .Code | .CodeBlock => spans.push(Java.make("$SPAN/TypefaceSpan(Ljava/lang/String;)", [.Text { s: "monospace" }])?),
+            .Heading { level } => {
+                let sizes: [f32; 6] = [1.6, 1.4, 1.2, 1.1, 1.0, 1.0]
+                spans.push(Java.make("$SPAN/RelativeSizeSpan(F)", [.Float { v: sizes[(level - 1u32).to_u64()] }])?)
+                spans.push(Java.make("$SPAN/StyleSpan(I)", [.Int { v: 1 }])?)
+            }
+            .Quote => spans.push(Java.make("$SPAN/QuoteSpan()", [])?),
+            .Bullet => spans.push(Java.make("$SPAN/LeadingMarginSpan$$Standard(I)", [.Int { v: indent }])?),
+            .Link { url } => spans.push(Java.make("$SPAN/URLSpan(Ljava/lang/String;)", [.Text { s: url.clone() }])?),
+        }
+        for span in spans {
+            // SPAN_EXCLUSIVE_EXCLUSIVE.
+            unit(out, "$SPANS.setSpan(Ljava/lang/Object;III)V",
+                [.Obj { o: span }, .Int { v: m.from.to_i32() }, .Int { v: m.to.to_i32() }, .Int { v: 33 }])?
+        }
+    }
+    // The mask makes the URL spans of a selectable text open on a tap, without a movement method, which would
+    // select on a drag. It is off while the text is set, so that Android adds no link of its own.
+    unit(view, "$TEXT.setAutoLinkMask(I)V", [.Int { v: 0 }])?
+    unit(view, "$TEXT.setText(Ljava/lang/CharSequence;)V", [.Obj { o: out }])?
+    // Linkify.WEB_URLS.
+    unit(view, "$TEXT.setAutoLinkMask(I)V", [.Int { v: 1 }])?
+}
+
+pub fn document_remove(view: Obj) needs { Java } fails { Thrown } {
+    let parent = obj(view, "$VIEW_OF.getParent()Landroid/view/ViewParent;", [])?
+    if !parent.is_null() {
+        unit(parent, "android/view/ViewGroup.removeView(Landroid/view/View;)V", [.Obj { o: view }])?
+        document_cover(parent, false)?
+    }
+    Java.release(view)
+}
+
+priv fn forward(view: Obj, event: Obj, action: Option<i32>) needs { Java } fails { Thrown } {
+    let host = obj(view, "$VIEW_OF.getTag()Ljava/lang/Object;", [])?
+    let copy = Java.static_call("$MOTION.obtain(L$MOTION;)L$MOTION;", [.Obj { o: event }])?.as_obj()
+    let x = Java.call(view, "$VIEW_OF.getX()F", [])?.as_float()
+    let y = Java.call(view, "$VIEW_OF.getY()F", [])?.as_float()
+    unit(copy, "$MOTION.offsetLocation(FF)V", [.Float { v: x }, .Float { v: y }])?
+    if action is .Some(a) { unit(copy, "$MOTION.setAction(I)V", [.Int { v: a }])? }
+    let _ = bool(host, "$VIEW_OF.dispatchTouchEvent(L$MOTION;)Z", [.Obj { o: copy }])?
+    unit(copy, "$MOTION.recycle()V", [])?
+}
+
+/// `onTouch`: the page under the text scrolls with the finger. Returns whether the TextView must ignore the touch. Where
+/// the finger comes down says it for the whole gesture: out of what shows, it is for the page.
+pub fn document_touch(view: Obj, event: Obj) -> bool needs { Java } fails { Thrown } {
+    // "Activated" says that the page let go of this gesture.
+    if int(event, "$MOTION.getActionMasked()I", [])? == 0 {
+        unit(view, "$VIEW_OF.setActivated(Z)V", [.Bool { v: false }])?
+        let press = if hidden(view, event)? { NULL } else { Java.static_call("$MOTION.obtain(L$MOTION;)L$MOTION;", [.Obj { o: event }])?.as_obj() }
+        unit(view, "$VIEW_OF.setTag(ILjava/lang/Object;)V", [.Int { v: PRESSED }, .Obj { o: press }])?
+        unit(view, "$VIEW_OF.setTag(ILjava/lang/Object;)V", [.Int { v: BEFORE }, .Obj { o: selection(view)? }])?
+    }
+    if bool(view, "$VIEW_OF.isActivated()Z", [])? { return false }
+    let press = obj(view, "$VIEW_OF.getTag(I)Ljava/lang/Object;", [.Int { v: PRESSED }])?
+    if press.is_null() {
+        forward(view, event, .None)?
+        return true
+    }
+    if selects(view)? {
+        // A long press or a double tap selected a word: the finger now extends it, and the page stops following.
+        forward(view, event, .Some(3))?
+        unit(view, "$VIEW_OF.setActivated(Z)V", [.Bool { v: true }])?
+        return false
+    }
+    forward(view, event, .None)?
+    dragged(view, press, event)?
+}
+
+/// Whether the finger is where the text does not show: clipped away.
+priv fn hidden(view: Obj, event: Obj) -> bool needs { Java } fails { Thrown } {
+    let x = Java.call(event, "$MOTION.getX()F", [])?.as_float().to_i32()
+    let y = Java.call(event, "$MOTION.getY()F", [])?.as_float().to_i32()
+    let clip = obj(view, "$VIEW_OF.getClipBounds()Landroid/graphics/Rect;", [])?
+    !clip.is_null() && !bool(clip, "android/graphics/Rect.contains(II)Z", [.Int { v: x }, .Int { v: y }])?
+}
+
+fn selection(view: Obj) -> Obj needs { Java } fails { Thrown } {
+    Java.make("android/graphics/Point(II)", [.Int { v: int(view, "$TEXT.getSelectionStart()I", [])? }, .Int { v: int(view, "$TEXT.getSelectionEnd()I", [])? }])?
+}
+
+/// Whether this gesture selected something, whatever was selected before it.
+fn selects(view: Obj) -> bool needs { Java } fails { Thrown } {
+    let before = obj(view, "$VIEW_OF.getTag(I)Ljava/lang/Object;", [.Int { v: BEFORE }])?
+    bool(view, "$TEXT.hasSelection()Z", [])? && !bool(before, "java/lang/Object.equals(Ljava/lang/Object;)Z", [.Obj { o: selection(view)? }])?
+}
+
+/// Whether the finger went further up or down than a tap since it came down. The TextView
+/// then loses the gesture, even when the page has nowhere to scroll: no long press.
+priv fn dragged(view: Obj, press: Obj, event: Obj) -> bool needs { Java } fails { Thrown } {
+    let context = obj(view, "$VIEW_OF.getContext()Landroid/content/Context;", [])?
+    let config = Java.static_call("android/view/ViewConfiguration.get(Landroid/content/Context;)Landroid/view/ViewConfiguration;", [.Obj { o: context }])?.as_obj()
+    let slop = int(config, "android/view/ViewConfiguration.getScaledTouchSlop()I", [])?.to_f64().to_f32()
+    // From the screen: the view moves with the page.
+    let y = Java.call(event, "$MOTION.getRawY()F", [])?.as_float() - Java.call(press, "$MOTION.getRawY()F", [])?.as_float()
+    if y * y <= slop * slop { return false }
+    unit(view, "$VIEW_OF.setTag(ILjava/lang/Object;)V", [.Int { v: PRESSED }, .Obj { o: NULL }])?
+    // ACTION_CANCEL.
+    unit(press, "$MOTION.setAction(I)V", [.Int { v: 3 }])?
+    let _ = bool(view, "$VIEW_OF.onTouchEvent(L$MOTION;)Z", [.Obj { o: press }])?
+    true
+}

@@ -1,0 +1,37 @@
+/// One Back closes one thing, on every page and over it.
+namespace screens
+
+test "Back closes the settings, the glossary, the prompt and the journal one page at a time" {
+    provide { ui.WindowHost } {
+        let ways: [Vec<str>; 5] = [["Boîtier"].to_vec(), ["Transcription"].to_vec(), ["Synthèse"].to_vec(), ["Synthèse", "Prompt et format"].to_vec(), ["Journal"].to_vec()]
+        for way in ways {
+            let s = on_page(boxed(1i32), way.view_of())
+            let depth = s.shown.nav.depth()
+            assert depth == way.len() + 2u64
+            for i in 0..depth - 1u64 {
+                let t = 60_000_000_000u64 + i * 2_000_000_000u64
+                assert frame(mut s, t) & ui.android.REQ_BACK != 0u32
+                back_key(mut s, t + 1_000_000_000u64)
+                assert s.shown.nav.depth() == depth - i - 1u64
+            }
+            assert frame(mut s, 90_000_000_000u64) & ui.android.REQ_BACK == 0u32
+        }
+    }
+}
+
+test "Back closes a dialog and keeps the page under it" {
+    provide { ui.WindowHost } {
+        let s = opened(screens.Model { deletion_request: .Some(plan(false)), ..full() })
+        assert frame(mut s, 60_000_000_000u64) & ui.android.REQ_BACK != 0u32
+        back_key(mut s, 61_000_000_000u64)
+        assert s.shown.nav.depth() == 1u64
+        let s = open_sheet(sheet_model(), spoken())
+        press(mut s, "Plus d'actions", 5_000_000_000u64)
+        let depth = s.shown.nav.depth()
+        assert s.shown.record.menu && frame(mut s, 60_000_000_000u64) & ui.android.REQ_BACK != 0u32
+        back_key(mut s, 61_000_000_000u64)
+        assert !s.shown.record.menu && s.shown.nav.depth() == depth
+        back_key(mut s, 62_000_000_000u64)
+        assert s.shown.nav.depth() == depth - 1u64
+    }
+}

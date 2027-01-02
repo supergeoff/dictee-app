@@ -1,0 +1,142 @@
+/// What is not in `state.json`: the works in progress, what was read elsewhere, and the message to show.
+namespace app
+
+@derive(Eq)
+pub struct Live {
+    pub refreshing: bool = false
+    pub recovering: bool = false
+    pub sending: bool = false
+    pub recovery: Option<model.Progress> = .None
+    pub recovery_name: Option<str> = .None
+    pub send: Option<model.Progress> = .None
+    pub send_name: Option<str> = .None
+    pub send_names: Vec<str> = []
+    pub drive_send_request: Option<model.DriveSendRequest> = .None
+    pub deletion_request: Option<model.UnifiedDeletionPlan> = .None
+    pub deleting: bool = false
+    pub notice: Option<str> = .None
+    pub recovery_names: Vec<str> = []
+    pub connecting_box_lists: i32 = 0
+    pub box_status_address: Option<str> = .None
+    pub setting_box: bool = false
+    pub message: Option<str> = .None
+    /// The reading the message of a box setting is about.
+    pub message_publication: Option<box.Publication> = .None
+}
+
+/// The phone folder as last read.
+@derive(Eq)
+pub struct PhoneSnapshot {
+    pub files: Vec<model.PhoneFile> = []
+    pub ok: bool = false
+    pub revision: i64 = 0
+    pub document_hashes: Map<str, str> = Map.new()
+    pub folder_uri: Option<str> = .None
+}
+
+/// The hashes, only when the last reading succeeded and is of the folder still chosen.
+pub fn PhoneSnapshot.hashes_for(p: PhoneSnapshot, folder: Option<str>) -> Map<str, str> {
+    let same = folder is .Some(f) && p.folder_uri is .Some(read) && f == read
+    if p.ok && same { p.document_hashes.clone() } else { Map.new() }
+}
+
+/// Everything volatile, under one short lock.
+pub struct Volatile {
+    pub live: app.Live = app.Live {}
+    pub phone: app.PhoneSnapshot = app.PhoneSnapshot {}
+    pub drive: Option<model.DriveListing> = .None
+    pub link: model.LinkStatus = .None
+    /// The sheet that looks for a box is open: the app does not open the link again.
+    pub searching: bool = false
+    /// What to do again once the system has answered.
+    pub after_bluetooth: Option<app.Resume> = .None
+    pub after_phone_folder: Option<app.Resume> = .None
+    /// The interactive works not yet over; the service stops when there is none.
+    pub works: i32 = 0
+    pub notification_asked: bool = false
+    pub account_failure_noted: bool = false
+    /// The box entries of unknown type already written to the journal.
+    pub flags: Vec<str> = []
+    // The flows of the screens (flows_*.blood).
+    pub settings: screens.SettingsData = screens.SettingsData {}
+    pub search: Option<screens.BoxSearch> = .None
+    pub search_round: u64 = 0u64
+    /// The round whose scan runs, 0 for none: there is one scanner.
+    pub scanning: u64 = 0u64
+    pub send_confirmations: u64 = 0u64
+    /// The request of a send, published or not: one at a time.
+    pub send_open: Option<model.DriveSendRequest> = .None
+    pub after_google: Option<app.GoogleResume> = .None
+    /// Grows with each request of the interactive follower.
+    pub follow_generation: u64 = 0u64
+    /// The follower at work, 0 for none. Each one has its number.
+    pub follower: u64 = 0u64
+    pub followers: u64 = 0u64
+    /// The followers up to this one were told to stop.
+    pub follow_stopped: u64 = 0u64
+    pub journal_open: bool = false
+    pub journal_revision: u64 = 0u64
+    pub folders_open: bool = false
+    // The open recording.
+    pub record_name: Option<str> = .None
+    /// The last deletion confirmed from its page takes files of the phone.
+    pub deletion_cuts_player: bool = false
+    /// Numbers the readings of its documents: only the last one is shown.
+    pub record_reads: u64 = 0u64
+    pub document: screens.DocumentRead = .Reading
+    pub transcript: screens.TranscriptRead = .Reading
+}
+
+/// A shared handle on `Volatile`: `share` it for another task, `release` each one.
+pub linear struct LiveCell {
+    priv cell: std.sync.Shared<std.sync.Mutex<app.Volatile>>
+}
+
+pub fn LiveCell.new() -> app.LiveCell {
+    app.LiveCell { cell: std.sync.Shared.new_mutex<app.Volatile>(app.Volatile {}) }
+}
+
+pub fn LiveCell.share(c: app.LiveCell) -> app.LiveCell { app.LiveCell { cell: c.cell.share() } }
+
+pub fn LiveCell.release(move c: app.LiveCell) {
+    let app.LiveCell { cell } = c
+    std.sync.Shared.release_mutex(move cell)
+}
+
+/// The lock itself, for a layer.
+pub fn LiveCell.lock(c: app.LiveCell) -> std.sync.Shared<std.sync.Mutex<app.Volatile>> { c.cell.share() }
+
+/// Reads or changes without telling anyone: no Java, network or disk in `f`.
+pub fn LiveCell.with<R: ?Discard>(c: app.LiveCell, f: |mut app.Volatile| -> R from { f }) -> R {
+    std.sync.Shared.with_mutex(c.cell, f)
+}
+
+/// Changes what is shown, then rings.
+pub fn LiveCell.update(c: app.LiveCell, change: |mut app.Volatile| -> ()) needs { model.Bell } {
+    c.with(change)
+    model.Bell.ring()
+}
+
+/// Shows a message once. It is not about a reading of the box, whatever the last one was about.
+pub fn LiveCell.say(c: app.LiveCell, message: str) needs { model.Bell } {
+    c.update({ mut v =>
+        v.live.message = .Some(message.clone())
+        v.live.message_publication = .None
+    })
+}
+
+pub fn LiveCell.consume_message(c: app.LiveCell) needs { model.Bell } {
+    c.update({ mut v =>
+        v.live.message = .None
+        v.live.message_publication = .None
+    })
+}
+
+/// Whether this box entry of unknown type still has to be journalised: once per name and per process.
+pub fn LiveCell.first_flag(c: app.LiveCell, name: str) -> bool {
+    c.with({ mut v =>
+        let first = !v.flags.contains(name)
+        if first { v.flags.push(name.clone()) }
+        first
+    })
+}

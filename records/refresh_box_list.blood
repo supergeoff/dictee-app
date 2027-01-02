@@ -1,0 +1,72 @@
+/// Reading the list of the box for the foreground.
+namespace records
+
+/// Saves the list only when the associated box is still the one that was read.
+pub fn store_box_list(mut local: model.LocalState, address: str, entries: [model.Entry]) {
+    let same = if local.device_address is .Some(a) { a == address } else { false }
+    if same { local.box_list = entries.to_vec() }
+}
+
+priv struct Reading {
+    success: bool
+    address: str = ""
+    entries: Option<Vec<model.Entry>> = .None
+    ticket: u64 = 0
+}
+
+priv fn read_list(
+    gate: ForegroundBoxGate,
+    box_address: () -> Option<str>,
+    should_skip: () -> bool,
+    list: str -> Result<Vec<model.Entry>, model.Failed>,
+) -> Reading fails { model.Failed } {
+    let .Some(address) = box_address() else { return Reading { success: true } }
+    if should_skip() { return Reading { success: true } }
+    match move list(address) {
+        .Ok(entries) => Reading {
+            success: true, address: address.clone(), entries: .Some(entries.clone()), ticket: gate.join_saves(),
+        }
+        .Err(e) => {
+            if e.why == .Cancelled { fail e.clone() }
+            Reading { success: false }
+        }
+    }
+}
+
+/// True without reading in the background, without an address or when skipped. A failed listing is
+/// false and keeps the old list. `save` applies `store_box_list`:
+/// it runs after the turn is given back, in the order of the readings, even if the caller is cancelled.
+pub fn read_box_list_for_foreground(
+    gate: ForegroundBoxGate,
+    box_address: () -> Option<str>,
+    should_skip: () -> bool,
+    list: str -> Result<Vec<model.Entry>, model.Failed>,
+    save: (str, Vec<model.Entry>) -> (),
+) -> bool needs { std.tasks.Tasks } fails { model.Failed } {
+    let reading = gate.with_foreground({ => try read_list(gate, { => box_address() }, { => should_skip() }, { a => list(a) }) })?
+    let .Some(read) = reading else { return true }
+    let done = read?
+    if done.entries is .Some(entries) {
+        // A deferred call is not cancelled: the listed entries are saved.
+        {
+            defer save_in_turn(gate, done.ticket, done.address, entries.clone(), { a, e => save(a, e) })
+        }
+        if std.tasks.scope_cancelled() { fail model.Failed { why: .Cancelled, message: "" } }
+    }
+    done.success
+}
+
+priv fn save_in_turn(
+    gate: ForegroundBoxGate,
+    ticket: u64,
+    address: str,
+    move entries: Vec<model.Entry>,
+    save: (str, Vec<model.Entry>) -> (),
+) needs { std.tasks.Tasks } {
+    defer gate.leave_saves(ticket)
+    while !gate.is_save_turn(ticket) {
+        // Deferred, so never cancelled: there is no failure to report.
+        let _slept: Option<()> = try std.tasks.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    save(address, entries)
+}

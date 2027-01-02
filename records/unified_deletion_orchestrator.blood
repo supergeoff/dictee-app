@@ -1,0 +1,72 @@
+/// Runs a confirmed plan: Drive, then phone, then box. A failed level does not stop the next ones.
+namespace records
+
+/// The reason of a failure, or the cancellation that goes up.
+priv fn reason(e: model.Failed) -> str fails { model.Failed } {
+    if e.why == .Cancelled { fail e.clone() }
+    e.message.clone()
+}
+
+/// A blocked plan deletes nothing. The caller holds the transfer lock and the deletion guard.
+/// `delete_phone` gives `.None` when the level could not run.
+pub fn execute_unified_deletion(
+    plan: model.UnifiedDeletionPlan,
+    trash_drive: model.DriveFile -> Result<(), model.Failed>,
+    delete_phone: Vec<str> -> Result<Option<model.PhoneDeletionResult>, model.Failed>,
+    delete_box: Vec<str> -> Result<model.BoxDeletionResult, model.Failed>,
+    on_drive_trashed: Vec<str> -> Result<(), model.Failed>,
+) -> UnifiedDeletionOutcome fails { model.Failed } {
+    let failures: Vec<str> = []
+    if !plan.blocked_names.is_empty() { return UnifiedDeletionOutcome { failures } }
+    if plan.drive_unreadable { failures.push("Drive : liste illisible, ses copies n'ont pas été touchées") }
+
+    let seen: Vec<str> = []
+    let trashed: Vec<str> = []
+    let phone_names: Vec<str> = []
+    let box_names: Vec<str> = []
+    for t in plan.targets {
+        if t.phone && !phone_names.contains(t.name) { phone_names.push(t.name.clone()) }
+        if t.box { box_names.push(t.name.clone()) }
+        for file in t.drive_files {
+            if seen.contains(file.id) { continue }
+            seen.push(file.id.clone())
+            stop_if_cancelled()?
+            match move trash_drive(file) {
+                .Ok(_) => trashed.push(file.id.clone())
+                .Err(e) => failures.push("Drive : ${file.name} : ${reason(e)?}")
+            }
+        }
+    }
+    if !trashed.is_empty() && on_drive_trashed(trashed) is .Err(e) {
+        failures.push("Drive : reçus non mis à jour : ${reason(e)?}")
+    }
+    if !phone_names.is_empty() {
+        stop_if_cancelled()?
+        match move delete_phone(phone_names) {
+            .Ok(done) => {
+                if done is .Some(result) {
+                    result.failures.for_each({ file, why => failures.push("Téléphone : $file : $why") })
+                } else {
+                    failures.push("Téléphone : suppression annulée")
+                }
+            }
+            .Err(e) => failures.push("Téléphone : ${reason(e)?}")
+        }
+    }
+    if !box_names.is_empty() {
+        stop_if_cancelled()?
+        match move delete_box(box_names) {
+            .Ok(result) => {
+                result.refused.for_each({ name, status => failures.push("Boîtier : $name : refusé (code $status)") })
+                if result.error is .Some(error) { failures.push("Boîtier : $error") }
+            }
+            .Err(e) => failures.push("Boîtier : ${reason(e)?}")
+        }
+    }
+    UnifiedDeletionOutcome { failures }
+}
+
+/// Each level starts only in a task that is not cancelled.
+priv fn stop_if_cancelled() fails { model.Failed } {
+    if std.tasks.scope_cancelled() { fail model.Failed { why: .Cancelled, message: "" } }
+}

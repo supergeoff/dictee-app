@@ -1,0 +1,136 @@
+namespace records
+
+priv const PD_A: str = "20261117120000"
+priv const PD_B: str = "20261117120100"
+
+priv fn pd_file(prefix: str, name: str, ext: str) -> Option<model.PhoneFile> {
+    .Some(model.PhoneFile { file_name: "$prefix-$name.$ext", size: 1 })
+}
+
+priv fn pd_recording(name: str, move files: model.PhoneFiles) -> model.Recording {
+    model.Recording { name: name.clone(), r#type: .Note, size: 1, on_box: false, phone_files: files, state: .Recovered }
+}
+
+priv fn pd_two() -> model.PhoneFiles { model.PhoneFiles { mp3: pd_file("Note", PD_A, "mp3"), vtt: pd_file("Note", PD_A, "vtt") } }
+
+priv fn pd_ok() -> Result<(), model.Failed> { .Ok(()) }
+
+priv fn pd_refused(why: model.Why, message: str) -> Result<(), model.Failed> { .Err(model.Failed { why, message: message.clone() }) }
+
+test "the plan keeps the list order, without duplicates or recordings without files" {
+    let one = pd_recording(PD_A, pd_two())
+    let two = pd_recording(PD_B, model.PhoneFiles { md: pd_file("Note", PD_B, "md") })
+    let none = pd_recording("20261117120200", model.PhoneFiles {})
+    let plan = plan_phone_deletion("uri", [one.clone(), one.clone(), two.clone(), none], [PD_B, PD_A, "20261117120200"], [PD_B, "x"])
+    assert plan.recordings == [one, two]
+    assert plan.folder_uri == "uri"
+    assert plan.blocked_names == [PD_B]
+}
+
+test "a plan with a blocked name deletes nothing" {
+    let plan = plan_phone_deletion("uri", [pd_recording(PD_A, pd_two())], [PD_A], [PD_A])
+    let calls: Vec<str> = []
+    let result = execute_phone_deletion(plan, { name =>
+        calls.push(name.clone())
+        pd_ok()
+    })?
+    assert result.deleted.is_empty() && calls.is_empty()
+}
+
+test "only files of the recording and of their kind go, in the order MP3, VTT, MD" {
+    let odd = pd_recording(PD_A, model.PhoneFiles {
+        mp3: pd_file("Note", PD_B, "mp3"),
+        vtt: pd_file("Call", PD_A, "vtt"),
+        md: pd_file("Note", PD_A, "vtt"),
+    })
+    let plan = plan_phone_deletion("uri", [odd, pd_recording(PD_B, model.PhoneFiles {
+        md: pd_file("Call", PD_B, "md"),
+        mp3: pd_file("Note", PD_B, "mp3"),
+    })], [PD_A, PD_B], [])
+    let result = execute_phone_deletion(plan, { _ => pd_ok() })?
+    assert result.deleted == ["Call-$PD_A.vtt", "Note-$PD_B.mp3", "Call-$PD_B.md"]
+}
+
+test "a refusal of the folder is noted and the deletion goes on" {
+    let plan = plan_phone_deletion("uri", [pd_recording(PD_A, pd_two())], [PD_A], [])
+    let result = execute_phone_deletion(plan, { name => if name.ends_with(".mp3") { pd_refused(.Phone, "refus") } else { pd_ok() } })?
+    assert result.deleted == ["Note-$PD_A.vtt"]
+    assert result.failures.get_cloned("Note-$PD_A.mp3") is .Some(m) && m == "refus"
+}
+
+test "another failure or a cancellation goes up" {
+    let plan = plan_phone_deletion("uri", [pd_recording(PD_A, pd_two())], [PD_A], [])
+    for why in [model.Why.Other, model.Why.Cancelled] {
+        let done = try execute_phone_deletion(plan, { _ => pd_refused(why, "stop") })
+        assert done is .Err(e) && e.why == why
+    }
+}
+
+priv fn pd_snapshot(folder: str, move protected_names: Vec<str>) -> Result<DeletionSnapshot, model.Failed> {
+    .Ok(DeletionSnapshot { folder: .Some(folder.clone()), recordings: [pd_recording(PD_A, pd_two())], protected_names })
+}
+
+/// Runs the orchestration and lists the order of the steps.
+priv fn pd_run(
+    folder: str,
+    current: str,
+    move protected_names: Vec<str>,
+    reread_fails: bool,
+    mut steps: Vec<str>,
+) -> DeletionOutcome fails { model.Failed } {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let done = try orchestrate_phone_deletion(
+        folder, [PD_A, PD_B],
+        { block => pd_locked(seen, "transfer", block) },
+        { block => pd_locked(seen, "phone", block) },
+        { =>
+            pd_note(seen, "snapshot")
+            pd_snapshot(current, protected_names.clone())
+        },
+        { plan =>
+            pd_note(seen, "delete")
+            try execute_phone_deletion(plan, { name => if name.ends_with(".vtt") { pd_refused(.Phone, "refus") } else { pd_ok() } })
+        },
+        { _ =>
+            pd_note(seen, "reread")
+            if reread_fails { pd_refused(.Phone, "lecture impossible") } else { pd_ok() }
+        },
+    )
+    for s in std.sync.Shared.with_mutex(seen, { mut v => v.clone() }) { steps.push(s.clone()) }
+    match move done {
+        .Ok(outcome) => outcome
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn pd_locked(
+    seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    lock: str,
+    block: () -> Result<DeletionOutcome, model.Failed>,
+) -> Result<DeletionOutcome, model.Failed> {
+    pd_note(seen, lock)
+    block()
+}
+
+priv fn pd_note(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, step: str) {
+    std.sync.Shared.with_mutex(seen, { mut v => v.push(step.clone()) })
+}
+
+test "the state is read under both locks; another folder or a protected name stops all" {
+    let steps: Vec<str> = []
+    assert pd_run("old", "new", [], false, mut steps)? == .FolderChanged
+    assert steps == ["transfer", "phone", "snapshot"]
+    steps.clear()
+    assert pd_run("old", "old", [PD_B], false, mut steps)? == .Blocked { names: [PD_B] }
+    assert steps == ["transfer", "phone", "snapshot"]
+}
+
+test "a reading failure comes with the partial result" {
+    let steps: Vec<str> = []
+    let outcome = pd_run("f", "f", [], true, mut steps)?
+    assert outcome is .Completed { result, read_error }
+        && result.deleted == ["Note-$PD_A.mp3"] && result.failures.len() == 1
+        && read_error is .Some(m) && m == "lecture impossible"
+    assert steps == ["transfer", "phone", "snapshot", "delete", "reread"]
+}

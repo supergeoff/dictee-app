@@ -1,0 +1,118 @@
+/// What the flows of the screens own, and what they ask of Google and of the radio.
+namespace app
+
+pub linear struct Flows {
+    pub coordinator: work.Coordinator
+    /// One save of the settings at a time.
+    pub saving: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+/// `storage` is the private directory of the staged syntheses.
+pub fn Flows.new(core: app.Core, storage: str) -> app.Flows {
+    app.Flows {
+        coordinator: work.Coordinator.new(core.repo.share(), core.safety.share(), storage)
+        saving: std.sync.Shared.new_mutex<u64>(0)
+    }
+}
+
+pub fn Flows.share(f: app.Flows) -> app.Flows {
+    app.Flows {
+        coordinator: f.coordinator.share()
+        saving: f.saving.share()
+    }
+}
+
+pub fn Flows.release(move f: app.Flows) {
+    let app.Flows { coordinator, saving } = f
+    coordinator.release()
+    std.sync.Shared.release_mutex(move saving)
+}
+
+/// The consent and picker screens of Google, and its tokens.
+pub shareable service Google {
+    fn token(account: Option<str>) -> str fails { model.Failed };
+    fn clear(account: Option<str>, token: str) fails { model.Failed };
+    /// False when the consent screen was asked for; its answer comes back to `on_google_result`.
+    fn authorize_or_ask() -> bool fails { model.Failed };
+    /// False when there is no screen to show; the answer comes back to `on_picker_result`.
+    fn open_picker() -> bool fails { model.Failed };
+    fn revoke(account: str) fails { model.Failed };
+}
+
+/// The tokens of one account, as `drive` wants them.
+pub layer AccountTokens(account: Option<str>): drive.Tokens needs { app.Google } {
+    fn token() -> str fails { model.Failed } { app.Google.token(account)? }
+    fn clear(token: str) fails { model.Failed } { app.Google.clear(account, token)? }
+}
+
+/// The search of a box.
+pub shareable service Scanner {
+    /// False when Bluetooth is absent, off or refused.
+    fn start() -> bool;
+    fn next(timeout_ms: i64) -> Option<screens.FoundBox> fails { model.Failed };
+    fn stop();
+    /// The names of the boxes another app holds.
+    fn connected() -> Vec<str>;
+}
+
+/// The subject of a recording is asked about the texts of its VTT.
+pub layer SubjectText.Vtt: work.SubjectText {
+    fn of(vtt: [u8]) -> str fails { model.Failed } {
+        let cues = work.parse_vtt(vtt)?
+        let out = ""
+        for cue in cues {
+            if !out.is_empty() { out.push("\n") }
+            out.push(cue.text)
+        }
+        out
+    }
+}
+
+/// What waits for the consent of Google.
+@derive(Eq)
+pub enum GoogleResume {
+    Send { request: model.DriveSendRequest, displayed: Vec<str> }
+    EnableDrive
+    Folders { action: app.FolderAction }
+}
+
+@derive(Eq)
+pub enum FolderAction {
+    UseDefault
+    Create { name: str }
+    Picked { id: str }
+}
+
+@derive(Eq)
+pub enum FlowJob {
+    Transcribe { names: Option<Vec<str>>, request: model.RequestedWork, announce: bool, resume: bool }
+    CancelTranscription { name: str }
+    RetrySynthesis { id: str }
+    Rename { name: str, renames: Vec<work.SpeakerRename> }
+    Follow
+    SendNow { request: model.DriveSendRequest, folder: Option<str>, displayed: Vec<str> }
+    /// What a screen of the settings asks and a task does.
+    Settings { ask: screens.SettingsAsk }
+    /// The network that follows the write of a switched on Drive, then of a changed folder.
+    DriveGranted
+    FolderChanged
+    Folders { action: app.FolderAction }
+    CheckFolders
+    ReadJournal
+    Search { round: u64 }
+    ReadRecord { name: str, md: Option<str>, vtt: Option<str> }
+}
+
+pub bundle FlowMachine = {
+    state.Disk, state.Alerts, state.Journal, model.Bell, model.Log, model.Folder, model.Now, model.Ids, model.Keys,
+    box.Link, app.BoxHost, app.Cloud, app.Phone, app.Processing, app.Google, app.Scanner, app.Screenless,
+    net.Http, work.Stt, work.Llm, work.Schedule, work.Told, std.sys.Fs, std.tasks.Tasks
+}
+
+/// What only an activity can do with a text of the journal.
+pub shareable service Screenless {
+    fn copy(text: str);
+    fn share(date: str, body: str) fails { model.Failed };
+    /// Says for a short while that there is no export, and journalises why.
+    fn share_failed(reason: str);
+}

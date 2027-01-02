@@ -1,0 +1,62 @@
+namespace state
+
+priv fn failed(name: str) -> model.RecoveryResult {
+    model.RecoveryResult.Failed { name: name.clone(), reason: "coupure", stops_queue: false }
+}
+
+priv fn boom() -> u64 fails { model.Failed } { fail model.Failed { why: .Other, message: "x" } }
+
+priv fn locked_boom(safety: RecoverySafety) -> u64 fails { model.Failed } {
+    safety.with_transfer_lock({ => boom()? })?
+}
+
+priv fn recover_error(s: model.LocalState, name: str) -> Option<str> {
+    (s.errors.lookup(name.clone()) ?? model.StepErrors {}).recover.clone()
+}
+
+test "the recording is marked durably before the transfer, then settled" {
+    provide { Disk.Memory, model.Bell.Memory, model.Ids.Memory } {
+        let safety = RecoverySafety.new(Repo.open())
+        defer safety.release()
+        safety.begin_in("n", "folder", false)?
+        assert recover_error(DiskFake.stored(), "n") == .Some("Récupération interrompue ou en cours")
+        safety.finish_in(failed("n"), "folder")?
+        assert recover_error(DiskFake.stored(), "n") == .Some("coupure")
+        safety.begin_in("n", "folder", true)?
+        assert DiskFake.stored().automatic_processing_requests.len() == 1
+        safety.finish_in(model.RecoveryResult.Ok { name: "n", file_name: "f", size: 1 }, "folder")?
+        assert DiskFake.stored().errors.len() == 0
+        assert DiskFake.stored().automatic_processing_requests[0].phase == .Ready
+    }
+}
+
+test "a recording used by an active transcription is refused, and a failed write is reported" {
+    provide { Disk.Memory, model.Bell.Memory, model.Ids.Memory } {
+        DiskFake.put(model.LocalState {
+            transcription_tasks: [model.TranscriptionTask {
+                local_id: "t", recording_name: "n", mp3_name: "a", vtt_name: "b", folder_uri: "f", mp3_sha256: "h",
+                server_address: "https://example.invalid/v1", encrypted_key_ref: "k", language: "fr", model: "m",
+                phase: .Tracking,
+            }],
+        })
+        let safety = RecoverySafety.new(Repo.open())
+        defer safety.release()
+        let busy = try safety.begin_in("n", "folder", false)
+        assert busy.err().map({ move e => e.message.clone() })
+            == .Some("Impossible de sécuriser la récupération : Enregistrement utilisé par une transcription active")
+        DiskFake.fail_with(.Some(model.Failed { why: .Other, message: "plein" }))
+        let full = try safety.begin_in("m", "folder", false)
+        assert full.err().map({ move e => e.why }) == .Some(model.Why.Guard)
+    }
+}
+
+test "the transfer lock is released after each block and reports a long wait" {
+    provide { Disk.Memory, model.Now.Memory } {
+        let safety = RecoverySafety.new(Repo.open())
+        defer safety.release()
+        let failed_block = try locked_boom(safety)
+        assert failed_block.is_err()
+        assert safety.with_transfer_lock<u64>({ => 1 })? == 1
+        assert safety.with_transfer_lock_watched<u64>(100, { => assert false }, { => 2 })? == 2
+    }
+}

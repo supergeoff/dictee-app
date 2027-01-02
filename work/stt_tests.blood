@@ -1,0 +1,230 @@
+namespace work
+
+priv fn stt_task(id: Option<str>) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "local", recording_name: "synthetic", mp3_name: "audio.mp3", vtt_name: "audio.vtt",
+        folder_uri: "folder", mp3_sha256: "hash", server_address: "https://example.invalid/v1",
+        encrypted_key_ref: "key-1", language: "fr", model: "dictee-diarize", phase: .Pending, server_id: id.clone(),
+    }
+}
+
+priv fn reply(code: i32, body: str) needs { net.HttpFake } {
+    net.HttpFake.answer(net.Response { code, headers: [], body: std.bytes.of_str(body) })
+}
+
+priv fn json(status: str, extra: str) -> str { "{\"id\":\"job-1\",\"status\":\"$status\"$extra}" }
+
+priv fn seed_phone() needs { model.FolderFake, model.Keys } fails { model.Failed } {
+    model.FolderFake.put("folder", "audio.mp3", [1, 2, 0, 255, 42])
+    let _ = model.Keys.save(.Transcription, "synthetic-secret")?
+}
+
+priv fn why_of<T: ?Discard>(result: Result<T, model.Failed>) -> model.Why {
+    match result {
+        .Ok(_) => .Other
+        .Err(e) => e.why
+    }
+}
+
+priv fn stt_text_of(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push(if b < 128 { std.bytes.to_str([b]) ?? "?" } else { "?" }) }
+    out
+}
+
+test "submit sends the frozen fields and the file in order" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory } {
+        provide { net.Http.Memory } {
+            provide { Stt.Live(7_200_000) } {
+                seed_phone()?
+                reply(200, json("queued", ",\"progress\":0.25"))
+                let t = stt_task(.None)
+                t.glossary = " NeMo \nTerme (souvent entendu : a, b)"
+                t.mp3_name = "au\"di\ro\n.mp3"
+                model.FolderFake.put("folder", t.mp3_name, [1, 2, 0, 255, 42])
+                let result = Stt.submit(t)?
+                let .Accepted { task: server } = result else {
+                    assert false
+                    return
+                }
+                assert server.id == "job-1" && server.progress == .Some(0.25) && server.status == .Queued
+                let seen = net.HttpFake.seen()
+                let request = seen[0].request.clone()
+                assert request.method == "POST" && request.url == "https://example.invalid/v1/audio/transcriptions"
+                assert request.headers == [
+                    net.Header { name: "Authorization", value: "Bearer synthetic-secret" },
+                    net.Header { name: "Content-Type", value: "multipart/form-data; boundary=dictee-00000000-0000-4000-8000-000000000001" },
+                ]
+                assert request.connect_ms == 30_000 && request.idle_ms == 7_200_000 && request.total_ms == .Some(7_200_000)
+                assert seen[0].chunked
+                let b = "--dictee-00000000-0000-4000-8000-000000000001"
+                let field = "\r\nContent-Disposition: form-data; name="
+                let body = seen[0].body.clone()
+                assert stt_text_of(body.view_of()).contains("name=\"prompt\"\r\n\r\n${t.glossary}\r\n$b$field\"file\"; filename=\"au_di_o_.mp3\"")
+                assert stt_text_of(body.view_of()).starts_with("$b$field\"model\"\r\n\r\ndictee-diarize\r\n$b$field\"response_format\"\r\n\r\nvtt\r\n$b$field\"background\"\r\n\r\ntrue\r\n$b$field\"language\"\r\n\r\nfr\r\n$b$field\"prompt\"")
+                assert stt_text_of(body.view_of()).ends_with("audio/mpeg\r\n\r\n${stt_text_of([1, 2, 0, 255, 42])}\r\n$b--\r\n")
+                assert model.LogFake.lines() == ["STT au\"di\ro\n : MP3 envoyé, réponse 200 en 0 s"]
+                reply(200, json("queued", ""))
+                let plain = stt_task(.None)
+                plain.language = model.TranscriptionSettings {}.language
+                let _ = Stt.submit(plain)?
+                assert !stt_text_of(net.HttpFake.seen()[1].body.view_of()).contains("name=\"prompt\"")
+                assert stt_text_of(net.HttpFake.seen()[1].body.view_of()).contains("name=\"language\"\r\n\r\nauto\r\n")
+            }
+        }
+    }
+}
+
+test "a direct VTT keeps every byte, after a BOM and any end of line" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory } {
+        provide { net.Http.Memory } {
+            provide { Stt.Live(3000) } {
+                seed_phone()?
+                for text in ["WEBVTT\r\n\r\né\r\n", "\u{FEFF}WEBVTT\n\n", "\u{FEFF}WEBVTT", "\u{FEFF}WEBVTT header\r", "WEBVTT\tm\r"] {
+                    reply(200, text)
+                    let .DirectVtt { bytes } = Stt.submit(stt_task(.None))? else {
+                        assert false
+                        return
+                    }
+                    assert bytes == std.bytes.of_str(text)
+                }
+                for text in ["\u{FEFF}\u{FEFF}WEBVTT\r", "WEBVTTx\r", "xWEBVTT\r", "{\"id\":\"job-1\"}"] {
+                    reply(200, text)
+                    assert why_of(try { Stt.submit(stt_task(.None))? }) == .Protocol
+                }
+                net.HttpFake.answer(net.Response { code: 200, headers: [], body: [0xC3] })
+                assert why_of(try { Stt.submit(stt_task(.None))? }) == .Protocol
+            }
+        }
+    }
+}
+
+test "get and cancel use the task id, and the test asks for the models" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory } {
+        provide { net.Http.Memory } {
+            provide { Stt.Live(3000) } {
+                seed_phone()?
+                for status in ["queued", "in_progress", "completed", "failed", "cancelled"] {
+                    reply(200, json(status, if status == "completed" { ",\"output\":\"WEBVTT\\n\\n\"" } else { ",\"progress\":null" }))
+                    let server = Stt.get(stt_task(.Some("job-1")))?
+                    assert std.json.encode(server.status) == "\"$status\"" && server.progress is .None
+                    assert server.output == (if status == "completed" { .Some(std.bytes.of_str("WEBVTT\n\n")) } else { .None })
+                }
+                reply(200, json("cancelled", ""))
+                let _ = Stt.cancel(stt_task(.Some("job-1")))?
+                reply(200, "{}")
+                Stt.r#test(model.TranscriptionSettings { base_url: "https://example.invalid/v1", credential_ref: .Some("key-1") })?
+                let seen = net.HttpFake.seen()
+                assert seen[0].request.url.ends_with("/audio/transcriptions/job-1?response_format=vtt")
+                assert seen[0].request.method == "GET" && seen[0].request.headers.len() == 1
+                assert seen[5].request.method == "POST" && seen[5].request.url.ends_with("/job-1/cancel")
+                assert seen[5].body.len() == 0 && seen[5].request.headers.len() == 1
+                assert seen[6].request.method == "GET" && seen[6].request.url == "https://example.invalid/v1/models"
+                reply(200, "{\"id\":\"other\",\"status\":\"queued\"}")
+                assert why_of(try { Stt.get(stt_task(.Some("job-1")))? }) == .Protocol
+                reply(200, "{\"id\":\"other\",\"status\":\"queued\"}")
+                assert why_of(try { Stt.cancel(stt_task(.Some("job-1")))? }) == .Protocol
+            }
+        }
+    }
+}
+
+test "an answer after a byte order mark is read, so that a sent MP3 is not lost" {
+    let task = parse_task(std.bytes.of_str("\u{FEFF}${json("queued", "")}").view_of())?
+    assert task.id == "job-1" && task.status == .Queued
+}
+
+test "ids, statuses, progress and output are checked" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory } {
+        provide { net.Http.Memory } {
+            provide { Stt.Live(3000) } {
+                seed_phone()?
+                for id in [Option<str>.None, .Some(""), .Some("a/b"), .Some("é")] {
+                    assert why_of(try { Stt.get(stt_task(id))? }) == .Protocol
+                }
+                assert net.HttpFake.seen().len() == 0
+                for body in [
+                    json("in_progress", ",\"progress\":-0.1"), json("in_progress", ",\"progress\":1.01"),
+                    json("in_progress", ",\"progress\":\"0.2\""), json("in_progress", ",\"progress\":1e999"),
+                    json("completed", ""), json("completed", ",\"output\":\"nope\""), json("done", ""),
+                    json("queued", ",\"output\":3"), "{\"id\":\"a b\",\"status\":\"queued\"}", "{\"status\":\"queued\"}", "[]",
+                ] {
+                    reply(200, body)
+                    assert why_of(try { Stt.get(stt_task(.Some("job-1")))? }) == .Protocol
+                }
+                for (body, value) in [(json("in_progress", ",\"progress\":0"), 0.0f64), (json("in_progress", ",\"progress\":1"), 1.0)] {
+                    reply(200, body)
+                    assert Stt.get(stt_task(.Some("job-1")))?.progress == .Some(value)
+                }
+            }
+        }
+    }
+}
+
+test "the journal gets a percentage only when it changes" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory } {
+        provide { net.Http.Memory } {
+            provide { Stt.Live(3000) } {
+                seed_phone()?
+                for p in ["0.251", "0.259", "null", "0.26", "0.26"] {
+                    reply(200, json("in_progress", ",\"progress\":$p"))
+                    let _ = Stt.get(stt_task(.Some("job-1")))?
+                }
+                assert model.LogFake.lines() == ["STT audio : serveur 25 %", "STT audio : serveur 26 %"]
+            }
+        }
+    }
+}
+
+test "a bad address or key never reaches the network" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory } {
+        provide { net.Http.Memory } {
+            provide { Stt.Live(3000) } {
+                seed_phone()?
+                let broken = model.Keys.save(.Transcription, "a\nb")?
+                let empty = model.Keys.save(.Transcription, "  ")?
+                for address in ["/v1", "https://example.invalid", "ftp://x/v1", "https://a..b/v1", "https://x:/v1", "https://u@x/v1", "https://x/v1?q"] {
+                    let t = stt_task(.None)
+                    t.server_address = address.clone()
+                    assert why_of(try { Stt.submit(t)? }) == .Protocol
+                }
+                for key_ref in ["", "missing", broken.clone(), empty.clone()] {
+                    let t = stt_task(.None)
+                    t.encrypted_key_ref = key_ref.clone()
+                    let result = try { Stt.submit(t)? }
+                    assert result is .Err(e) && e.why == .Key && e.message == "Clé de transcription inaccessible. Vérifie les réglages."
+                }
+                assert net.HttpFake.seen().len() == 0
+            }
+        }
+    }
+}
+
+test "errors are classed, never retried and carry no provider text" {
+    provide { std.sys.MemFs, model.Folder.Memory, model.Keys.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory } {
+        provide { net.Http.Memory } {
+            provide { Stt.Live(3000) } {
+                seed_phone()?
+                for code in [302i32, 400, 401, 404, 429, 500] {
+                    reply(code, "synthetic-secret")
+                    let result = try { Stt.submit(stt_task(.None))? }
+                    assert result is .Err(e) && e.why == .Http { code }
+                        && e.message == "Le service de transcription a répondu avec une erreur HTTP $code."
+                        && e.detail == ""
+                }
+                net.HttpFake.answer(net.Response { code: 200, headers: [net.Header { name: "content-length", value: "9" }], body: std.bytes.of_str("{}") })
+                assert why_of(try { Stt.get(stt_task(.Some("job-1")))? }) == .Protocol
+                for trouble in [net.Trouble.NotSent { detail: "synthetic-secret" }, .NoResponse { detail: "x" }] {
+                    net.HttpFake.refuse(trouble)
+                    let result = try { Stt.submit(stt_task(.None))? }
+                    assert result is .Err(e) && e.why == .Network && e.detail == ""
+                        && e.message == "La connexion au service de transcription a échoué ou a expiré."
+                }
+                net.HttpFake.refuse(.Cancelled)
+                assert why_of(try { Stt.submit(stt_task(.None))? }) == .Cancelled
+                assert net.HttpFake.seen().len() == 10
+                assert model.LogFake.lines().len() == 0
+            }
+        }
+    }
+}

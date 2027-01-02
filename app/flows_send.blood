@@ -1,0 +1,194 @@
+/// The sending to Drive: the request, the consent of Google and the send itself.
+namespace app
+
+priv const NOTHING_TO_SEND: str = "Aucun fichier à envoyer. Maintiens le bouton pour choisir les formats."
+priv const DELETING: str = "Suppression en cours, envoi annulé."
+priv const NO_ACCOUNT: str = "Adresse du compte Google indisponible, envoi annulé."
+
+/// Opens a request. With the formats of the settings it is confirmed at once.
+pub fn send(core: app.Core, names: Option<Vec<str>>, customize: bool) -> Option<app.FlowJob>
+needs { app.BoxHost, model.Log, model.Bell, model.Now } {
+    if core.repo.problem() is .Some(_) { return .None }
+    let local = core.repo.get()
+    if !local.drive_enabled || core.live.with({ mut v => v.live.sending }) { return .None }
+    if names is .Some(n) && n.is_empty() { return .None }
+    let request = core.live.with({ mut v =>
+        if v.send_open is .Some(open) { return open.clone() }
+        let made = model.DriveSendRequest { names: names.clone(), formats: local.drive_send_formats.clone(), customize_formats: customize }
+        v.send_open = .Some(made.clone())
+        made
+    })
+    if customize {
+        core.live.update({ mut v => v.live.drive_send_request = .Some(request.clone()) })
+        return .None
+    }
+    let now = current_model(core)
+    let targets = records.dialog_summary(now.recordings.view_of(), now.drive, local, now.document_hashes, request,
+        request.formats.view_of()).sendable
+    if targets.is_empty() {
+        core.live.with({ mut v => v.send_open = .None })
+        say(core, NOTHING_TO_SEND)
+        return .None
+    }
+    confirm_send(core, request.formats.clone(), [r.name.clone() for r in targets])
+}
+
+/// "Annuler".
+pub fn cancel_send(core: app.Core) needs { model.Bell } {
+    core.live.update({ mut v =>
+        v.send_open = .None
+        v.live.drive_send_request = .None
+    })
+}
+
+/// "Envoyer". The open request is taken with these formats.
+pub fn confirm_send(core: app.Core, formats: Vec<model.FileKind>, displayed: Vec<str>) -> Option<app.FlowJob>
+needs { model.Bell } {
+    let .Some(open) = core.live.with({ mut v => v.send_open.clone() }) else { return .None }
+    let .Some(admission) = core.deletion_guard.admit_send(displayed.view_of()) else {
+        // Without a dialog to keep it, the request is dropped: the next press makes its own.
+        core.live.with({ mut v => if v.live.drive_send_request is .None { v.send_open = .None } })
+        say(core, DELETING)
+        return .None
+    }
+    // The names are protected through `send_names` from here on.
+    defer core.deletion_guard.close(admission)
+    if formats.is_empty() { return .None }
+    let request = open.clone()
+    request.formats = formats.clone()
+    if request.names is .Some(_) { core.live.with({ mut v => v.send_confirmations += 1 }) }
+    begin_send(core, request, displayed)
+}
+
+priv fn begin_send(core: app.Core, request: model.DriveSendRequest, displayed: Vec<str>) -> Option<app.FlowJob>
+needs { model.Bell } {
+    let folder = core.repo.get().phone_tree_uri
+    core.live.update({ mut v =>
+        v.send_open = .None
+        v.live.drive_send_request = .None
+        v.live.sending = true
+        v.live.send_names = displayed.clone()
+        v.works += 1
+    })
+    .Some(.SendNow { request: request.clone(), folder, displayed: displayed.clone() })
+}
+
+/// After the consent: the same names and formats, without a dialog.
+pub fn resume_send(core: app.Core, request: model.DriveSendRequest, displayed: Vec<str>) -> Option<app.FlowJob>
+needs { model.Bell } {
+    if !core.repo.get().drive_enabled { return .None }
+    if core.live.with({ mut v => v.live.sending || v.send_open is .Some(_) }) { return .None }
+    let .Some(admission) = core.deletion_guard.admit_send(displayed.view_of()) else {
+        say(core, DELETING)
+        return .None
+    }
+    defer core.deletion_guard.close(admission)
+    begin_send(core, request.clone(), displayed)
+}
+
+pub fn send_now(core: app.Core, request: model.DriveSendRequest, folder: Option<str>, displayed: Vec<str>)
+needs { FlowMachine } fails { model.Failed } {
+    defer core.live.update({ mut v =>
+        v.works -= 1
+        v.live.sending = false
+        v.live.send = .None
+        v.live.send_name = .None
+        v.live.send_names = []
+    })
+    if !authorize_or_ask(core, .Send { request: request.clone(), displayed: displayed.clone() })? { return }
+    core.safety.with_transfer_lock({ => send_locked(core, request, folder, displayed)? })?
+}
+
+priv fn send_locked(core: app.Core, request: model.DriveSendRequest, folder: Option<str>, displayed: Vec<str>)
+needs { FlowMachine } fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    let captured = core.repo.get()
+    if captured.phone_tree_uri != folder { return }
+    let .Some(uri) = captured.phone_tree_uri else { return }
+    let .Some(account) = captured.drive_account else { return say(core, NO_ACCOUNT) }
+    if model.is_blank(account) { return say(core, NO_ACCOUNT) }
+    read_phone(core)?
+    if !core.live.with({ mut v => v.phone.ok }) { return say(core, PHONE_FOLDER_LOST) }
+    let now = core_model(core, captured, core.live.with({ mut v => v.phone.clone() }))
+    let safe = records.confirmed_sendable(now.recordings.view_of(), now.drive, captured, now.document_hashes, request,
+        request.formats.view_of(), displayed.view_of())
+    if safe.is_empty() { return }
+    start_work(core)
+    let context = drive.SendContext {
+        captured: captured.clone(), account: account.clone(), phone_folder: uri.clone(), recordings: move safe,
+        request: request.clone(), cache_dir: app.Phone.cache_dir(),
+    }
+    let shown = core.live.lock()
+    defer std.sync.Shared.release_mutex(move shown)
+    let stopped: Option<str> = .None
+    provide { app.AccountTokens(.Some(account.clone())), net.Http.Logged } {
+        stopped = drive.send_recordings(core.repo, context, { name, progress => publish_send(shown, name, progress) })?
+    }
+    if stopped is .Some(reason) { say(core, reason) }
+    read_drive(core)?
+}
+
+/// Published only when the name or the label changes.
+fn publish_send(cell: std.sync.Shared<std.sync.Mutex<app.Volatile>>, name: str, progress: model.Progress)
+needs { model.Bell } {
+    let changed = std.sync.Shared.with_mutex(cell, { mut v =>
+        if v.live.send_name is .Some(n) && n == name && v.live.send is .Some(p) && p.label() == progress.label() { return false }
+        v.live.send = .Some(progress)
+        v.live.send_name = .Some(name.clone())
+        true
+    })
+    if changed { model.Bell.ring() }
+}
+
+/// True when Drive is granted. Else the consent is asked and `resume` waits for its answer.
+pub fn authorize_or_ask(core: app.Core, move resume: app.GoogleResume) -> bool
+needs { app.Google, model.Log, model.Bell } fails { model.Failed } {
+    // Noted before the question, whose answer may come at once; what waited before it comes back without one.
+    let former = core.live.with({ mut v => std.mem.replace(mut v.after_google, .Some(resume.clone())) })
+    let granted = try {
+        app.Google.authorize_or_ask()?
+    } catch {
+        e => {
+            if e.why == .Cancelled {
+                unasked(core, resume, former)
+                fail e.clone()
+            }
+            model.Log.error(.Drive, "accord Google : ${e.message}")
+            // Only a timeout keeps its own words.
+            say(core, if e.message == droid.SILENT { e.message.clone() } else { drive.RENEW_MESSAGE.clone() })
+            unasked(core, resume, former)
+            return false
+        }
+    }
+    if granted { unasked(core, resume, former) }
+    granted
+}
+
+/// Google asked nothing for `mine`: the action that waited for a consent still does.
+priv fn unasked(core: app.Core, mine: app.GoogleResume, former: Option<app.GoogleResume>) {
+    core.live.with({ mut v => if v.after_google is .Some(now) && now == mine { v.after_google = former.clone() } })
+}
+
+/// The answer of the consent screen.
+pub fn on_google_result(core: app.Core, granted: bool) -> Option<app.FlowJob> needs { model.Bell } {
+    let resume = core.live.with({ mut v => std.mem.replace(mut v.after_google, .None) })
+    if !granted {
+        say(core, "Autorisation Google non accordée")
+        return .None
+    }
+    let .Some(resume) = resume else { return .None }
+    match resume {
+        .Send { request, displayed } => resume_send(core, request.clone(), displayed.clone())
+        .EnableDrive => .Some(.Settings { ask: .SetDriveEnabled { on: true } })
+        .Folders { action } => .Some(.Folders { action: action.clone() })
+    }
+}
+
+/// The answer of the folder picker of Google.
+pub fn on_picker_result(core: app.Core, id: Option<str>) -> Option<app.FlowJob> needs { model.Bell } {
+    let .Some(picked) = id else {
+        say(core, "Aucun dossier choisi")
+        return .None
+    }
+    .Some(.Folders { action: .Picked { id: picked.clone() } })
+}

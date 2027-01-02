@@ -1,0 +1,42 @@
+namespace model
+
+test "every name shown or written is spelled here" {
+    let durations: Vec<SegmentDuration> = [.Minutes30, .Heure1, .Heures2, .Heures3]
+    assert [d.label() for d in durations] == ["30 minutes", "1 heure", "2 heures", "3 heures"]
+    let kinds: Vec<ProgressKind> = [.Recovery, .Send, .Transcription, .Synthesis]
+    assert [k.label() for k in kinds] == ["Récupération", "Envoi", "Transcription", "Synthèse"]
+    let places: Vec<LocationFilter> = [.All, .Box, .Phone, .Drive]
+    assert [p.label() for p in places] == ["Tout", "Boîtier", "Téléphone", "Drive"]
+    let sources: Vec<Source> = [.App, .Ble, .Fs, .Stt, .Llm, .Drive]
+    assert [s.name() for s in sources] == ["APP", "BLE", "FS", "STT", "LLM", "DRIVE"]
+    let types: Vec<RecordType> = [.Note, .Call]
+    assert [t.label() for t in types] == ["Note", "Call"]
+    let files: Vec<FileKind> = [.Mp3, .Vtt, .Md]
+    assert [f.label() for f in files] == ["MP3", "VTT", "MD"]
+    assert [f.ext() for f in files] == ["mp3", "vtt", "md"]
+    assert [f.mime() for f in files] == ["audio/mpeg", "text/vtt", "text/markdown"]
+}
+
+test "the months and week days are the French ones of Android" {
+    let months: Vec<str> = []
+    let short: Vec<str> = []
+    for m in 1i32..13 {
+        let d = Date { year: 2026, month: m, day: 1 }
+        months.push(d.month_name())
+        short.push(d.short_month_name())
+    }
+    assert months == ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+    assert short == ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]
+    let days: Vec<str> = []
+    // 2026-06-01 is a Monday.
+    for n in 1i32..8 { days.push(Date { year: 2026, month: 6, day: n }.weekday_name()) }
+    assert days == ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+}
+
+test "a new state and a new setting have their defaults" {
+    let stt = TranscriptionSettings {}
+    assert stt.base_url == "/v1" && stt.language == "auto" && stt.model == "dictee-diarize"
+    assert stt.credential_ref.is_none() && stt.glossary == ""
+    let llm = SynthesisSettings {}
+    assert llm.base_url == "/v1" && llm.model == "" && llm.credential_ref.is_none()
+}

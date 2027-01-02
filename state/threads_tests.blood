@@ -1,0 +1,151 @@
+/// Exclusion proved with real threads.
+namespace state
+
+priv fn numbers(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+test "a load and the saves of one store exclude each other" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, Disk.Live("/data") } {
+        Disk.save(model.LocalState {})?
+        let failures = std.sync.Atomic.new(0u64)
+        // Many short saves: the collision is between the open and the rename of two of them.
+        std.tasks.par_for(numbers(4_000), { i =>
+            // Two saves at once would fight over state.json.tmp, a load would see half a file.
+            let done = try {
+                if i % 2 == 0 { Disk.save(model.LocalState { device_name: .Some("$i") })? } else { let _ = Disk.load()? }
+            }
+            if done.is_err() { let _ = failures.fetch_add(1, std.sync.Ordering.SeqCst) }
+        })
+        assert failures.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+test "concurrent updates are serialised and none is lost" {
+    provide { std.tasks.PoolTasks, Disk.Memory, model.Bell.Memory } {
+        let repo = Repo.open()
+        defer repo.release()
+        std.tasks.par_for(numbers(200), { i =>
+            let _ = repo.update({ mut s => with_error(mut s, "$i", .Send, "x") })
+        })
+        assert repo.get().errors.len() == 200
+        assert DiskFake.stored().errors.len() == 200
+        assert DiskFake.saves() == 200
+    }
+}
+
+test "only one holder of the transfer lock at a time" {
+    provide { std.tasks.PoolTasks, Disk.Memory } {
+        let safety = RecoverySafety.new(Repo.open())
+        defer safety.release()
+        let inside = std.sync.Atomic.new(0i64)
+        let overlaps = std.sync.Atomic.new(0u64)
+        std.tasks.par_for(numbers(40), { _ =>
+            let done = try {
+                safety.with_transfer_lock<()>({ =>
+                    if inside.fetch_add(1, std.sync.Ordering.SeqCst) != 0 {
+                        let _ = overlaps.fetch_add(1, std.sync.Ordering.SeqCst)
+                    }
+                    th_nap(1_000_000)
+                    let _ = inside.fetch_add(-1, std.sync.Ordering.SeqCst)
+                })?
+            }
+            if done.is_err() { let _ = overlaps.fetch_add(1, std.sync.Ordering.SeqCst) }
+        })
+        assert overlaps.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+test "a task cancelled while waiting for the transfer lock gives up" {
+    provide { std.tasks.PoolTasks, Disk.Memory } {
+        let safety = RecoverySafety.new(Repo.open())
+        defer safety.release()
+        let cancelled = std.sync.Atomic.new(0u64)
+        take_twice(safety, cancelled)?
+        assert cancelled.load(std.sync.Ordering.SeqCst) == 1
+        assert safety.with_transfer_lock<u64>({ => 1 })? == 1
+    }
+}
+
+// A sibling cancels the scope while this thread waits for the lock it already holds.
+priv fn take_twice(safety: RecoverySafety, cancelled: std.sync.Atomic<u64>) needs { std.tasks.Tasks } fails { model.Failed } {
+    safety.with_transfer_lock<()>({ =>
+        scope {
+            let token = std.tasks.scope_token()
+            let canceller = fork {
+                th_nap(100_000_000)
+                token.cancel()
+            }
+            let done = try { safety.with_transfer_lock<()>({ => })? }
+            if done is .Err(e) && e.why == .Cancelled { let _ = cancelled.fetch_add(1, std.sync.Ordering.SeqCst) }
+            std.tasks.Task.join_ok(move canceller)
+        }
+    })?
+}
+
+test "concurrent journal writes all land, one line each" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        // At noon, a long file of today with one expired line: the purge rewrites it while the others write.
+        model.NowFake.advance(12 * 3_600_000)
+        model.Log.add(.App, "first")
+        let found = std.sys.Fs.list("/j")?
+        let path = std.path.join("/j", found[0].name)
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        let first = text.clone()
+        for _ in 0..2_000 { text.push(first) }
+        text.push("00:00:00 APP expired\n")
+        std.sys.write_text(path, text)?
+        std.tasks.par_for(numbers(200), { i =>
+            if i == 0 { Journal.purge() } else { model.Log.add(.App, "$i") }
+        })
+        assert Journal.lines()?.len() == 2_200
+        assert Journal.revision() == 200
+    }
+}
+
+// A real wait: `fiber_sleep` returns at once in a native build.
+priv fn th_nap(ns: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.Duration { ns })
+}
+
+test "the transfer lock goes to the tasks in the order of their requests" {
+    provide { std.tasks.PoolTasks, Disk.Memory } {
+        let safety = RecoverySafety.new(Repo.open())
+        defer safety.release()
+        for _ in 0..50 {
+            let next = std.sync.Atomic.new(0u64)
+            let early = std.sync.Atomic.new(0u64)
+            // A linear handle travels to a `fork` in a channel.
+            let handles: std.sync.Channel<RecoverySafety> = std.sync.Channel.unbounded()
+            for _ in 0..4 {
+                match move handles.send(safety.share()) {
+                    .Ok(()) => ()
+                    .Err(refused) => match move refused { .Full { item } => item.release(), .Closed { item } => item.release() }
+                }
+            }
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i in 0..4 { tasks.push_linear(fork { in_line(handles, i, next, early) }) }
+                tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+            }
+            handles.close_drain({ move left => left.release() })
+            assert early.load(std.sync.Ordering.SeqCst) == 0
+            assert next.load(std.sync.Ordering.SeqCst) == 4
+        }
+    }
+}
+
+priv fn queued(safety: RecoverySafety) -> u64 { std.sync.Shared.with_mutex(safety.line, { mut l => l.waiting.len() }) }
+
+// The first one holds the lock until the three others wait, each asking after the one before.
+priv fn in_line(handles: std.sync.Channel<RecoverySafety>, i: u64, next: std.sync.Atomic<u64>, early: std.sync.Atomic<u64>)
+    needs { std.tasks.Tasks } {
+    let safety = try { handles.recv()? } catch { std.sync.ChannelClosed {} => return }
+    if i > 0 { while next.load(std.sync.Ordering.SeqCst) == 0 || queued(safety) != i - 1 { th_nap(200_000) } }
+    let done = try {
+        safety.with_transfer_lock<()>({ =>
+            if next.fetch_add(1, std.sync.Ordering.SeqCst) != i { let _ = early.fetch_add(1, std.sync.Ordering.SeqCst) }
+            if i == 0 { while queued(safety) != 3 { th_nap(200_000) } }
+        })?
+    }
+    if done.is_err() { let _ = early.fetch_add(1, std.sync.Ordering.SeqCst) }
+    safety.release()
+}

@@ -1,0 +1,122 @@
+/// What the small objects made by the app hear from Android. They only put an event in the channel of the engine.
+namespace host
+
+@export("Java_top_supergeoff_dictee_Gatt_onConnectionStateChange")
+pub fn gatt_connection(env: u64, this: u64, _gatt: u64, status: i32, state: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.gatt_connection_heard(droid.Obj.from_raw(this), status, state)
+            // The engine journals a cut that no job is waiting for.
+            app.post(engine, .Heard { id: droid.id_of(droid.Obj.from_raw(this), "Gatt"), what: .GattConnection { status, state } })
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Gatt_onMtuChanged")
+pub fn gatt_mtu(env: u64, this: u64, _gatt: u64, mtu: i32, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.gatt_mtu_heard(droid.Obj.from_raw(this), mtu, status)
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Gatt_onServicesDiscovered")
+pub fn gatt_services(env: u64, this: u64, _gatt: u64, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.gatt_services_heard(droid.Obj.from_raw(this), status)
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Gatt_onDescriptorWrite")
+pub fn gatt_described(env: u64, this: u64, _gatt: u64, _descriptor: u64, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.gatt_written_heard(droid.Obj.from_raw(this), status)
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Gatt_onCharacteristicWrite")
+pub fn gatt_written(env: u64, this: u64, _gatt: u64, _characteristic: u64, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.gatt_written_heard(droid.Obj.from_raw(this), status)
+        }
+    } }
+}
+
+/// Android 13 and later, the only versions that call it with the value.
+@export("Java_top_supergeoff_dictee_Gatt_onCharacteristicChanged__Landroid_bluetooth_BluetoothGatt_2Landroid_bluetooth_BluetoothGattCharacteristic_2_3B")
+pub fn gatt_changed(env: u64, this: u64, _gatt: u64, characteristic: u64, value: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.gatt_changed_heard(droid.Obj.from_raw(this), droid.Obj.from_raw(characteristic), droid.Obj.from_raw(value))
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_Scan_onScanResult")
+pub fn scan_result(env: u64, this: u64, _kind: i32, result: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.scan_heard(droid.Obj.from_raw(this), droid.Obj.from_raw(result))
+        }
+    } }
+}
+
+/// A failed search is not listened to.
+@export("Java_top_supergeoff_dictee_Scan_onScanFailed")
+pub fn scan_failed(_env: u64, _this: u64, _code: i32) {}
+
+/// Before Android 13.
+@export("Java_top_supergeoff_dictee_Gatt_onCharacteristicChanged__Landroid_bluetooth_BluetoothGatt_2Landroid_bluetooth_BluetoothGattCharacteristic_2")
+pub fn gatt_changed_before_33(env: u64, this: u64, _gatt: u64, characteristic: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.ble.gatt_changed_before_33_heard(droid.Obj.from_raw(this), droid.Obj.from_raw(characteristic))
+        }
+    } }
+}
+
+/// The listener of the TextView of the synthesis, on the main thread.
+@export("Java_top_supergeoff_dictee_Touch_onTouch")
+pub fn document_touched(env: u64, _this: u64, view: u64, event: u64) -> bool {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.document_touch(droid.Obj.from_raw(view), droid.Obj.from_raw(event))? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+/// The watcher of the native editor, on the main thread.
+@export("Java_top_supergeoff_dictee_Typing_afterTextChanged")
+pub fn typing_after(env: u64, _this: u64, text: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.field_typed(droid.Obj.from_raw(text))? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+/// The frame of the view takes nothing that another application drags.
+@export("Java_top_supergeoff_dictee_Around_dispatchDragEvent")
+pub fn drag_refused(_env: u64, _this: u64, _event: u64) -> bool { false }
+
+@export("Java_top_supergeoff_dictee_Typing_beforeTextChanged")
+pub fn typing_before(_env: u64, _this: u64, _text: u64, _start: i32, _count: i32, _after: i32) {}
+
+@export("Java_top_supergeoff_dictee_Typing_onTextChanged")
+pub fn typing_changed(_env: u64, _this: u64, _text: u64, _start: i32, _before: i32, _count: i32) {}

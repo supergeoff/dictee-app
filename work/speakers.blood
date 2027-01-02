@@ -1,0 +1,284 @@
+/// Speaker names: labels of the voice tags, rewriting of a VTT, and the name book.
+namespace work
+
+priv const MAX_CODE_POINTS: u64 = 40
+priv const ORIGINAL_PREFIX: str = "spk-"
+
+/// Start of the first cue of one speaker.
+@derive(std.Json, Eq)
+pub struct CueStart {
+    pub label: model.SpeakerLabel
+    pub start_ms: i64
+}
+
+/// `to` is the new shown name of the speaker `label`.
+@derive(std.Json, Eq)
+pub struct SpeakerRename {
+    pub label: model.SpeakerLabel
+    pub to: str
+}
+
+/// A line with its own ending, so that the rewritten file keeps its bytes.
+priv struct Line {
+    text: str
+    ending: str
+}
+
+/// `<v{classes}{blank}{name}>` at the start of a line; `len` is the size of the tag in bytes.
+priv struct Voice {
+    classes: str
+    blank: str
+    name: str
+    len: u64
+}
+
+priv fn is_blank_byte(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn voice_of(line: str) -> Option<Voice> {
+    if !line.starts_with("<v") { return .None }
+    let n = line.len()
+    let at: u64 = 2
+    if at < n && line.byte(at) == '.' {
+        while at < n && !is_blank_byte(line.byte(at)) && line.byte(at) != '>' { at += 1 }
+    }
+    let classes_end = at
+    while at < n && is_blank_byte(line.byte(at)) { at += 1 }
+    if at == classes_end { return .None }
+    let name_start = at
+    while at < n && line.byte(at) != '>' { at += 1 }
+    if at == n { return .None }
+    .Some(Voice {
+        classes: line[2..classes_end].clone(),
+        blank: line[classes_end..name_start].clone(),
+        name: line[name_start..at].clone(),
+        len: at + 1,
+    })
+}
+
+priv fn is_original(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alpha(b) || b >= '0' && b <= '9' || b == '_' || b == '-') { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn classes_of(classes: str) -> Vec<str> {
+    [c.clone() for c in classes.split(".") if !c.is_empty()]
+}
+
+priv fn original_class(classes: Vec<str>) -> Option<u64> {
+    for i in 0..classes.len() {
+        let c = classes[i]
+        if c.starts_with(ORIGINAL_PREFIX) && is_original(c[ORIGINAL_PREFIX.len()..c.len()]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn label_of(tag: Voice) -> Option<model.SpeakerLabel> {
+    let current = model.trim(tag.name)
+    if current.is_empty() { return .None }
+    let classes = classes_of(tag.classes)
+    let original: Option<str> = if original_class(classes) is .Some(i) {
+        .Some(classes[i][ORIGINAL_PREFIX.len()..classes[i].len()].clone())
+    } else if is_original(current) {
+        .Some(current.clone())
+    } else {
+        .None
+    }
+    .Some(model.SpeakerLabel { current, original })
+}
+
+priv fn split_lines(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != '\r' && b != '\n' {
+            at += 1
+            continue
+        }
+        let width: u64 = if b == '\r' && at + 1 < text.len() && text.byte(at + 1) == '\n' { 2 } else { 1 }
+        out.push(Line { text: text[start..at].clone(), ending: text[at..at + width].clone() })
+        at += width
+        start = at
+    }
+    if start < text.len() || out.is_empty() { out.push(Line { text: text[start..text.len()].clone(), ending: "" }) }
+    out
+}
+
+priv fn read_lines(vtt: [u8]) -> Vec<Line> fails { model.Failed } {
+    let text = std.text.from_utf8_slice(vtt) catch {
+        _ => fail model.Failed { why: .Vtt, message: "Le fichier n'est pas de l'UTF-8 valide." }
+    }
+    split_lines(text)
+}
+
+/// Index of the first payload line of each cue: neither the header nor NOTE, STYLE or REGION.
+priv fn voice_line_indexes(lines: Vec<Line>) -> Vec<u64> {
+    let indexes: Vec<u64> = []
+    let start: u64 = 1
+    while start < lines.len() {
+        if lines[start].text.is_empty() {
+            start += 1
+            continue
+        }
+        let end = start
+        while end < lines.len() && !lines[end].text.is_empty() { end += 1 }
+        if !is_comment_block(lines[start].text) {
+            for timing in start..end {
+                if !lines[timing].text.contains("-->") { continue }
+                if timing - start <= 1 && timing + 1 < end { indexes.push(timing + 1) }
+                break
+            }
+        }
+        start = end
+    }
+    indexes
+}
+
+/// A label as one text: a name holds no line break.
+priv fn key_of(label: model.SpeakerLabel) -> str {
+    if label.original is .Some(o) { "${label.current}\n$o" } else { label.current }
+}
+
+/// Distinct speakers of the voice tags that open a cue, in order of appearance.
+pub fn speaker_labels(vtt: [u8]) -> Vec<model.SpeakerLabel> fails { model.Failed } {
+    let lines = read_lines(vtt)?
+    let out: Vec<model.SpeakerLabel> = []
+    let seen: Set<str> = Set.new()
+    for index in voice_line_indexes(lines) {
+        let .Some(tag) = voice_of(lines[index].text) else { continue }
+        let .Some(label) = label_of(tag) else { continue }
+        if seen.insert(key_of(label)) { out.push(label) }
+    }
+    out
+}
+
+/// A speaker whose first readable timing line never comes has no entry.
+pub fn speaker_first_cue_starts(vtt: [u8]) -> Vec<CueStart> fails { model.Failed } {
+    let lines = read_lines(vtt)?
+    let out: Vec<CueStart> = []
+    let seen: Set<str> = Set.new()
+    for index in voice_line_indexes(lines) {
+        let .Some(tag) = voice_of(lines[index].text) else { continue }
+        let .Some(label) = label_of(tag) else { continue }
+        if seen.contains(key_of(label)) { continue }
+        if vtt_start_ms(lines[index - 1].text)? is .Some(start_ms) {
+            let _ = seen.insert(key_of(label))
+            out.push(CueStart { label, start_ms })
+        }
+    }
+    out
+}
+
+/// The trimmed name, or `.None` when it cannot go into a voice tag.
+pub fn validate_speaker_name(name: str) -> Option<str> {
+    let trimmed = model.trim(name)
+    if trimmed.is_empty() || std.text.char_count(trimmed) > MAX_CODE_POINTS { return .None }
+    for bad in ["<", ">", "&", "\n", "\r"] {
+        if trimmed.contains(bad) { return .None }
+    }
+    .Some(trimmed)
+}
+
+priv fn renamed_tag(tag: Voice, label: model.SpeakerLabel, to: str) -> str {
+    let classes = classes_of(tag.classes)
+    let at = original_class(classes)
+    let back = if label.original is .Some(o) { o == to } else { false }
+    let text = tag.classes.clone()
+    if at is .Some(i) {
+        if back {
+            text = ""
+            for k in 0..classes.len() {
+                if k != i { text.push(".${classes[k]}") }
+            }
+        }
+    } else if label.original is .Some(o) && !back {
+        text = ""
+        for c in classes { text.push(".$c") }
+        text.push(".$ORIGINAL_PREFIX$o")
+    }
+    "<v$text${tag.blank}$to>"
+}
+
+/// The last pair wins.
+priv fn target_of(renames: [SpeakerRename], label: model.SpeakerLabel) -> Option<str> {
+    let out: Option<str> = .None
+    for r in renames {
+        if r.label == label { out = .Some(r.to.clone()) }
+    }
+    out
+}
+
+/// Rewrites the voice tags in one pass, keeps every other byte and reads the result back.
+pub fn rename_speakers_in_vtt(vtt: [u8], renames: [SpeakerRename]) -> Vec<u8> fails { model.Failed } {
+    let lines = read_lines(vtt)?
+    let voiced = voice_line_indexes(lines)
+    let out = std.bytes.Bytes.new()
+    let next: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].text.clone()
+        if next < voiced.len() && voiced[next] == i {
+            next += 1
+            if voice_of(line) is .Some(tag) && label_of(tag) is .Some(label) && target_of(renames, label) is .Some(to) {
+                line = "${renamed_tag(tag, label, to)}${line[tag.len..line.len()]}"
+            }
+        }
+        out.push_str(line)
+        out.push_str(lines[i].ending)
+    }
+    let result = std.bytes.Bytes.into_vec(move out)
+    let _ = parse_vtt(result)?
+    result
+}
+
+/// Puts the name first and drops its equivalents.
+pub fn use_speaker_name(book: [model.SpeakerName], name: str, now: i64) -> Vec<model.SpeakerName> {
+    let out: Vec<model.SpeakerName> = [model.SpeakerName { name: name.clone(), last_used_at: now }]
+    let key = fold(name)
+    for n in book {
+        if fold(n.name) != key { out.push(n.clone()) }
+    }
+    out
+}
+
+/// The names that contain the query, the last used first.
+pub fn speaker_book_suggestions(book: [model.SpeakerName], query: str) -> Vec<model.SpeakerName> {
+    let needle = fold(model.trim(query))
+    let out: Vec<model.SpeakerName> = [n.clone() for n in book if fold(n.name).contains(needle)]
+    out.sort_by { a, b => b.last_used_at.cmp(a.last_used_at) }
+    out
+}
+
+/// `old` becomes `new` at its place; the names already equal to `new` merge into it.
+pub fn rename_speaker_name(book: [model.SpeakerName], old: str, new: str) -> Vec<model.SpeakerName> {
+    let old_key = fold(old)
+    let new_key = fold(new)
+    let source: Option<u64> = .None
+    let merged = std.i64.MIN
+    for i in 0..book.len {
+        let key = fold(book[i].name)
+        if source.is_none() && key == old_key { source = .Some(i) }
+        if key == new_key { merged = std.num.max(merged, book[i].last_used_at) }
+    }
+    let out: Vec<model.SpeakerName> = []
+    let .Some(at) = source else {
+        for n in book { out.push(n.clone()) }
+        return out
+    }
+    for i in 0..book.len {
+        if i == at {
+            out.push(model.SpeakerName { name: new.clone(), last_used_at: std.num.max(book[i].last_used_at, merged) })
+        } else if fold(book[i].name) != new_key {
+            out.push(book[i].clone())
+        }
+    }
+    out
+}
+
+pub fn remove_speaker_name(book: [model.SpeakerName], name: str) -> Vec<model.SpeakerName> {
+    let key = fold(name)
+    [n.clone() for n in book if fold(n.name) != key]
+}

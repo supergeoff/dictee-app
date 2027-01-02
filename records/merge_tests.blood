@@ -1,0 +1,186 @@
+namespace records
+
+priv const MG_N: str = "20261030160502"
+
+priv fn mg_listing(names: [str], size: i64) -> model.DriveListing {
+    let files: Map<str, i64> = Map.new()
+    for n in names { files.insert(n.clone(), size) }
+    model.DriveListing { files }
+}
+
+priv fn mg_files(names: [str]) -> Vec<model.PhoneFile> {
+    [model.PhoneFile { file_name: n.clone(), size: 100 } for n in names]
+}
+
+priv fn mg_merge(
+    box: [model.Entry],
+    phone: [str],
+    drive: Option<model.DriveListing>,
+    errors: Map<str, model.StepErrors>,
+    busy: model.Busy,
+) -> Vec<model.Recording> {
+    merge_recordings(box, mg_files(phone), drive, errors, busy, { _, _ => () })
+}
+
+priv fn mg_box(names: [str]) -> Vec<model.Entry> { [model.Entry { name: n.clone(), size: 100, flag: 1 } for n in names] }
+
+priv fn mg_names(list: [model.Recording]) -> Vec<str> { [r.name.clone() for r in list] }
+
+priv fn mg_errors(name: str, move e: model.StepErrors) -> Map<str, model.StepErrors> {
+    let out: Map<str, model.StepErrors> = Map.new()
+    out.insert(name.clone(), move e)
+    out
+}
+
+priv fn mg_one(phone: [str], drive: Option<model.DriveListing>, errors: Map<str, model.StepErrors>, busy: model.Busy) -> model.DisplayState {
+    let box: [model.Entry; 1] = [model.Entry { name: MG_N.clone(), size: 9_880_000, flag: 0 }]
+    mg_merge(box, phone, drive, errors, busy)[0].state.clone()
+}
+
+test "remote documents alone are grouped by timestamp" {
+    let drive = mg_listing(["Call-$MG_N.vtt", "Note-$MG_N.md"], 4)
+    let list = mg_merge([], [], .Some(drive), Map.new(), model.Busy {})
+    assert list.len() == 1
+    assert list[0].name == MG_N && list[0].r#type == .Call && list[0].size == 0
+    assert mg_merge([], [], .Some(mg_listing([], 0)), Map.new(), model.Busy {}).is_empty()
+}
+
+test "the first true rule gives the state" {
+    let mp3 = "Call-$MG_N.mp3"
+    let coupure = mg_errors(MG_N, model.StepErrors { recover: .Some("coupure") })
+    assert mg_one([mp3.clone()], .None, coupure, model.Busy {}) == .Error { message: "coupure" }
+    let recovering = model.Busy { recovering: .Some(MG_N.clone()), recovering_percent: 40 }
+    assert mg_one([], .None, Map.new(), recovering) == .Recovering { percent: 40 }
+    let sending = model.Busy { sending: .Some(MG_N.clone()) }
+    assert mg_one([mp3.clone()], .Some(mg_listing([], 0)), Map.new(), sending) == .Sending
+    assert mg_one([mp3.clone()], .Some(mg_listing([mp3.clone()], 1)), Map.new(), model.Busy {}) == .OnDrive
+    assert mg_one([mp3.clone()], .Some(mg_listing(["$MG_N.mp3"], 1)), Map.new(), model.Busy {}) == .OnDrive
+    assert mg_one([mp3.clone(), "Call-$MG_N.vtt"], .Some(mg_listing([mp3.clone()], 1)), Map.new(), model.Busy {}) == .Recovered
+    assert mg_one([mp3.clone(), "Call-$MG_N.vtt", "Call-$MG_N.md"], .None, Map.new(), model.Busy {}) == .Ready
+    assert mg_one([mp3.clone()], .None, Map.new(), model.Busy {}) == .Recovered
+    assert mg_one([], .None, Map.new(), model.Busy {}) == .OnBox
+    let both = mg_errors(MG_N, model.StepErrors { send: .Some("envoi"), recover: .Some("coupure") })
+    assert mg_one([mp3.clone()], .None, both, model.Busy {}) == .Error { message: "coupure" }
+    let late = mg_errors(MG_N, model.StepErrors { transcribe: .Some("stt"), send: .Some("envoi") })
+    assert mg_one([mp3.clone()], .None, late, model.Busy {}) == .Error { message: "envoi" }
+    let pct = model.Busy { transcribing: .Some(MG_N.clone()), transcribing_percent: .Some(40) }
+    assert mg_one([mp3.clone()], .None, Map.new(), pct) == .Transcribing { percent: .Some(40) }
+    let unknown = model.Busy { transcribing: .Some(MG_N.clone()) }
+    assert mg_one([mp3.clone()], .None, Map.new(), unknown) == .Transcribing { percent: .None }
+}
+
+test "three sources join without duplicates, newest first" {
+    let box: [model.Entry; 2] = [
+        model.Entry { name: "20261031101200", size: 5_767_168, flag: 0 },
+        model.Entry { name: "20261030084701", size: 20_482, flag: 1 },
+    ]
+    let drive = mg_listing(["20261028190702.mp3", "Call-20261027080000.vtt"], 174_274)
+    let phone = ["Note-20261030084701.mp3", "Call-20261029081500.mp3", "Call-20261029081500 (1).mp3"]
+    let list = mg_merge(box, phone, .Some(drive), Map.new(), model.Busy {})
+    assert mg_names(list) == ["20261031101200", "20261030084701", "20261029081500", "20261028190702", "20261027080000"]
+    let types: Vec<model.RecordType> = [r.r#type for r in list]
+    assert types == [.Call, .Note, .Call, .Note, .Call]
+    let on_box: Vec<bool> = [r.on_box for r in list]
+    assert on_box == [true, true, false, false, false]
+    assert list[3].size == 174_274
+}
+
+test "duplicates: last box entry, first phone file, prefixed Drive MP3" {
+    let box: [model.Entry; 2] = [
+        model.Entry { name: MG_N.clone(), size: 1, flag: 1 },
+        model.Entry { name: MG_N.clone(), size: 2, flag: 0 },
+    ]
+    let list = mg_merge(box, [], .None, Map.new(), model.Busy {})
+    assert list.len() == 1 && list[0].size == 2 && list[0].r#type == .Call
+    let phone = ["Call-$MG_N.vtt", "Note-$MG_N.mp3", "Call-$MG_N.mp3"]
+    let r = mg_merge([], phone, .None, Map.new(), model.Busy {})[0].clone()
+    assert r.r#type == .Call
+    assert r.phone_files.mp3 == .Some(model.PhoneFile { file_name: "Note-$MG_N.mp3", size: 100 })
+    let files: Map<str, i64> = Map.new()
+    files.insert("Note-$MG_N.mp3", 1)
+    files.insert("$MG_N.mp3", 2)
+    files.insert("Call-$MG_N.mp3", 3)
+    let d = mg_merge([], [], .Some(model.DriveListing { files }), Map.new(), model.Busy {})
+    assert d[0].size == 3 && d[0].r#type == .Call
+}
+
+test "an invalid name is ignored in every source" {
+    let box: [model.Entry; 3] = [
+        model.Entry { name: "20261340160502", size: 1, flag: 0 },
+        model.Entry { name: "n'importe quoi", size: 1, flag: 0 },
+        model.Entry { name: MG_N.clone(), size: 1, flag: 0 },
+    ]
+    let drive = mg_listing(["20261332000000.mp3"], 1)
+    let list = mg_merge(box, ["Call-20261340160502.mp3"], .Some(drive), Map.new(), model.Busy {})
+    assert mg_names(list) == [MG_N.clone()]
+}
+
+test "an unknown flag gives Note and is reported" {
+    let seen: Vec<(str, i32)> = []
+    let box: [model.Entry; 1] = [model.Entry { name: MG_N.clone(), size: 4000, flag: 7 }]
+    let list = merge_recordings(box, [], .None, Map.new(), model.Busy {}, { name, flag => seen.push((name.clone(), flag)) })
+    assert list[0].r#type == .Note
+    assert seen.len() == 1 && seen[0].0 == MG_N && seen[0].1 == 7
+}
+
+test "what to recover" {
+    let drive = mg_listing(["20261028190702.mp3", "Note-20261030084701.mp3"], 1)
+    let box = mg_box(["20261031101200", "20261030084701", "20261028190702"])
+    let phone = ["Note-20261030084701.mp3", "Note-20261030084701.vtt"]
+    let list = mg_merge(box, phone, .Some(drive.clone()), Map.new(), model.Busy {})
+    assert mg_names(to_recover(list, .Some(drive.clone()))) == ["20261031101200"]
+    assert to_recover(list, .None).len() == 2
+    assert !mp3_in_drive("20261031101200", drive)
+}
+
+test "a failed recovery is never sent" {
+    let other = "20261029081500"
+    let list = mg_merge(mg_box([MG_N.clone(), other.clone()]), ["Call-$MG_N.mp3", "Call-$other.mp3"], .None, Map.new(), model.Busy {})
+    let recover = mg_errors(MG_N, model.StepErrors { recover: .Some("coupure") })
+    let only: Vec<str> = [other.clone()]
+    assert mg_names(sendable(list, recover)) == only
+    assert mg_names(sendable(list, Map.new())) == [MG_N.clone(), other.clone()]
+}
+
+test "day and progress labels" {
+    let last = model.Date { year: 2026, month: 10, day: 31 }
+    assert [day_label(model.Date { year: 2026, month: 10, day: d }, last) for d in [31i32, 30, 29]] == ["Aujourd'hui", "Hier", "Jeudi 29 octobre"]
+    let today = model.Date { year: 2026, month: 11, day: 5 }
+    assert day_label(model.Date { year: 2026, month: 11, day: 1 }, today) == "Dimanche 1 novembre"
+    assert model.Progress { kind: .Recovery, index: 1, total: 2, percent: 40 }.label() == "Récupération 1/2 · 40 %"
+    assert model.Progress { kind: .Send, index: 1, total: 3, percent: 90 }.label() == "Envoi 1/3 · 90 %"
+    assert model.Progress { kind: .Transcription, index: 1, total: 2, percent: -1 }.label() == "Transcription 1/2"
+}
+
+test "missing files selection reports exclusions" {
+    let a = "20261027080000"
+    let b = "20261028080000"
+    let c = "20261029080000"
+    let d = "20261030080000"
+    let e = "20261031080000"
+    let phone = ["Note-$a.mp3", "Note-$b.mp3", "Note-$c.mp3", "Note-$c.vtt", "Note-$d.mp3", "Note-$e.vtt"]
+    let list = mg_merge(mg_box([a.clone(), b.clone(), c.clone(), d.clone(), e.clone()]), phone, .None, Map.new(), model.Busy {})
+    let errors = mg_errors(d, model.StepErrors { recover: .Some("coupure") })
+    errors.insert(b.clone(), model.StepErrors { send: .Some("envoi") })
+    let all = to_transcribe(list, .None, errors, [])
+    assert mg_names(all.candidates) == [a.clone(), b.clone(), c.clone()]
+    assert all.excluded.len() == 2
+    assert all.excluded.lookup(d) == .Some(.RecoveryFailed) && all.excluded.lookup(e) == .Some(.MissingMp3)
+    let picked: Vec<str> = [c.clone(), d.clone(), e.clone(), a.clone(), "absent"]
+    let chosen = to_transcribe(list, .Some(picked), errors, [])
+    assert mg_names(chosen.candidates) == [a.clone(), c.clone()]
+    assert chosen.excluded.lookup("absent") == .Some(.MissingMp3) && chosen.excluded.len() == 3
+    let none = to_transcribe(list, .Some([]), errors, [])
+    assert none.candidates.is_empty() && none.excluded.is_empty()
+    let bare = list[0].clone()
+    bare.phone_files = model.PhoneFiles {}
+    assert to_transcribe([bare], .None, errors, []).excluded.lookup(e) == .Some(.MissingMp3)
+}
+
+test "an active task is not restarted" {
+    let list = mg_merge([], ["Note-$MG_N.mp3", "Note-20261031000000.mp3"], .None, Map.new(), model.Busy {})
+    let active: [str; 1] = [MG_N.clone()]
+    let result = to_transcribe(list, .None, Map.new(), active)
+    assert mg_names(result.candidates) == ["20261031000000"]
+    assert result.excluded.len() == 1 && result.excluded.lookup(MG_N) == .Some(.AlreadyActive)
+}

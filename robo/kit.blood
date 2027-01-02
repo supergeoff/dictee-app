@@ -1,0 +1,61 @@
+/// What every test of this folder needs.
+namespace robo
+
+/// Waits for the engine of this test to be over with its start, where it asks Android about the package:
+/// once the test is over, Robolectric takes the application down and that call would end the process.
+fn settle() needs { droid.Java } {
+    let engine = try { droid.Java.static_field("top/supergeoff/dictee/App.engine:J")?.as_long().to_u64() } catch { e => droid.died(e) }
+    for _ in 0..1000 {
+        droid.Java.enter()
+        let model = app.shown(engine)
+        droid.Java.leave()
+        if model.initialized || model.initialization_error is .Some(_) { return }
+        droid.scoped() { try {
+            droid.Java.static_call("org/robolectric/shadows/ShadowLooper.idleMainLooper()V", [])?
+            droid.Java.static_call("java/lang/Thread.sleep(J)V", [.Long { v: 10 }])?
+        } catch { e => droid.died(e) } }
+    }
+    droid.log_error("jamais : démarrage du moteur")
+    assert false
+}
+
+/// The last line of a test: JUnit cannot see a trap, `tools` looks for this.
+fn passed(name: str) needs { droid.Java } fails { droid.Thrown } {
+    settle()
+    let out = droid.Java.static_field("java/lang/System.out:Ljava/io/PrintStream;")?.as_obj()
+    droid.unit(out, "java/io/PrintStream.println(Ljava/lang/String;)V", [.Text { s: "fini $name" }])?
+}
+
+/// Lets the main thread and the engine do what they have to, until `done`. The engine runs on its own thread.
+fn until(what: str, done: || -> bool) needs { droid.Java, std.sys.Clock } {
+    for _ in 0..1000 {
+        droid.scoped() { try { droid.Java.static_call("org/robolectric/shadows/ShadowLooper.idleMainLooper()V", [])? } catch { e => droid.died(e) } }
+        droid.Java.enter()
+        let over = done()
+        droid.Java.leave()
+        if over { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    droid.log_error("jamais : $what")
+    assert false
+}
+
+/// The object that a `ComponentController` of Robolectric drives, once `step` was done on it.
+fn component(kind: str, class: str, step: str) -> (droid.Obj, droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let builder = "org/robolectric/Robolectric.build$kind(Ljava/lang/Class;)Lorg/robolectric/android/controller/${kind}Controller;"
+    let controller = droid.Java.static_call(builder, [.Obj { o: droid.Java.class("top/supergeoff/dictee/$class")? }])?.as_obj()
+    let _ = droid.obj(controller, "org/robolectric/android/controller/${kind}Controller.$step()Lorg/robolectric/android/controller/${kind}Controller;", [])?
+    (controller, droid.obj(controller, "org/robolectric/android/controller/ComponentController.get()Ljava/lang/Object;", [])?)
+}
+
+fn children(group: droid.Obj) -> i32 needs { droid.Java } fails { droid.Thrown } {
+    droid.int(group, "android/view/ViewGroup.getChildCount()I", [])?
+}
+
+/// Lets the main thread live `ms` of its time.
+fn waited(ms: i64) needs { droid.Java } fails { droid.Thrown } {
+    let looper = droid.Java.static_call("org/robolectric/shadows/ShadowLooper.shadowMainLooper()Lorg/robolectric/shadows/ShadowLooper;", [])?.as_obj()
+    let span = droid.Java.static_call("java/time/Duration.ofMillis(J)Ljava/time/Duration;", [.Long { v: ms }])?.as_obj()
+    droid.unit(looper, "org/robolectric/shadows/ShadowLooper.idleFor(Ljava/time/Duration;)V", [.Obj { o: span }])?
+}
+

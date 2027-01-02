@@ -1,0 +1,30 @@
+/// The application started over a prepared state shows its list.
+namespace robo
+
+priv const LIST_STATE: str = "{\"version\":10,\"deviceAddress\":\"AA:BB:CC:00:11:22\",\"boxList\":[{\"name\":\"20260101120000\",\"size\":600,\"flag\":0}],\"driveSendChoice\":\"ALL_FILES\",\"driveSendFormats\":[\"VTT\"],\"driveReceipts\":[],\"boxStatus\":null,\"speakerNames\":[]}"
+
+@export("Java_top_supergeoff_dictee_RoboList_listFromPreparedState")
+pub fn list_from_state(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Clock.Live } { try {
+            // The first engine has read its empty state before the file is written.
+            until("premier moteur") { => !app.shown(first).version.is_empty() }
+            let dir = droid.obj(droid.Java.app(), "android/content/Context.getFilesDir()Ljava/io/File;", [])?
+            let file = droid.Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: dir }, .Text { s: "state.json" }])?
+            let out = droid.Java.make("java/io/FileOutputStream(Ljava/io/File;)", [.Obj { o: file }])?
+            droid.unit(out, "java/io/FileOutputStream.write([B)V", [.Bytes { b: std.bytes.of_str(LIST_STATE) }])?
+            droid.unit(out, "java/io/FileOutputStream.close()V", [])?
+            // A second start of the application, as after the death of the process.
+            app.create(app.context(first), droid.Java.app())?
+            let second = droid.static_long(env, "engine")
+            assert second != first
+            until("liste") { => app.shown(second).recordings.len() == 1 }
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            assert app.number_of(second, activity) == 1
+            let shown = app.shown(second)
+            assert shown.recordings[0].name == "20260101120000" && !shown.rows.is_empty()
+            passed("RoboList.listFromPreparedState")?
+        } catch { e => droid.died(e) } }
+    } }
+}

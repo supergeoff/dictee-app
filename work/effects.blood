@@ -1,0 +1,18 @@
+namespace work
+
+/// Result of one bounded run over the queue.
+@derive(std.Json, Eq, Copy)
+pub enum RunOutcome { Finished, Resume, Suspended, Failed }
+
+/// The periodic job that resumes one task.
+pub shareable service Schedule {
+    fn enqueue(local_id: str) fails { model.Failed };
+    fn cancel(local_id: str) fails { model.Failed };
+}
+
+/// What the queue tells the engine.
+pub shareable service Told {
+    fn files_promoted(folder_uri: str) fails { model.Failed };
+    fn result(notice: model.ProcessingResultNotice);
+    fn launch();
+}

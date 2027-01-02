@@ -1,0 +1,56 @@
+/// The services that speak to the engine.
+namespace app
+
+/// The bell of the whole app: one `Changed` waits at most.
+pub layer Ring(handle: u64): model.Bell {
+    fn ring() { nudge(handle) }
+}
+
+/// A plain write of the state that failed.
+pub layer Alarm(handle: u64): state.Alerts {
+    fn save_failed(failure: model.Failed) { post(handle, .SaveFailed { reason: failure.message.clone() }) }
+}
+
+priv fn nudge(handle: u64) {
+    let first = with(handle) { mut s =>
+        let first = !s.rung
+        s.rung = true
+        first
+    }
+    if first { post(handle, .Changed) }
+}
+
+/// The proxies and the names of Android, asked again for each connection, on the active network.
+pub layer Paths: net.Paths needs { droid.Java } {
+    fn proxies(url: str) -> Vec<net.Proxy> fails { net.Trouble } {
+        // Without its answer nothing leaves: going straight could avoid a proxy that the user wants.
+        droid.Java.enter()
+        defer droid.Java.leave()
+        let found = try { droid.proxies_for(url)? } catch {
+            e => {
+                droid.logged(e)
+                fail net.Trouble.NotSent { detail: e.reason() }
+            }
+        }
+        let out: Vec<net.Proxy> = []
+        for p in found { out.push(proxy_of(p)) }
+        out
+    }
+    fn addresses(host: str) -> Vec<str> fails { net.Trouble } {
+        droid.Java.enter()
+        defer droid.Java.leave()
+        try { droid.addresses_of(host)? } catch {
+            e => {
+                droid.logged(e)
+                fail net.Trouble.NotSent { detail: "Serveur introuvable : $host" }
+            }
+        }
+    }
+}
+
+priv fn proxy_of(p: droid.ProxyChoice) -> net.Proxy {
+    match p.kind {
+        "HTTP" => .Http { host: p.host.clone(), port: p.port }
+        _ => .Direct
+    }
+}

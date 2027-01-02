@@ -1,0 +1,152 @@
+/// The transcription client. It never retries, and no key nor provider body leaves in a failure.
+namespace work
+
+/// `total_ms` bounds a whole exchange: 7 200 000 in the application.
+pub layer Stt.Live(total_ms: i64): Stt needs { net.Http, model.Keys, model.Log, model.Now, model.Ids } {
+    let percents: std.sync.Shared<std.sync.Mutex<Map<str, i32>>> = std.sync.Shared.new_mutex<Map<str, i32>>(Map.new())
+
+    fn submit(task: model.TranscriptionTask) -> SubmitResult fails { model.Failed } {
+        let started = model.Now.nanos()
+        let key = stt_key(task.server_address, task.encrypted_key_ref)?
+        let boundary = "dictee-${model.Ids.uuid()}"
+        let request = stt_request("POST", task.server_address, "/audio/transcriptions", key, total_ms)
+        request.headers.push(net.Header { name: "Content-Type", value: "multipart/form-data; boundary=$boundary" })
+        let body = net.Source.File {
+            folder: task.folder_uri.clone(),
+            name: task.mp3_name.clone(),
+            prefix: std.bytes.of_str(multipart_prefix(task, boundary)),
+            suffix: std.bytes.of_str(multipart_suffix(boundary)),
+            length: .None,
+        }
+        let response = stt_exchange(request, body)?
+        let seconds = (model.Now.nanos() - started) / 1_000_000_000
+        model.Log.add(.Stt, "${stt_name(task)} : MP3 envoyé, réponse ${response.code} en $seconds s")
+        if is_vtt(stt_decode(response.body.view_of())?) {
+            .DirectVtt { bytes: response.body }
+        } else {
+            .Accepted { task: parse_task(response.body.view_of())? }
+        }
+    }
+
+    fn get(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } {
+        let id = safe_id(task.server_id)?
+        let key = stt_key(task.server_address, task.encrypted_key_ref)?
+        let path = "/audio/transcriptions/$id?response_format=vtt"
+        let response = stt_exchange(stt_request("GET", task.server_address, path, key, total_ms), .None)?
+        let server = parse_task(response.body.view_of())?
+        if server.id != id { fail protocol_failure() }
+        if server.progress is .Some(progress) {
+            let percent = std.num.min(std.num.max((progress * 100.0).to_i64(), 0), 100).to_i32()
+            let changed = std.sync.Shared.with_mutex(percents, { mut seen =>
+                let before = seen.get_cloned(id)
+                seen.insert(id, percent)
+                before != .Some(percent)
+            })
+            if changed { model.Log.add(.Stt, "${stt_name(task)} : serveur $percent %") }
+        }
+        server
+    }
+
+    fn cancel(task: model.TranscriptionTask) -> ServerTask fails { model.Failed } {
+        let id = safe_id(task.server_id)?
+        let key = stt_key(task.server_address, task.encrypted_key_ref)?
+        let path = "/audio/transcriptions/$id/cancel"
+        let response = stt_exchange(stt_request("POST", task.server_address, path, key, total_ms), .None)?
+        let server = parse_task(response.body.view_of())?
+        if server.id != id { fail protocol_failure() }
+        server
+    }
+
+    fn r#test(settings: model.TranscriptionSettings) fails { model.Failed } {
+        let key = stt_key(settings.base_url, settings.credential_ref ?? "")?
+        let _ = stt_exchange(stt_request("GET", settings.base_url, "/models", key, total_ms), .None)?
+    }
+}
+
+priv fn network_failure() -> model.Failed {
+    model.Failed { why: .Network, message: "La connexion au service de transcription a échoué ou a expiré." }
+}
+
+priv fn protocol_failure() -> model.Failed {
+    model.Failed { why: .Protocol, message: "La réponse du service de transcription est invalide ou incomplète." }
+}
+
+priv fn key_failure() -> model.Failed {
+    model.Failed { why: .Key, message: "Clé de transcription inaccessible. Vérifie les réglages." }
+}
+
+priv fn stt_key(base: str, key_ref: str) -> str needs { model.Keys } fails { model.Failed } {
+    if !server_base_ok(base) { fail protocol_failure() }
+    if model.is_blank(key_ref) { fail key_failure() }
+    let .Ok(key) = try model.Keys.read(.Transcription, key_ref) else { fail key_failure() }
+    if !key_ok(key) { fail key_failure() }
+    key
+}
+
+priv fn stt_request(method: str, base: str, path: str, key: str, total_ms: i64) -> net.Request {
+    net.Request {
+        method: method.clone(),
+        url: "$base$path",
+        headers: [bearer(key)],
+        connect_ms: std.num.min(30_000, total_ms),
+        idle_ms: total_ms,
+        total_ms: .Some(total_ms),
+        error_body: .Never,
+    }
+}
+
+priv fn stt_exchange(request: net.Request, body: net.Source) -> net.Response needs { net.Http } fails { model.Failed } {
+    let response = try { net.Http.send(request, body, { _ => () })? } catch {
+        net.Trouble.Cancelled => fail model.Failed { why: .Cancelled, message: network_failure().message }
+        net.Trouble.NotSent { .. } => fail network_failure()
+        net.Trouble.NoResponse { .. } => fail network_failure()
+    }
+    if response.code < 200 || response.code > 299 {
+        fail model.Failed {
+            why: .Http { code: response.code },
+            message: "Le service de transcription a répondu avec une erreur HTTP ${response.code}.",
+        }
+    }
+    if length_differs(response) { fail protocol_failure() }
+    move response
+}
+
+priv fn stt_name(task: model.TranscriptionTask) -> str {
+    if task.mp3_name.ends_with(".mp3") { task.mp3_name[..task.mp3_name.len() - 4].clone() } else { task.mp3_name }
+}
+
+priv fn safe_id(id: Option<str>) -> str fails { model.Failed } {
+    let .Some(text) = id else { fail protocol_failure() }
+    if text.len() == 0 { fail protocol_failure() }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if !(c == '_' || c == '-' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) { fail protocol_failure() }
+    }
+    text.clone()
+}
+
+priv fn stt_decode(bytes: [u8]) -> str fails { model.Failed } {
+    let .Ok(text) = try std.bytes.to_str(bytes) else { fail protocol_failure() }
+    text
+}
+
+/// `WEBVTT` after an optional BOM, alone or followed by a blank or an end of line.
+priv fn is_vtt(text: str) -> bool {
+    let signature: str = if text.starts_with("\u{FEFF}") { text[3..].clone() } else { text }
+    if !signature.starts_with("WEBVTT") { return false }
+    if signature.len() == 6 { return true }
+    let next = signature.byte(6)
+    next == '\n' || next == '\r' || next == ' ' || next == '\t'
+}
+
+@derive(std.Json)
+priv struct TaskAnswer { id: str, status: ServerStatus, progress: Option<f64>, output: Option<str> }
+
+priv fn parse_task(bytes: [u8]) -> ServerTask fails { model.Failed } {
+    let .Some(answer) = read_body<TaskAnswer>(bytes) else { fail protocol_failure() }
+    let id = safe_id(.Some(answer.id))?
+    if answer.progress is .Some(p) && !(p >= 0.0 && p <= 1.0) { fail protocol_failure() }
+    if answer.output is .Some(text) && !is_vtt(text) { fail protocol_failure() }
+    if answer.status == .Completed && answer.output.is_none() { fail protocol_failure() }
+    ServerTask { id, status: answer.status, progress: answer.progress, output: answer.output.map({ move t => std.bytes.of_str(t) }) }
+}

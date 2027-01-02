@@ -1,0 +1,362 @@
+namespace net
+
+priv fn get(port: u16) -> Request { Request { method: "GET", url: "http://127.0.0.1:$port/v1/x?a=1" } }
+
+/// One exchange against the scripted server: the answer or the trouble, and what the server read.
+priv fn run(request: Request, body: Source, pieces: [Piece]) -> (Result<Response, Trouble>, str, Vec<i64>)
+needs { Http, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, port) = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let aimed = request.clone()
+    aimed.url = request.url.replace("PORT", "$port")
+    let totals: Vec<i64> = []
+    let (result, raw) = scope {
+        let server = fork { serve(listener, pieces) }
+        let result = try { Http.send(aimed, body, { n => totals.push(n) })? }
+        (result, std.tasks.Task.join_ok(move server))
+    }
+    (result, std.bytes.to_str(raw.view_of()) ?? "", totals)
+}
+
+priv fn local(method: str) -> Request { Request { method: method.clone(), url: "http://127.0.0.1:PORT/v1/x?a=1", idle_ms: 5_000 } }
+
+priv fn body_of(result: Result<Response, Trouble>) -> str {
+    match result {
+        .Ok(r) => std.bytes.to_str(r.body.view_of()) ?? "?"
+        .Err(t) => "trouble: ${t.text()}"
+    }
+}
+
+priv fn Trouble.text(t: Trouble) -> str {
+    match t {
+        .NotSent { detail } => "NotSent $detail"
+        .NoResponse { detail } => "NoResponse $detail"
+        .Cancelled => "Cancelled"
+    }
+}
+
+priv fn kind_of(result: Result<Response, Trouble>) -> str {
+    match result {
+        .Ok(_) => "Ok"
+        .Err(.NotSent { .. }) => "NotSent"
+        .Err(.NoResponse { .. }) => "NoResponse"
+        .Err(.Cancelled) => "Cancelled"
+    }
+}
+
+test "a request carries its headers in order and any status is a response" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let request = local("GET")
+            request.headers = [Header { name: "Authorization", value: "Bearer k" }, Header { name: "X-Two", value: "2" }]
+            let (result, seen, _) = run(request, .None, [piece("HTTP/1.1 302 Found\r\nLocation: http://elsewhere/\r\nContent-Length: 2\r\n\r\nno")])?
+            let .Ok(response) = result else {
+                assert false
+                return
+            }
+            assert response.code == 302
+            assert header(response.headers.view_of(), "location") == .Some("http://elsewhere/")
+            assert seen.starts_with("GET /v1/x?a=1 HTTP/1.1\r\nAuthorization: Bearer k\r\nX-Two: 2\r\n")
+            assert seen.contains("Accept-Encoding: gzip\r\n")
+            assert !seen.contains("Content-Length")
+            let (post, sent, _) = run(local("POST"), .None, [piece(ok("done"))])?
+            assert body_of(post) == "done"
+            assert sent.contains("Content-Length: 0\r\n")
+        }
+    }
+}
+
+test "a phone file is sent in blocks, chunked or with its length" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let audio: Vec<u8> = []
+            for _ in 0u64..150_000u64 { audio.push('a') }
+            model.FolderFake.put("f", "a.mp3", audio.view_of())
+            let source = Source.File { folder: "f", name: "a.mp3", prefix: std.bytes.of_str("<"), suffix: std.bytes.of_str(">"), length: .None }
+            let (result, seen, totals) = run(local("POST"), source, [piece(ok("got"))])?
+            assert body_of(result) == "got"
+            assert totals == [65536, 131072, 150000]
+            assert seen.contains("Transfer-Encoding: chunked\r\n\r\n1\r\n<\r\n10000\r\naaa")
+            assert seen.ends_with("a\r\n1\r\n>\r\n0\r\n\r\n")
+            let sized = Source.File { folder: "f", name: "a.mp3", prefix: std.bytes.of_str("<"), suffix: std.bytes.of_str(">"), length: .Some(150000) }
+            let (again, plain, _) = run(local("POST"), sized, [piece(ok("got"))])?
+            assert body_of(again) == "got"
+            assert plain.contains("Content-Length: 150002\r\n\r\n<aaa")
+            assert plain.ends_with("aaa>")
+        }
+    }
+}
+
+test "a private file and fixed bytes are sent" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        std.sys.Fs.write_atomic("/p", std.bytes.of_str("secret").view_of())?
+        provide { Http.Live([], true, "") } {
+            let source = Source.Private { path: "/p", prefix: [], suffix: [], length: .Some(6) }
+            let (result, seen, totals) = run(local("PUT"), source, [piece(ok("1"))])?
+            assert body_of(result) == "1"
+            assert totals == [6]
+            assert seen.ends_with("Content-Length: 6\r\n\r\nsecret")
+            let (bytes, other, _) = run(local("POST"), .Bytes { bytes: std.bytes.of_str("{}") }, [piece(ok("2"))])?
+            assert body_of(bytes) == "2"
+            assert other.ends_with("Content-Length: 2\r\n\r\n{}")
+        }
+    }
+}
+
+test "slow, chunked, 1xx and large headers are read; too large ones are refused" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let (result, _, _) = run(local("GET"), .None, [
+                piece("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-"),
+                later(20, "Encoding: chunked\r\n\r\n3;x=1\r\nab"),
+                later(20, "c\r\n2\r\nde\r\n0\r\nT: 1\r\n\r\n"),
+            ])?
+            assert body_of(result) == "abcde"
+            let (closed, _, _) = run(local("GET"), .None, [piece("HTTP/1.0 200 OK\r\n\r\nuntil "), later(20, "the end")])?
+            assert body_of(closed) == "until the end"
+            let long = "x".repeat(100_000)
+            let (big, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nX-Big: $long\r\nContent-Length: 1\r\n\r\ny")])?
+            assert body_of(big) == "y"
+            let huge = "x".repeat(300_000)
+            let (refused, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nX-Big: $huge\r\n\r\n")])?
+            assert kind_of(refused) == "NoResponse"
+        }
+    }
+}
+
+test "gzip is asked for, decoded and its headers hidden" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let packed = std.compress.gzip.compress(std.bytes.of_str("bonjour").view_of())
+            let head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${packed.len()}\r\n\r\n"
+            let (result, _, _) = run(local("GET"), .None, [piece(head), Piece { wait_ms: 0, bytes: packed.clone() }])?
+            assert body_of(result) == "bonjour"
+            let .Ok(response) = result else {
+                assert false
+                return
+            }
+            assert response.headers.len() == 0
+            let asked = local("GET")
+            asked.headers = [Header { name: "accept-encoding", value: "identity" }]
+            let (raw, seen, _) = run(asked, .None, [piece(head), Piece { wait_ms: 0, bytes: packed.clone() }])?
+            let .Ok(kept) = raw else {
+                assert false
+                return
+            }
+            assert kept.body == packed
+            assert !seen.contains("Accept-Encoding: gzip")
+        }
+    }
+}
+
+test "a cut or silent answer may have left; a refused connection surely not" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let (empty, _, _) = run(local("GET"), .None, [])?
+            assert kind_of(empty) == "NoResponse"
+            let (cut, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")])?
+            assert kind_of(cut) == "NoResponse"
+            let (torn, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab")])?
+            assert kind_of(torn) == "NoResponse"
+            let (refusal, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 429 Slow\r\nContent-Length: 10\r\n\r\nabc")])?
+            assert body_of(refusal) == "trouble: NoResponse $CUT"
+            let unread = local("GET")
+            unread.error_body = .Busy
+            let (lenient, _, _) = run(unread, .None, [piece("HTTP/1.1 429 Slow\r\nContent-Length: 10\r\n\r\nabc")])?
+            assert lenient is .Ok(limit) && limit.code == 429
+            let silent = local("GET")
+            silent.idle_ms = 50
+            let (quiet, _, _) = run(silent, .None, [later(400, ok("late"))])?
+            assert body_of(quiet) == "trouble: NoResponse $TIMEOUT"
+            let limited = local("GET")
+            limited.total_ms = .Some(80)
+            let (slow, _, _) = run(limited, .None, [piece("HTTP/1.1 200 OK\r\n\r\n"), later(60, "a"), later(60, "b"), later(60, "c")])?
+            assert body_of(slow) == "trouble: NoResponse $TIMEOUT"
+            let (listener, port) = listen()?
+            std.sys.Net.close_quiet(move listener)
+            let refused = try { Http.send(get(port), .None, { _ => () })? }
+            assert kind_of(refused) == "NotSent"
+            let bad = try { Http.send(Request { method: "GET", url: "ftp://x/" }, .None, { _ => () })? }
+            assert kind_of(bad) == "NotSent"
+        }
+        provide { Http.Live([], false, "") } {
+            let clear = try { Http.send(get(1), .None, { _ => () })? }
+            assert body_of(clear) == "trouble: NotSent Adresse http refusée : utilise https (127.0.0.1)."
+        }
+    }
+}
+
+test "a host without address is named, whatever the network of this machine" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let unknown = try { Http.send(Request { method: "GET", url: "http://nowhere.invalid/" }, .None, { _ => () })? }
+            assert body_of(unknown) == "trouble: NotSent Serveur introuvable : nowhere.invalid"
+        }
+    }
+}
+
+test "a server that leaves during an upload gives no response" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let audio: Vec<u8> = []
+            for _ in 0u64..8_000_000u64 { audio.push('a') }
+            model.FolderFake.put("f", "a.mp3", audio.view_of())
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let request = Request { method: "POST", url: "http://127.0.0.1:$port/" }
+            let source = Source.File { folder: "f", name: "a.mp3", prefix: [], suffix: [], length: .None }
+            let result = scope {
+                let server = fork {
+                    if (try std.sys.Net.accept(listener)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+                }
+                let result = try { Http.send(request, source, { _ => () })? }
+                std.tasks.Task.join_ok(move server)
+                result
+            }
+            assert kind_of(result) == "NoResponse"
+            assert model.FolderFake.calls().contains("close 1")
+        }
+    }
+}
+
+test "a cancelled scope stops a waiting request" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let kind = scope {
+                let token = std.tasks.scope_token()
+                // The server cancels once it holds the request, then waits for the client to leave.
+                let server = fork {
+                    if (try std.sys.Net.accept(listener)) is .Ok(fd) {
+                        let raw = std.bytes.Bytes.new()
+                        let _: Option<u64> = try std.sys.Net.recv_upto(fd, mut raw, 65536)
+                        token.cancel()
+                        while (try std.sys.Net.recv_upto(fd, mut raw, 65536)) is .Ok(n) && n > 0 {}
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                }
+                let result = try { Http.send(get(port), .None, { _ => () })? }
+                std.tasks.Task.join_ok(move server)
+                kind_of(result)
+            }
+            assert kind == "Cancelled"
+        }
+    }
+}
+
+test "a memory client records what it is asked and answers from its script" {
+    provide { std.sys.MemFs, model.Folder.Memory } {
+        provide { Http.Memory } {
+            model.FolderFake.put("f", "a", std.bytes.of_str("abc").view_of())
+            HttpFake.answer(Response { code: 200, headers: [], body: [] })
+            let source = Source.File { folder: "f", name: "a", prefix: std.bytes.of_str("<"), suffix: std.bytes.of_str(">"), length: .None }
+            let first = Http.send(get(1), source, { _ => () })?
+            assert first.code == 200
+            let none = try { Http.send(get(1), .None, { _ => () })? }
+            assert kind_of(none) == "NotSent"
+            HttpFake.refuse(.Cancelled)
+            let third = try { Http.send(get(1), .None, { _ => () })? }
+            assert kind_of(third) == "Cancelled"
+            let seen = HttpFake.seen()
+            assert seen[0].body == std.bytes.of_str("<abc>") && seen[0].chunked
+            std.sys.Fs.write_atomic("/p", std.bytes.of_str("secret").view_of())?
+            let _ = try { Http.send(get(1), .Private { path: "/p", prefix: std.bytes.of_str("<"), suffix: std.bytes.of_str(">"), length: .Some(6) }, { _ => () })? }
+            let private = HttpFake.seen()
+            assert private[private.len() - 1].body == std.bytes.of_str("<secret>")
+        }
+    }
+}
+
+test "an unread error body is not waited for" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            for case in [(ErrorBody.Never, 500i32), (ErrorBody.Busy, 404i32)] {
+                let (errors, code) = case
+                let request = local("GET")
+                request.error_body = errors
+                request.total_ms = .Some(1_000)
+                let head = "HTTP/1.1 $code X\r\nContent-Length: 50\r\n\r\n0123456789"
+                let (result, _, _) = run(request, .None, [piece(head), later(1_500, "")])?
+                assert result is .Ok(r) && r.code == code && r.body.len() == 0
+            }
+        }
+    }
+}
+
+test "headers need no UTF-8 and lines may end with a bare LF" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let head = std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Nom: ")
+            head.push(0xE9)
+            head.append_copy(std.bytes.of_str("\r\nContent-Length: 2\r\n\r\nok"))
+            let (latin, _, _) = run(local("GET"), .None, [Piece { wait_ms: 0, bytes: head.clone() }])?
+            assert body_of(latin) == "ok"
+            let (bare, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n2\r\nab\r\n0\r\n\r\n")])?
+            assert body_of(bare) == "ab"
+            for length in ["abc", "-1"] {
+                let (open, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 200 OK\r\nContent-Length: $length\r\n\r\nall")])?
+                assert body_of(open) == "all"
+            }
+        }
+    }
+}
+
+test "any other status is a response, and an unreadable gzip error body is empty" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            for code in [101i32, 102i32, 103i32, 407i32] {
+                let (result, _, _) = run(local("GET"), .None, [piece("HTTP/1.1 $code X\r\n\r\n${ok("no")}")])?
+                assert result is .Ok(r) && r.code == code
+            }
+            let bad = "HTTP/1.1 503 X\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nbad"
+            let (kept, _, _) = run(local("GET"), .None, [piece(bad)])?
+            assert kept is .Ok(r) && r.code == 503 && r.body.len() == 0
+        }
+    }
+}
+
+test "a control character in a header sends nothing; an empty POST names a form" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        provide { Http.Live([], true, "") } {
+            let request = get(1)
+            request.headers = [Header { name: "Authorization", value: "Bearer a\u{1}b" }]
+            let refused = try { Http.send(request, .None, { _ => () })? }
+            assert body_of(refused) == "trouble: NotSent En-tête HTTP invalide : Authorization"
+            let (_, sent, _) = run(local("POST"), .None, [piece(ok("1"))])?
+            assert sent.contains("Content-Type: application/x-www-form-urlencoded\r\n")
+        }
+    }
+}
+
+/// Cancels after a long silence; returns how long the client then took to leave.
+priv fn cancel_late(listener: std.os.Fd, token: std.tasks.CancelToken) -> u64 needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return 0 }
+    std.sys.Clock.sleep(std.time.millis(600))
+    let from = now_ms()
+    token.cancel()
+    let raw = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_upto(fd, mut raw, 65536)) is .Ok(n) && n > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    now_ms() - from
+}
+
+test "waits grow to 100 ms and a long wait is still cancelled quickly" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, tls.Unaudited, Paths.Straight, model.Folder.Memory, std.tasks.PoolTasks } {
+        let micros: u64 = 100
+        for _ in 0u64..12u64 { pause(mut micros) }
+        assert micros == 100_000
+        provide { Http.Live([], true, "") } {
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let took = scope {
+                let token = std.tasks.scope_token()
+                let server = fork { cancel_late(listener, token) }
+                let result = try { Http.send(get(port), .None, { _ => () })? }
+                assert kind_of(result) == "Cancelled"
+                std.tasks.Task.join_ok(move server)
+            }
+            assert took < 500
+        }
+    }
+}

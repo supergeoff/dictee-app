@@ -1,0 +1,63 @@
+/// The pages behind the view of `ui.android`: what it tells them, and what they tell the engine.
+namespace host
+
+struct View {
+    engine: u64 = 0
+    screen: screens.Screen = screens.Screen.new()
+    document: Option<screens.DocumentFrame> = .None
+}
+
+@export("blood_android_open")
+pub fn open(_snapshot: [u8]) -> u64 {
+    let v = View {}
+    std.hot.box_new<View>(move v)
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_take<View>(handle) is .Some(_) }
+
+/// A length in dp, posted in sixteenths.
+priv fn sixteenths(b: [u8], at: u64) -> f32 { (std.bytes.load_u64_le(b, at).to_f64() / 16.0).to_f32() }
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32 needs { ui.WindowHost } {
+    let .Some(s) = std.hot.try_box_take<View>(handle) else { return 0 }
+    if kind == ui.android.EV_EXTERNAL {
+        if a == app.VIEW_HELLO && s.engine == 0 {
+            s.engine = std.bytes.load_u64_le(text, 0)
+        }
+        if a == app.VIEW_DOCUMENT { s.screen.document_measured(sixteenths(text, 0)) }
+        else if s.engine != 0 { s.screen.show(app.shown(s.engine)) }
+    }
+    s.screen.still = reduce_motion
+    let reply = s.screen.event(handle, ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }, text)
+    app.act(s.engine, mut s.screen.asked)
+    if s.engine != 0 && std.mem.replace(mut s.screen.long_pressed, false) { app.post(s.engine, .LongPressed) }
+    let placed = s.screen.document()
+    if s.engine != 0 && placed != s.document {
+        s.document = placed.clone()
+        app.post(s.engine, .Document { frame: placed })
+    }
+    let _ = std.hot.try_box_put<View>(handle, move s)
+    reply
+}
+
+/// `BloodView` puts it in the Bundle of the activity: the pages keep nothing there.
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<View>(handle) else { return 0 }
+    let len = s.screen.editor(mut out)
+    let _ = std.hot.try_box_put<View>(handle, move s)
+    len
+}
+
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<View>(handle) else { return 0 }
+    let len = s.screen.reader(mut out)
+    let _ = std.hot.try_box_put<View>(handle, move s)
+    len
+}

@@ -1,0 +1,274 @@
+/// The settings home, the box, the storage and Drive, and the folder page.
+namespace screens
+
+/// A page high enough for every row of the long pages to be on screen.
+fn tall(move model: screens.Model) -> screens.Screen needs { ui.WindowHost } {
+    let s = screens.Screen.new()
+    started(mut s, 400, 2600)
+    s.show(move model)
+    let _ = frame(mut s, 1_000_000_000u64)
+    s
+}
+
+/// The settings, then a rubric or a row of them.
+fn on_page(move model: screens.Model, rows: [str]) -> screens.Screen needs { ui.WindowHost } {
+    let s = tall(move model)
+    click(mut s, "Réglages", 2_000_000_000u64)
+    let t: u64 = 3_000_000_000
+    for row in rows {
+        click(mut s, row, t)
+        t += 1_000_000_000
+    }
+    s
+}
+
+/// What the settings pages asked, in order.
+fn asks(s: screens.Screen) -> Vec<screens.SettingsAsk> {
+    let out: Vec<screens.SettingsAsk> = []
+    for m in s.asked {
+        if m is .Settings { ask } { out.push(ask.clone()) }
+    }
+    out
+}
+
+fn last_ask(s: screens.Screen) -> Option<screens.SettingsAsk> {
+    let all = asks(s)
+    if all.is_empty() { .None } else { .Some(all[all.len() - 1].clone()) }
+}
+
+/// The first of these texts the page does not say, or "".
+fn missing(s: screens.Screen, texts: Vec<str>) -> str {
+    for text in texts {
+        if !says(s, text) { return text.clone() }
+    }
+    ""
+}
+
+fn back_key(mut s: screens.Screen, t_ns: u64) needs { ui.WindowHost } {
+    let _ = send(mut s, ui.engine.EV_KEY, 27, 4, t_ns)
+    let _ = frame(mut s, t_ns + 1)
+}
+
+fn boxed(noise: i32) -> screens.Model {
+    let status = model.BoxStatus { battery_percent: 80, total_mb: 29800, free_mb: 28000, noise, segment_duration: 1, backlight: 1 }
+    screens.Model { dark: false, local: model.LocalState { device_address: .Some("AA:BB:CC:00:11:22"), device_name: .Some("MECHEN essai"),
+        box_status: .Some(status) }, link: .Connected, box_status_fresh: true, version: "9.9.9" }
+}
+
+test "the home lists the four rubrics, the appearance and the about rows" {
+    provide { ui.WindowHost } {
+        let s = on_page(boxed(0), [])
+        assert missing(s, ["Retour", "Réglages", "Boîtier", "Stockage et Google Drive", "Transcription", "Synthèse", "APPARENCE",
+            "Clair", "Sombre", "Système", "À PROPOS", "Journal", "Version", "9.9.9"]) == ""
+        click(mut s, "Sombre", 9_000_000_000u64)
+        assert s.asked[s.asked.len() - 1] is .SetTheme { .. }
+    }
+}
+
+test "the box page shows the box, its state and writes a setting at once" {
+    provide { ui.WindowHost } {
+        let s = on_page(boxed(0), ["Boîtier"])
+        assert missing(s, ["MECHEN essai", "AA:BB:CC:00:11:22", "Changer", "Batterie", "80 %", "Stockage",
+            "Réduction du bruit", "Coupée", "Faible", "Moyenne", "Élevée", "Durée des segments", "30 minutes", "1 heure",
+            "2 heures", "3 heures", "Rétro-éclairage", "Désactivé", "Activé"]) == ""
+        assert says(s, box.storage_label(model.BoxStatus { battery_percent: 80, total_mb: 29800, free_mb: 28000, noise: 0,
+            segment_duration: 1, backlight: 1 }))
+        assert !says(s, "Inconnu") && !says(s, "Non lu") && !says(s, "Dernières valeurs lues")
+        // The chosen value does nothing.
+        click(mut s, "Coupée", 8_000_000_000u64)
+        assert asks(s).is_empty()
+        click(mut s, "Faible", 9_000_000_000u64)
+        assert last_ask(s) is .Some(.SetBoxSetting { setting: .Noise(_) })
+        click(mut s, "2 heures", 10_000_000_000u64)
+        assert last_ask(s) is .Some(.SetBoxSetting { setting: .Duration(_) })
+        click(mut s, "Désactivé", 11_000_000_000u64)
+        assert last_ask(s) is .Some(.SetBoxSetting { setting: .Backlight { enabled: false } })
+        click(mut s, "Changer", 12_000_000_000u64)
+        assert s.asked[s.asked.len() - 1] is .Search
+    }
+}
+
+test "an unknown value says so, and a stale or missing reading stops the selectors" {
+    provide { ui.WindowHost } {
+        assert says(on_page(boxed(42), ["Boîtier"]), "Inconnu")
+        let stale = boxed(0)
+        stale.box_status_fresh = false
+        let s = on_page(stale, ["Boîtier"])
+        assert says(s, "Dernières valeurs lues")
+        click(mut s, "Faible", 8_000_000_000u64)
+        assert asks(s).is_empty()
+        let unread = boxed(0)
+        unread.local.box_status = .None
+        let s = on_page(unread, ["Boîtier"])
+        assert says(s, "Non lu") && !says(s, "Batterie")
+        let alone = on_page(screens.Model { dark: false }, ["Boîtier"])
+        assert says(alone, "Aucun boîtier") && says(alone, "Associer") && !says(alone, "Non lu")
+    }
+}
+
+test "a box at work cannot be changed" {
+    provide { ui.WindowHost } {
+        let busy = boxed(0)
+        busy.recovering = true
+        let s = on_page(busy, ["Boîtier"])
+        click(mut s, "Changer", 8_000_000_000u64)
+        click(mut s, "Faible", 9_000_000_000u64)
+        assert s.asked.is_empty()
+    }
+}
+
+test "the phone folder is shown and changed, unless a transfer runs" {
+    provide { ui.WindowHost } {
+        let s = on_page(screens.Model { dark: false }, ["Stockage et Google Drive"])
+        assert says(s, "STOCKAGE SUR LE TÉLÉPHONE") && says(s, "Aucun dossier")
+        click(mut s, "Changer", 8_000_000_000u64)
+        assert last_ask(s) is .Some(.ChoosePhoneFolder)
+        let s = on_page(screens.Model { dark: false, phone_folder: .Some("Audio/essai"), sending: true }, ["Stockage et Google Drive"])
+        assert says(s, "Audio/essai")
+        click(mut s, "Changer", 8_000_000_000u64)
+        assert asks(s).is_empty()
+    }
+}
+
+fn drive_on() -> screens.Model {
+    screens.Model { dark: false, local: model.LocalState { drive_enabled: true, drive_account: .Some("essai@example.invalid"),
+        chosen_folder_id: .Some("f2"), known_folders: [
+            model.KnownFolder { id: "f1", name: "Cours", origin: .Created },
+            model.KnownFolder { id: "f2", name: "Réunions", origin: .Picked },
+        ] } }
+}
+
+test "Drive is off by default and its row is a switch" {
+    provide { ui.WindowHost } {
+        let s = on_page(screens.Model { dark: false }, ["Stockage et Google Drive"])
+        assert says(s, "Envoyer vers Drive") && !says(s, "Compte")
+        click(mut s, "Envoyer vers Drive", 8_000_000_000u64)
+        assert last_ask(s) is .Some(.SetDriveEnabled { on: true })
+    }
+}
+
+test "an enabled Drive shows the account, the folder and the formats" {
+    provide { ui.WindowHost } {
+        let s = on_page(drive_on(), ["Stockage et Google Drive"])
+        assert missing(s, ["Compte", "essai@example.invalid", "Déconnecter", "Réunions", "Envoyer MP3", "Envoyer VTT", "Envoyer MD"]) == ""
+        click(mut s, "Envoyer VTT", 8_000_000_000u64)
+        assert last_ask(s) is .Some(.SetDriveSendFormat { kind: .Vtt, enabled: false })
+        click(mut s, "Envoyer MP3", 9_000_000_000u64)
+        assert last_ask(s) is .Some(.SetDriveSendFormat { kind: .Mp3, enabled: true })
+        click(mut s, "Déconnecter", 10_000_000_000u64)
+        assert last_ask(s) is .Some(.DisconnectGoogle)
+        let none = screens.Model { dark: false, local: model.LocalState { drive_enabled: true } }
+        let s = on_page(none, ["Stockage et Google Drive"])
+        assert says(s, "Non autorisé") && says(s, "Dictée")
+    }
+}
+
+test "the folder lines: default first, subtitles, chosen and inaccessible" {
+    let access: Map<str, bool> = Map.new()
+    access.insert("f1", false)
+    let lines = folder_lines(drive_on().local, .Some(access))
+    assert lines.len() == 3
+    assert lines[0u64].id is .None && lines[0u64].subtitle == "Dossier par défaut, créé au premier envoi" && !lines[0u64].selected
+    assert lines[1u64].subtitle == "Inaccessible" && !lines[1u64].accessible
+    assert lines[2u64].subtitle == "Ouvert avec le sélecteur Google" && lines[2u64].selected && lines[2u64].accessible
+    let local = model.LocalState { known_folders: [model.KnownFolder { id: "d", name: "Dictée", origin: .Created }] }
+    let lines = folder_lines(local, .None)
+    assert lines.len() == 1 && lines[0u64].subtitle == "Dossier par défaut" && lines[0u64].selected
+    assert folder_lines(drive_on().local, .None)[1u64].subtitle == "Créé par l'app"
+}
+
+test "the folder page checks its folders, chooses one and goes back" {
+    provide { ui.WindowHost } {
+        let s = on_page(drive_on(), ["Stockage et Google Drive", "Réunions"])
+        assert says(s, "Dossier Drive") && says(s, "DOSSIERS CONNUS") && says(s, "Cours")
+        assert says(s, "L'app ne voit que les dossiers qu'elle a créés et ceux que tu lui as ouverts une fois.")
+        assert last_ask(s) is .Some(.OpenDriveFolders)
+        click(mut s, "Retirer Cours de la liste", 8_000_000_000u64)
+        assert last_ask(s) is .Some(.ForgetFolder { .. }) && says(s, "DOSSIERS CONNUS")
+        assert !says(s, "Retirer Dictée de la liste")
+        click(mut s, "Cours", 9_000_000_000u64)
+        let all = asks(s)
+        assert all[all.len() - 2] is .ChooseFolder { .. } && all[all.len() - 1] is .LeaveDriveFolders
+        assert says(s, "Envoyer vers Drive")
+        click(mut s, "Réunions", 10_000_000_000u64)
+        click(mut s, "Dictée", 11_000_000_000u64)
+        let all = asks(s)
+        assert all[all.len() - 2] is .UseDefaultFolder
+    }
+}
+
+test "an inaccessible folder cannot be chosen" {
+    provide { ui.WindowHost } {
+        let access: Map<str, bool> = Map.new()
+        access.insert("f1", false)
+        let m = drive_on()
+        m.settings.folder_access = .Some(access)
+        let s = on_page(m, ["Stockage et Google Drive", "Réunions"])
+        click(mut s, "Cours", 9_000_000_000u64)
+        assert last_ask(s) is .Some(.OpenDriveFolders)
+        // The row is told as disabled; its "Retirer" is not.
+        assert disabled(s, "Inaccessible") && !disabled(s, "Retirer Cours de la liste")
+    }
+}
+
+
+fn disabled(s: screens.Screen, wanted: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    nodes.any({ n => label_of(s.surface.inner.window, ui.Id { bits: n.id }) == wanted && (n.flags & ui.DISABLED) != 0u8 })
+}
+
+test "a new folder is named in a dialog that takes the focus; the picker stays here" {
+    provide { ui.WindowHost } {
+        let s = on_page(drive_on(), ["Stockage et Google Drive", "Réunions"])
+        click(mut s, "Autre dossier…", 8_000_000_000u64)
+        assert last_ask(s) is .Some(.OpenPicker) && says(s, "Ouvre le sélecteur Google")
+        click(mut s, "Nouveau dossier", 9_000_000_000u64)
+        let _ = frame(mut s, 9_100_000_000u64)
+        assert says(s, "Nom du dossier")
+        assert s.shown.settings.focus is .None && label_of(s.surface.inner.window, s.surface.inner.window.focused()) == "Nom du nouveau dossier"
+        click(mut s, "Créer", 10_000_000_000u64)
+        assert last_ask(s) is .Some(.OpenPicker)
+        s.shown.fields.write("Nom du nouveau dossier", "Stage")
+        s.surface.inner.window.invalidate()
+        let _ = frame(mut s, 11_000_000_000u64)
+        click(mut s, "Créer", 12_000_000_000u64)
+        assert last_ask(s) is .Some(.CreateFolder { .. }) && !says(s, "Nom du dossier") && says(s, "DOSSIERS CONNUS")
+        // The back closes the dialog before the page.
+        click(mut s, "Nouveau dossier", 13_000_000_000u64)
+        back_key(mut s, 14_000_000_000u64)
+        assert !says(s, "Nom du dossier") && says(s, "DOSSIERS CONNUS")
+    }
+}
+
+/// The height of the highest node of this name, in points.
+fn height(s: screens.Screen, wanted: str) -> f32 {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    let bytes = s.surface.inner.window.a11y.curr.name_bytes()
+    let found: f32 = 0.0
+    for n in nodes {
+        let at = n.label_at.to_u64()
+        if bytes[at..at + n.label_len.to_u64()] == std.bytes.of_str(wanted).view_of() { found = std.num.max<f32>(found, n.h) }
+    }
+    found
+}
+
+test "a row of one line is 46 dp high" {
+    provide { ui.WindowHost } {
+        let s = on_page(screens.Model { dark: false }, [])
+        // 28 dp around one line, 46 with the face of the phone.
+        assert near(28.0 + screens.Kit.new(false).line_box(ROW_TITLE), 46.0)
+        assert near(height(s, "Transcription"), 28.0 + 15.0 * TEST_FACE)
+        // The card cuts its first row inside its border of 1 dp.
+        assert near(height(s, "Boîtier"), 27.0 + 15.0 * TEST_FACE)
+    }
+}
+
+test "a screen reader hears which Drive folder is chosen" {
+    provide { ui.WindowHost } {
+        let s = on_page(drive_on(), ["Stockage et Google Drive", "Réunions"])
+        let (chosen, other) = (nodes_of(s, "Réunions"), nodes_of(s, "Cours"))
+        assert chosen.any({ n => (n.flags & ui.CHECKED) != 0u8 }) && !other.any({ n => (n.flags & ui.CHECKED) != 0u8 })
+    }
+}

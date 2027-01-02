@@ -1,0 +1,350 @@
+namespace records
+
+priv const PL_NAME: str = "20261111120000"
+priv const PL_OLDER: str = "20261110120000"
+
+priv fn pl_recording(kinds: [model.FileKind], on_box: bool) -> model.Recording {
+    let files = model.PhoneFiles {}
+    for k in kinds {
+        let f = model.PhoneFile { file_name: "Note-$PL_NAME.${k.ext()}", size: 100 }
+        match k {
+            .Mp3 => { files.mp3 = .Some(f) }
+            .Vtt => { files.vtt = .Some(f) }
+            .Md => { files.md = .Some(f) }
+        }
+    }
+    model.Recording { name: PL_NAME.clone(), r#type: .Note, size: 100, on_box, phone_files: move files, state: .OnBox }
+}
+
+priv fn pl_mp3() -> model.Recording { pl_recording([.Mp3], true) }
+
+priv fn pl_vtt() -> model.Recording { pl_recording([.Mp3, .Vtt], true) }
+
+priv fn pl_all() -> model.Recording { pl_recording([.Mp3, .Vtt, .Md], true) }
+
+priv fn pl_none() -> model.Recording { pl_recording([], true) }
+
+priv fn pl_task(name: str, phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "id-$name", recording_name: name.clone(), mp3_name: "Note-$name.mp3", vtt_name: "Note-$name.vtt",
+        folder_uri: "folder", mp3_sha256: "hash", server_address: "url", encrypted_key_ref: "ref", language: "fr",
+        model: "model", phase,
+    }
+}
+
+priv fn pl_suspended(name: str, phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    let t = pl_task(name, phase)
+    t.suspended = true
+    t.suspension_reason = .Some("suspendue")
+    t
+}
+
+priv fn pl_failed() -> model.TranscriptionTask {
+    let t = pl_task(PL_NAME, .Failed)
+    t.error = .Some("échec")
+    t
+}
+
+priv fn pl_work(phase: model.SynthesisPhase, next: Option<i64>, move context: Option<model.SynthesisContext>) -> model.SynthesisWork {
+    let why: Option<str> = if phase == .Suspended { .Some("suspendue") } else { .None }
+    model.SynthesisWork {
+        phase, md_name: "Note-$PL_NAME.md", replace_md: false, context, attempts: 1,
+        next_attempt_at_millis: next, staged_sha256: .None, suspension_reason: why,
+    }
+}
+
+priv fn pl_synth(phase: model.SynthesisPhase, suspended: bool) -> model.TranscriptionTask {
+    let t = if suspended { pl_suspended(PL_NAME, .Synthesizing) } else { pl_task(PL_NAME, .Synthesizing) }
+    t.synthesis = .Some(pl_work(phase, .None, .None))
+    t
+}
+
+priv fn pl_input(move recording: model.Recording) -> model.PipelineInput {
+    model.PipelineInput {
+        recording, local: model.LocalState {}, busy: model.Busy {}, drive: .None, connected: true,
+        synthesis_configured: true,
+    }
+}
+
+priv fn pl_with_tasks(move recording: model.Recording, move tasks: Vec<model.TranscriptionTask>) -> model.PipelineInput {
+    let i = pl_input(move recording)
+    i.local.transcription_tasks = move tasks
+    i
+}
+
+priv fn pl_with_errors(move recording: model.Recording, move errors: model.StepErrors) -> model.PipelineInput {
+    let i = pl_input(move recording)
+    i.local.errors.insert(PL_NAME.clone(), move errors)
+    i
+}
+
+priv fn pl_enabled(move recording: model.Recording) -> model.PipelineInput {
+    let i = pl_input(move recording)
+    i.local.drive_enabled = true
+    i
+}
+
+priv fn pl_recovering(move recording: model.Recording) -> model.PipelineInput {
+    let i = pl_input(move recording)
+    i.busy.recovering = .Some(PL_NAME.clone())
+    i
+}
+
+priv fn pl_provenance(move recording: model.Recording, status: model.ProvenanceStatus) -> model.PipelineInput {
+    let i = pl_input(move recording)
+    i.provenance = status
+    i
+}
+
+priv fn pl_unconfigured(move recording: model.Recording) -> model.PipelineInput {
+    let i = pl_input(move recording)
+    i.synthesis_configured = false
+    i
+}
+
+priv fn pl_run(input: model.PipelineInput) -> model.PipelinePresentation {
+    provide { model.Now.Memory } { calculate_pipeline(input) }
+}
+
+priv fn pl_step(input: model.PipelineInput, stage: model.PipelineStage) -> model.PipelineStep {
+    let p = pl_run(input)
+    for s in p.steps {
+        if s.stage == stage { return s.clone() }
+    }
+    p.steps[0].clone()
+}
+
+priv fn pl_action(input: model.PipelineInput) -> Option<model.PipelineAction> {
+    let p = pl_run(input)
+    let .Some(b) = p.button else { return .None }
+    .Some(b.action)
+}
+
+priv fn pl_button_is(input: model.PipelineInput, label: str, enabled: bool, secondary: bool) -> bool {
+    let p = pl_run(input)
+    let .Some(b) = p.button else { return false }
+    b.label == label && b.enabled == enabled && b.secondary == secondary
+}
+
+priv fn pl_reason(input: model.PipelineInput) -> str {
+    let p = pl_run(input)
+    let .Some(r) = p.reason else { return "" }
+    r.text.clone()
+}
+
+priv fn pl_copy(name: str, id: str) -> model.DriveFile { model.DriveFile { id: id.clone(), name: name.clone(), size: 10 } }
+
+priv fn pl_listing(entries: [model.DriveFile]) -> model.DriveListing {
+    let files: Map<str, i64> = Map.new()
+    for e in entries { files.insert(e.name.clone(), e.size) }
+    model.DriveListing { files, entries: entries.to_vec() }
+}
+
+priv fn pl_receipts(entries: [model.DriveFile], folder: str, id: str, sha: str) -> Vec<model.DriveReceipt> {
+    let to = model.DriveDestination { account: "account", folder_id: folder.clone() }
+    [
+        model.DriveReceipt {
+            destination: to.clone(), file_name: e.name.clone(),
+            drive_file_id: if id.is_empty() { e.id.clone() } else { id.clone() }, sha256: sha.clone(),
+        }
+        for e in entries
+    ]
+}
+
+priv fn pl_labels(input: model.PipelineInput) -> Vec<str> {
+    let p = pl_run(input)
+    [p.steps[0].label.clone(), p.steps[1].label.clone(), p.steps[2].label.clone()]
+}
+
+test "the stage table" {
+    let rec = pl_recovering(pl_mp3())
+    rec.local.errors.insert(PL_NAME.clone(), model.StepErrors { recover: .Some("erreur") })
+    assert pl_step(rec, .Phone).status == .Done
+    let running = pl_recovering(pl_none())
+    running.busy.recovering_percent = 40
+    assert pl_step(running, .Phone).label == "40 %"
+    assert pl_step(running, .Phone).status == .Running
+    let broken = pl_step(pl_with_errors(pl_none(), model.StepErrors { recover: .Some("coupure") }), .Phone)
+    assert broken.status == .Error && broken.reason == .Some("coupure")
+    assert pl_step(pl_input(pl_none()), .Phone).label == "Sur le boîtier"
+    assert pl_step(pl_input(pl_recording([], false)), .Phone).label == "Absent"
+    assert pl_step(pl_with_tasks(pl_vtt(), [pl_task(PL_NAME, .Tracking)]), .Vtt).label == "Transcription"
+    let half = pl_task(PL_NAME, .Tracking)
+    half.progress = .Some(0.429)
+    assert pl_step(pl_with_tasks(pl_mp3(), [half.clone()]), .Vtt).label == "42 %"
+    assert pl_run(pl_with_tasks(pl_mp3(), [half])).badge == "Transcription 42 %"
+    let cancel = pl_step(pl_with_tasks(pl_mp3(), [pl_task(PL_NAME, .CancelRequested)]), .Vtt)
+    assert cancel.status == .Running && cancel.label == "Annulation"
+    let queued = pl_step(pl_with_tasks(pl_mp3(), [pl_task(PL_OLDER, .Tracking), pl_task(PL_NAME, .Tracking)]), .Vtt)
+    assert queued.status == .Waiting && queued.label == "En attente"
+    assert queued.reason == .Some("2e dans la file. Aucun appel n'est parti.")
+    let failed = pl_step(pl_with_tasks(pl_mp3(), [pl_failed()]), .Vtt)
+    assert failed.status == .Error && failed.reason == .Some("échec")
+    let silent = pl_step(pl_with_tasks(pl_mp3(), [pl_task(PL_NAME, .Failed)]), .Vtt)
+    assert silent.reason == .Some("Transcription impossible.")
+    let stt = pl_step(pl_with_errors(pl_mp3(), model.StepErrors { transcribe: .Some("stt") }), .Vtt)
+    assert stt.status == .Error && stt.reason == .Some("stt")
+    assert pl_step(pl_input(pl_vtt()), .Vtt).status == .Done
+    assert pl_step(pl_input(pl_mp3()), .Vtt).label == "À faire"
+    let calling = pl_step(pl_with_tasks(pl_all(), [pl_synth(.Calling, false)]), .Md)
+    assert calling.status == .Running && calling.label == "Synthèse 1/3"
+    let behind = pl_with_tasks(pl_vtt(), [pl_task(PL_OLDER, .Tracking), pl_synth(.Calling, false)])
+    assert pl_step(behind, .Md).status == .Waiting
+    let stuck = pl_step(pl_with_tasks(pl_vtt(), [pl_synth(.Suspended, true)]), .Md)
+    assert stuck.status == .Error && stuck.label == "Suspendue"
+    let stale = pl_step(pl_provenance(pl_all(), .Stale), .Md)
+    assert stale.status == .Todo && stale.label == "Ancien VTT" && stale.reason == .Some("Cette synthèse utilise l'ancien VTT.")
+    assert pl_step(pl_provenance(pl_all(), .Current), .Md).status == .Done
+    assert pl_step(pl_unconfigured(pl_vtt()), .Md).label == "À configurer"
+    assert pl_step(pl_input(pl_vtt()), .Md).label == "À faire"
+    let sending = pl_enabled(pl_all())
+    sending.busy.sending = .Some(PL_NAME.clone())
+    assert pl_step(sending, .Drive).status == .Running
+    let refused = pl_enabled(pl_all())
+    refused.local.errors.insert(PL_NAME.clone(), model.StepErrors { send: .Some("erreur") })
+    assert pl_step(refused, .Drive).status == .Error
+    assert pl_step(pl_input(pl_all()), .Drive).label == "Désactivé"
+    assert pl_step(pl_enabled(pl_all()), .Drive).label == "À faire"
+}
+
+test "the next attempt time is shown only for a ready synthesis" {
+    let at: i64 = 3_600_000 * 14 + 60_000 * 5
+    let ready = pl_task(PL_NAME, .Synthesizing)
+    ready.synthesis = .Some(pl_work(.Ready, .Some(at), .None))
+    assert pl_step(pl_with_tasks(pl_vtt(), [ready]), .Md).reason == .Some("Nouvelle tentative à 14:05")
+    let calling = pl_task(PL_NAME, .Synthesizing)
+    calling.synthesis = .Some(pl_work(.Calling, .Some(at), .None))
+    assert pl_step(pl_with_tasks(pl_vtt(), [calling]), .Md).reason.is_none()
+}
+
+test "the primary action table" {
+    assert pl_action(pl_with_tasks(pl_mp3(), [pl_task(PL_NAME, .Tracking)])) == .Some(.CancelVtt)
+    assert pl_action(pl_with_tasks(pl_vtt(), [pl_synth(.Calling, false)])) == .Some(.CancelMd)
+    let queued = pl_with_tasks(pl_mp3(), [pl_task(PL_OLDER, .Tracking), pl_task(PL_NAME, .Tracking)])
+    assert pl_button_is(queued, "Retirer de la file", true, true)
+    assert pl_action(pl_recovering(pl_none())).is_none()
+    assert pl_action(pl_with_errors(pl_none(), model.StepErrors { recover: .Some("coupure") })) == .Some(.RetryRecovery)
+    assert pl_action(pl_input(pl_none())) == .Some(.Recover)
+    let offline = pl_input(pl_none())
+    offline.connected = false
+    assert pl_button_is(offline, "Récupérer", false, false)
+    assert pl_action(pl_with_tasks(pl_mp3(), [pl_failed()])) == .Some(.RetryVtt)
+    assert pl_action(pl_input(pl_mp3())) == .Some(.CreateVttAndMd)
+    assert pl_action(pl_input(pl_recording([.Mp3, .Md], true))) == .Some(.CreateVtt)
+    assert pl_action(pl_with_tasks(pl_vtt(), [pl_synth(.Suspended, true)])) == .Some(.RetryMd)
+    assert pl_action(pl_unconfigured(pl_vtt())) == .Some(.OpenSettings)
+    assert pl_action(pl_input(pl_vtt())) == .Some(.CreateMd)
+    assert pl_action(pl_provenance(pl_all(), .Stale)) == .Some(.RedoMd)
+    let refused = pl_enabled(pl_all())
+    refused.local.errors.insert(PL_NAME.clone(), model.StepErrors { send: .Some("erreur") })
+    assert pl_action(refused) == .Some(.RetrySend)
+    assert pl_action(pl_enabled(pl_all())) == .Some(.Send)
+    assert pl_action(pl_input(pl_all())).is_none()
+    assert pl_action(pl_input(pl_recording([], false))).is_none()
+    let documents = pl_enabled(pl_recording([.Vtt, .Md], false))
+    assert pl_action(documents) == .Some(.Send)
+}
+
+test "a suspended synthesis retries only with its context" {
+    let bare = pl_with_tasks(pl_vtt(), [pl_synth(.Suspended, true)])
+    assert pl_button_is(bare, "Relancer le MD", false, false)
+    assert pl_reason(bare) == "Relance indisponible : contexte de synthèse incomplet."
+    let context = model.SynthesisContext {
+        base_url: "u", credential_ref: "r", model: "m", prompt_template: "p",
+        metadata: model.PromptMetadata { r#type: "Note", date: "d", duree: "1 s" },
+        system_prompt: .Some("consigne"), vtt_sha256: .Some("abc"),
+    }
+    let ready = pl_suspended(PL_NAME, .Synthesizing)
+    ready.synthesis = .Some(pl_work(.Suspended, .None, .Some(context.clone())))
+    assert can_retry_suspended_synthesis(ready)
+    let input = pl_with_tasks(pl_vtt(), [ready.clone()])
+    assert pl_button_is(input, "Relancer le MD", true, false)
+    assert pl_reason(input) == "suspendue"
+    let blank = context.clone()
+    blank.system_prompt = .Some(" ")
+    ready.synthesis = .Some(pl_work(.Suspended, .None, .Some(blank.clone())))
+    assert !can_retry_suspended_synthesis(ready)
+    let staged = pl_work(.Suspended, .None, .Some(blank))
+    staged.staged_sha256 = .Some("s")
+    ready.synthesis = .Some(staged)
+    assert can_retry_suspended_synthesis(ready)
+    ready.phase = .Tracking
+    assert !can_retry_suspended_synthesis(ready)
+}
+
+test "the queue rank ignores suspended, terminal and cancelling tasks" {
+    let names = ["20261109120000", "20261110120000", PL_NAME.clone()]
+    for index in 0..3 {
+        let tasks: Vec<model.TranscriptionTask> = [
+            pl_suspended("20261101120000", .Tracking), pl_task("20261102120000", .Completed),
+            pl_task(names[2], .Tracking), pl_task(names[0], .Tracking), pl_task(names[1], .Tracking),
+        ]
+        let r = pl_mp3()
+        r.name = names[index].clone()
+        assert pl_run(pl_with_tasks(r, move tasks)).queue_rank == .Some((index + 1).to_i32())
+    }
+    let both: Vec<model.TranscriptionTask> = [pl_task(PL_OLDER, .CancelRequested), pl_task(PL_NAME, .Tracking)]
+    let current = pl_with_tasks(pl_mp3(), both.clone())
+    assert pl_run(current).queue_rank == .Some(1)
+    assert pl_action(current) == .Some(.CancelVtt)
+    let r = pl_mp3()
+    r.name = PL_OLDER.clone()
+    let cancelling = pl_with_tasks(r, move both)
+    assert pl_run(cancelling).queue_rank.is_none()
+    assert pl_button_is(cancelling, "Annulation en cours", false, true)
+}
+
+test "uncertain or incomplete submissions can only be abandoned" {
+    for phase in [model.TranscriptionPhase.UnknownSubmission, model.TranscriptionPhase.Submitting] {
+        let input = pl_with_tasks(pl_mp3(), [pl_suspended(PL_NAME, phase)])
+        assert pl_button_is(input, "Abandonner cet envoi", true, true)
+        assert pl_step(input, .Vtt).label == "Envoi incertain"
+        assert pl_reason(input) == "La demande a peut-être été reçue. Vérifie le serveur, puis abandonne cet envoi pour pouvoir relancer."
+    }
+    let abandoned = pl_task(PL_NAME, .Cancelled)
+    abandoned.error = .Some("arrêt non confirmé")
+    let again = pl_with_tasks(pl_mp3(), [abandoned])
+    assert pl_step(again, .Vtt).status == .Todo
+    assert pl_action(again) == .Some(.CreateVttAndMd)
+    let invalid = pl_suspended(PL_NAME, .Tracking)
+    invalid.encrypted_key_ref = ""
+    let input = pl_with_tasks(pl_mp3(), [invalid])
+    assert pl_button_is(input, "Abandonner la tâche", true, true)
+    assert pl_step(input, .Vtt).label == "Contexte incomplet"
+    assert pl_reason(input) == "Le contexte de transcription est incomplet. Abandonne cette tâche pour pouvoir relancer."
+}
+
+test "waiting settings show their reason and lead to them" {
+    let request = model.AutomaticProcessingRequest {
+        id: "id", recording_name: PL_NAME.clone(), folder_uri: "folder", phase: .WaitingSettings,
+        reason: .Some("Le dossier du téléphone a changé."),
+    }
+    let waiting = pl_input(pl_mp3())
+    waiting.local.phone_tree_uri = .Some("folder")
+    waiting.local.automatic_processing_requests = [request.clone()]
+    let shown = pl_run(waiting)
+    assert shown.steps[1].status == .Waiting && shown.steps[1].label == "À configurer"
+    assert pl_reason(waiting) == "Le dossier du téléphone a changé."
+    assert pl_action(waiting) == .Some(.OpenSettings)
+    assert shown.badge == "En attente"
+    assert settings_destination(shown, waiting) == .Transcription
+    let moved = waiting.clone()
+    moved.local.phone_tree_uri = .Some("other")
+    assert settings_destination(pl_run(moved), moved) == .Storage
+    let synthesis = pl_unconfigured(pl_vtt())
+    assert settings_destination(pl_run(synthesis), synthesis) == .Synthesis
+    let recovering = waiting.clone()
+    recovering.busy.recovering = .Some(PL_NAME.clone())
+    assert pl_action(recovering).is_none()
+    assert pl_step(recovering, .Vtt).status != .Waiting
+    let active = waiting.clone()
+    active.local.transcription_tasks = [pl_task(PL_NAME, .Tracking)]
+    assert pl_step(active, .Vtt).status == .Running
+    assert pl_action(active) == .Some(.CancelVtt)
+    let other = waiting.clone()
+    let elsewhere = request.clone()
+    elsewhere.recording_name = "other"
+    other.local.automatic_processing_requests = [elsewhere]
+    assert pl_step(other, .Vtt).status == .Todo
+}
+

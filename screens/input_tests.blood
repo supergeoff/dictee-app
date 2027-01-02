@@ -1,0 +1,53 @@
+/// Real pointer events on components: what they send.
+namespace screens
+
+struct Bench {
+    gesture: screens.Gesture = screens.Gesture {}
+    got: Vec<screens.Act> = []
+}
+
+impl ui.App<screens.Act> for screens.Bench {
+    fn draw(b: screens.Bench, mut v: ui.View<screens.Act>) {
+        let k = screens.Kit.new(false)
+        v.col("body", ui.Box { h: .Fill }) { mut v =>
+            swipe_row(mut v, k, "row", "Réunion d'essai", 1u64, b.gesture.offset(1u64, 0u64), .Ask { msg: .Connect }, .Some(.Ask { msg: .Refresh }),
+                .Some(screens.Swipe { right: .Ask { msg: .Search }, left: .Ask { msg: .Retry } }), .None) { mut v =>
+                recording_row(mut v, k, "face", screens.RecordingRow { title: "Réunion d'essai", detail: "14:02", badge: "Prêt", steps: [] })
+            }
+        }
+    }
+
+    fn on(mut b: screens.Bench, msg: screens.Act, mut _cmds: ui.Cmds<screens.Act>) {
+        match msg.clone() {
+            .Drag { touch, event } => if b.gesture.drag(move touch, event, 0u64) is .Some(next) { b.got.push(move next) },
+            other => b.got.push(move other),
+        }
+    }
+}
+
+/// Presses at x 100, moves by `dx`, releases; returns what was asked.
+fn stroke(dx: i32) -> Vec<screens.Act> needs { ui.WindowHost } {
+    let surface = ui.android.Surface.new<screens.Act>(512u64, .Light)
+    let b = screens.Bench {}
+    let steps: [(u32, i32); 4] = [(ui.engine.EV_RESIZE, 0), (ui.engine.EV_DOWN, 0), (ui.engine.EV_MOVE, dx), (ui.engine.EV_UP, dx)]
+    for i in 0..4u64 {
+        let (kind, by) = steps[i]
+        let a: i32 = if kind == ui.engine.EV_RESIZE { 320 * 16 } else { (100 + by) * 16 }
+        let y: i32 = if kind == ui.engine.EV_RESIZE { 400 * 16 } else { 30 * 16 }
+        ui.android.route(mut surface.inner.window, mut b, ui.engine.HostEvent { kind, mods: 0u32, a, b: y, t_ns: i })
+        surface.step(b, 0u64)
+    }
+    move b.got
+}
+
+test "a row taps, swipes right to delete and left to process" {
+    provide { ui.WindowHost } {
+        let tap = stroke(0)
+        assert tap.len() == 1u64 && tap[0u64] is .Ask { msg: .Connect }
+        let right = stroke(220)
+        assert right.len() == 1u64 && right.all({ a => a is .Ask { msg: .Search } })
+        let left = stroke(-220)
+        assert left.len() == 1u64 && left.all({ a => a is .Ask { msg: .Retry } })
+        assert stroke(40).len() == 0u64
+    }
+}

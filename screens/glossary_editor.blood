@@ -1,0 +1,59 @@
+/// The complementary glossary: each line of the draft is a bubble.
+namespace screens
+
+fn glossary_editor(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let draft = s.settings.transcription
+    let enabled = draft.initialized && !draft.saving
+    let entries = work.glossary_entries(draft.glossary)
+    v.col("glossary", ui.Box { gap: 8.0 }) { mut v =>
+        para(mut v, k, "title", "Glossaire complémentaire", LABEL, k.t.text)
+        caption(mut v, k, "help", "Ajoute un terme par ligne, par exemple : Terme (souvent entendu : a, b). Ce vocabulaire complète le glossaire du serveur s’il en possède un, sinon il sert d’indice de vocabulaire.")
+        form_field(mut v, k, s.fields, TERM_FIELD, draft.initialized, page_width(s, v.width()) - 32.0)
+        button(mut v, k, "add", screens.Button { label: "Ajouter", kind: .Secondary,
+            enabled: enabled && !model.is_blank(draft.glossary_input) }, .Settings { msg: .AddTerm })
+        bubbles(mut v, k, entries, enabled)
+        caption(mut v, k, "count", work.glossary_counter(draft.glossary))
+        if work.glossary_has_advisory(work.glossary_append(draft.glossary, draft.glossary_input)) {
+            caption(mut v, k, "advisory", work.GLOSSARY_ADVISORY)
+        }
+    }
+}
+
+priv const BUBBLE_MAX: f32 = 320.0
+/// The leading padding and the remove target of a bubble.
+priv const BUBBLE_CHROME: f32 = 60.0
+/// What keeps the rounding of a measure from breaking the line.
+priv const BUBBLE_GUARD: f32 = 0.2
+
+priv fn bubbles(mut v: ui.View<screens.Act>, k: screens.Kit, entries: Vec<str>, enabled: bool) {
+    // Its place stays under the button, empty.
+    if entries.is_empty() {
+        v.col("bubbles", ui.Box {}) { _ => }
+        return
+    }
+    let font = k.font(BODY_SM)
+    let room = v.width() - 32.0 - k.insets.left - k.insets.right
+    let widths = [std.num.min<f32>(v.measure_text(e, font) + BUBBLE_CHROME + BUBBLE_GUARD, BUBBLE_MAX) for e in entries]
+    wrapped(mut v, "bubbles", ui.Box { gap: 8.0 }, widths.view_of(), room) { mut v, i =>
+        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.secondary)), radius: RADIUS })
+        v.row("bubble$i", ui.Box { w: .Fixed { pt: widths[i] }, align: .Center, style }) { mut v =>
+            v.col("text", ui.Box { pad: ui.Insets { left: 12.0, right: 0.0, top: 8.0, bottom: 8.0 } }) { mut v =>
+                para(mut v, k, "value", entries[i], BODY_SM, k.t.text)
+            }
+            let owner = v.scope_id().child("remove")
+            let look = v.style(k.pressable(owner, k.t.secondary, ui.Style { radius: RADIUS }))
+            v.row("remove", ui.Box { w: .Fixed { pt: TOUCH }, h: .Hug, min_h: TOUCH, align: .Center,
+                justify: .Center }) { mut v =>
+                v.col("face", ui.Box { w: .Hug, pad: ui.Insets.all(12.0), style: look }) { mut v =>
+                    label(mut v, k, "cross", "×", BODY, k.t.text_secondary)
+                    v.decorative()
+                }
+            }
+            let what = "Retirer ${entries[i]}"
+            if enabled {
+                v.on_click(.Settings { msg: .RemoveTerm { index: i } })
+                v.describe_label(what)
+            } else { told_disabled(mut v, what) }
+        }
+    }
+}

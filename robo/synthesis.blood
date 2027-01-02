@@ -1,0 +1,140 @@
+/// The TextView of the synthesis over the view of the activity: its styles, a link that opens, and a menu in front.
+namespace robo
+
+priv const TEXT_VIEW: str = "android/widget/TextView"
+
+@export("Java_top_supergeoff_dictee_RoboSynthesis_showsStylesOpensLinksAndHidesBehindAMenu")
+pub fn synthesis_shown(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (around, under) = screen_of()?
+            let frame = screens.DocumentFrame {
+                shown: screens.markdown_text("[un lien](https://exemple.invalid/a)\n\n# Bilan\n\n**gras** *penché*\n\n- un"),
+                x: 16.0, y: 200.0, width: 300.0, clip_top: 0.0, clip_bottom: 400.0, ink: 0xFF101010u32,
+            }
+            app.place_document(engine, .Some(frame.clone()))
+            until("vue posée") { => try { children(around)? == under + 1 } catch { e => droid.died(e) } }
+            let view = droid.obj(around, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: under }])?
+            let written = droid.obj(view, "$TEXT_VIEW.getText()Ljava/lang/CharSequence;", [])?
+            let plain = droid.text(written, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? ""
+            assert plain == "un lien\n\nBilan\n\ngras penché\n\n• un"
+            for (class, count) in [("URLSpan", 1u64), ("StyleSpan", 3u64), ("RelativeSizeSpan", 1u64)] {
+                let spans = droid.obj(written, "android/text/Spanned.getSpans(IILjava/lang/Class;)[Ljava/lang/Object;", [
+                    .Int { v: 0 }, .Int { v: droid.int(written, "java/lang/CharSequence.length()I", [])? }, .Obj { o: droid.Java.class("android/text/style/$class")? },
+                ])?
+                assert droid.Java.items(spans).len() == count
+            }
+            assert droid.bool(view, "$TEXT_VIEW.isTextSelectable()Z", [])?
+
+            // A tap on the link asks Android to open it.
+            let height = droid.int(view, "android/view/View.getMeasuredHeight()I", [])?
+            droid.unit(view, "android/view/View.layout(IIII)V", [.Int { v: 0 }, .Int { v: 0 }, .Int { v: 300 }, .Int { v: height }])?
+            touch(view, 0, 10.0)?
+            touch(view, 1, 10.0)?
+            waited(1000)?
+            let shadow = droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Application;)Lorg/robolectric/shadows/ShadowApplication;",
+                [.Obj { o: droid.Java.app() }])?.as_obj()
+            let started = droid.obj(shadow, "org/robolectric/shadows/ShadowApplication.getNextStartedActivity()Landroid/content/Intent;", [])?
+            assert !started.is_null()
+            assert droid.text(started, "android/content/Intent.getDataString()Ljava/lang/String;", [])? == .Some("https://exemple.invalid/a")
+
+            // Behind a menu it is gone, then back at its place.
+            app.place_document(engine, .Some(screens.DocumentFrame { covered: true, ..frame.clone() }))
+            until("texte masqué") { => try { shown_as(view)? == 4 } catch { e => droid.died(e) } }
+            let top = droid.Java.call(view, "android/view/View.getY()F", [])?.as_float()
+            app.place_document(engine, .Some(frame.clone()))
+            until("texte revenu") { => try { shown_as(view)? == 0 } catch { e => droid.died(e) } }
+            assert droid.Java.call(view, "android/view/View.getY()F", [])?.as_float() == top
+
+            // An address written as plain text, of a scheme that does not open, stays text.
+            app.place_document(engine, .Some(screens.DocumentFrame { shown: screens.markdown_text("rtsp://exemple.invalid/b"), ..frame.clone() }))
+            until("autre texte") { => try { droid.int(droid.obj(view, "$TEXT_VIEW.getText()Ljava/lang/CharSequence;", [])?, "java/lang/CharSequence.length()I", [])? == 24 } catch { e => droid.died(e) } }
+            let spans = droid.obj(droid.obj(view, "$TEXT_VIEW.getText()Ljava/lang/CharSequence;", [])?,
+                "android/text/Spanned.getSpans(IILjava/lang/Class;)[Ljava/lang/Object;",
+                [.Int { v: 0 }, .Int { v: 24 }, .Obj { o: droid.Java.class("android/text/style/URLSpan")? }])?
+            assert droid.Java.items(spans).len() == 0
+
+            app.place_document(engine, .None)
+            until("vue retirée") { => try { children(around)? == under } catch { e => droid.died(e) } }
+            passed("RoboSynthesis.showsStylesOpensLinksAndHidesBehindAMenu")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboSynthesis_aDragFromALinkScrollsThePageAndSelectsNothing")
+pub fn synthesis_dragged(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let view = linked(engine)?
+            awake(droid.obj(view, "android/view/View.getTag()Ljava/lang/Object;", [])?)?
+            put_property("robo.touched", "")?
+            touch(view, 0, 10.0)?
+            for i in 1..6 { touch(view, 2, 10.0 + 40.0 * i.to_f32())? }
+            waited(1000)?
+            touch(view, 1, 210.0)?
+            // Kind 6 is a scroll.
+            until("page qui défile") { => try { touches_heard()?.contains(" 6/") || touches_heard()?.starts_with("6/") } catch { e => droid.died(e) } }
+            assert !droid.bool(view, "$TEXT_VIEW.hasSelection()Z", [])?
+            passed("RoboSynthesis.aDragFromALinkScrollsThePageAndSelectsNothing")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboSynthesis_aLongPressSelects")
+pub fn synthesis_held(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let view = linked(engine)?
+            touch(view, 0, 10.0)?
+            waited(1000)?
+            touch(view, 1, 10.0)?
+            assert droid.bool(view, "$TEXT_VIEW.hasSelection()Z", [])?
+            passed("RoboSynthesis.aLongPressSelects")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The content of the screen of the application, and how many views it holds before the text.
+priv fn screen_of() -> (droid.Obj, i32) needs { droid.Java } fails { droid.Thrown } {
+    let (_, activity) = component("Activity", "MainActivity", "setup")?
+    // `android.R.id.content`.
+    let content = droid.obj(activity, "android/app/Activity.findViewById(I)Landroid/view/View;", [.Int { v: 0x01020002 }])?
+    let around = droid.obj(content, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 0 }])?
+    (around, children(around)?)
+}
+
+/// A link placed and laid out.
+priv fn linked(engine: u64) -> droid.Obj needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let (around, under) = screen_of()?
+    app.place_document(engine, .Some(screens.DocumentFrame {
+        shown: screens.markdown_text("[un lien](https://exemple.invalid/a)"),
+        x: 16.0, y: 200.0, width: 300.0, clip_top: 0.0, clip_bottom: 400.0, ink: 0xFF101010u32,
+    }))
+    until("vue posée") { => try { children(around)? == under + 1 } catch { e => droid.died(e) } }
+    let view = droid.obj(around, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: under }])?
+    let height = droid.int(view, "android/view/View.getMeasuredHeight()I", [])?
+    droid.unit(view, "android/view/View.layout(IIII)V", [.Int { v: 0 }, .Int { v: 0 }, .Int { v: 300 }, .Int { v: height }])?
+    view
+}
+
+priv fn touch(view: droid.Obj, action: i32, y: f32) needs { droid.Java } fails { droid.Thrown } {
+    let event = droid.Java.static_call("android/view/MotionEvent.obtain(JJIFFI)Landroid/view/MotionEvent;",
+        [.Long { v: 0 }, .Long { v: 10 }, .Int { v: action }, .Float { v: 20.0 }, .Float { v: y }, .Int { v: 0 }])?.as_obj()
+    let _ = droid.bool(view, "android/view/View.dispatchTouchEvent(Landroid/view/MotionEvent;)Z", [.Obj { o: event }])?
+}
+
+/// The view of the page takes no touch before its window is drawn, which this machine cannot do: as if it were, with
+/// 1 pixel for 1 dp.
+priv fn awake(host: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let class = droid.Java.class("org/bloodlang/ui/BloodView")?
+    for (name, set, value) in [("ready", "setBoolean(Ljava/lang/Object;Z)V", droid.Arg.Bool { v: true }), ("density", "setFloat(Ljava/lang/Object;F)V", .Float { v: 1.0 })] {
+        let field = droid.obj(class, "java/lang/Class.getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;", [.Text { s: name.clone() }])?
+        droid.unit(field, "java/lang/reflect/Field.setAccessible(Z)V", [.Bool { v: true }])?
+        droid.unit(field, "java/lang/reflect/Field.$set", [.Obj { o: host }, value.clone()])?
+    }
+}
+
+priv fn shown_as(view: droid.Obj) -> i32 needs { droid.Java } fails { droid.Thrown } { droid.int(view, "android/view/View.getVisibility()I", [])? }

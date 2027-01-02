@@ -1,0 +1,83 @@
+/// The open recording: its documents, its player and its requests.
+namespace app
+
+/// The page was opened or left: nothing is read yet.
+pub fn show_recording(core: app.Core, name: Option<str>) needs { model.Bell } {
+    core.live.update({ mut v =>
+        v.record_name = name.clone()
+        v.deletion_cuts_player = false
+        v.document = .Reading
+        v.transcript = .Reading
+    })
+}
+
+priv fn read_bytes(folder: str, name: str) -> Vec<u8> needs { model.Folder } fails { model.Failed } {
+    let handle = model.Folder.open(folder, name)?
+    defer model.Folder.close(handle)
+    let out: Vec<u8> = []
+    loop {
+        let part = model.Folder.read(handle, 65_536)?
+        if part.is_empty() { break }
+        for b in part { out.push(b) }
+    }
+    out
+}
+
+/// The MD and the status of what it was made from.
+priv fn read_document(local: model.LocalState, md: str, vtt: Option<str>) -> model.SynthesisDocument
+needs { model.Folder } fails { model.Failed } {
+    let .Some(folder) = local.phone_tree_uri else { fail model.Failed { why: .Phone, message: PHONE_FOLDER_LOST.clone() } }
+    let md_hash = work.file_sha256(folder, md)?
+    let markdown = std.text.from_utf8_lossy(read_bytes(folder, md)?)
+    let vtt_hash: Option<str> = .None
+    if vtt is .Some(name) {
+        vtt_hash = (try work.file_sha256(folder, name)).ok()
+    }
+    let provenance = provenance_of(local, md)
+    let status = work.provenance_status(provenance.clone(), folder, vtt_hash.clone(), .Some(md_hash))
+    let made_by: Option<str> = .None
+    if status != .Unknown && provenance is .Some(p) { made_by = .Some(p.model.clone()) }
+    model.SynthesisDocument { markdown, status, model: made_by }
+}
+
+/// The cues of the VTT, its speakers and where each first speaks. The file is left as it is.
+priv fn read_transcript(local: model.LocalState, vtt: str) -> screens.TranscriptRead
+needs { model.Folder } fails { model.Failed } {
+    let .Some(folder) = local.phone_tree_uri else { fail model.Failed { why: .Phone, message: PHONE_FOLDER_LOST.clone() } }
+    let bytes = read_bytes(folder, vtt)?
+    let cues = work.parse_vtt(bytes.view_of())?
+    let speakers = work.speaker_labels(bytes.view_of())?
+    let first_cue_ms: Vec<(model.SpeakerLabel, i64)> =
+        [(c.label.clone(), c.start_ms) for c in work.speaker_first_cue_starts(bytes.view_of())?]
+    .Read { cues, speakers, first_cue_ms }
+}
+
+/// Reads the MD and the VTT of the open recording; an answer for another page is dropped. Until it comes the synthesis is
+/// not read, and says "Lecture…" when that lasts; the transcript stays.
+pub fn read_record(core: app.Core, name: str, md: Option<str>, vtt: Option<str>)
+needs { model.Folder, model.Bell } {
+    // Numbered before the state is read: the last reading has the newest one.
+    let mine = core.live.with({ mut v =>
+        v.record_reads += 1
+        if v.record_name is .Some(open) && open == name { v.document = .Reading }
+        v.record_reads
+    })
+    model.Bell.ring()
+    let local = core.repo.get()
+    let document: screens.DocumentRead = .Reading
+    if md is .Some(file) {
+        document = .Unreadable
+        if (try read_document(local, file, vtt.clone())) is .Ok(found) { document = .Read { document: found.clone() } }
+    }
+    let transcript: screens.TranscriptRead = .Reading
+    if vtt is .Some(file) {
+        transcript = .Unreadable
+        if (try read_transcript(local, file)) is .Ok(found) { transcript = found.clone() }
+    }
+    core.live.update({ mut v =>
+        if v.record_reads == mine && v.record_name is .Some(open) && open == name {
+            v.document = document.clone()
+            v.transcript = transcript.clone()
+        }
+    })
+}

@@ -1,0 +1,390 @@
+/// The engine: one thread that owns the state of the application and handles the events in their order. It never
+/// blocks: what waits goes to a task as an `Order`, what only the main thread may do goes back to it as a chore.
+namespace app
+
+/// What a `Task` runs, by its `id`.
+pub const ENGINE: i64 = 0
+pub const HELLO: i64 = 1
+pub const CHORES: i64 = 2
+pub const KEEPER: i64 = 3
+
+/// The models are published once per frame at most.
+priv const FRAME_NS: u64 = 16_666_667
+
+/// The layers that `host` provides.
+pub bundle Machine = {
+    state.Disk, state.Alerts, state.Journal, model.Log, model.Bell, std.sys.Clock, std.sys.Fs, std.sys.Net,
+    std.sys.Random, std.tasks.Tasks, model.Now
+}
+
+/// The layers that the engine provides to itself, once for its life.
+pub bundle LiveMachine = {
+    model.Folder, model.Keys, model.Ids, net.Http, work.Stt, work.Llm, work.Schedule, work.Told, app.Phone,
+    app.Screenless, droid.ble.Radio, app.Scanner
+}
+
+/// What a task does. It owns its `world` and releases it.
+linear enum Order {
+    Start { files: str, version: str, release: str }
+    Load
+    Run { world: app.World, job: app.Job }
+    /// A run of the periodic job.
+    Resume { world: app.World, run: u64, local_id: str, stop: app.JobStop }
+}
+
+linear struct Engine {
+    handle: u64
+    files: str
+    cell: app.LiveCell
+    world: Option<app.World> = .None
+    /// The state is being loaded again.
+    retrying: bool = false
+    system_dark: bool = false
+    version: str
+    /// The open recording and its player.
+    record: app.RecordPlayer = app.RecordPlayer {}
+    /// The activities between `onStart` and `onStop`.
+    started: u64 = 0
+    /// The last start of the service, to stop it.
+    start_id: Option<i32> = .None
+    runs: app.JobRuns
+    /// The answers that came before the state was read.
+    early: Vec<app.Answered> = []
+    orders: std.sync.Sink<Order>
+    /// The same, to the one task that keeps the order.
+    writes: std.sync.Sink<Order>
+    /// Orders not yet given to a task.
+    waiting: u64 = 0
+    /// Something shown may have changed.
+    dirty: bool = true
+    next_frame: u64 = 0
+}
+
+/// What Android calls before anything else.
+pub fn create(ctx: droid.Context, this: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(this, "android/app/Application.onCreate()V", [])?
+    droid.Java.set_static_long("top/supergeoff/dictee/App.engine:J", open(ctx).to_i64())?
+    let _ = start_thread(KEEPER, "keeper")?
+}
+
+priv fn start_thread(id: i64, name: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let thread = droid.Java.make("java/lang/Thread(Ljava/lang/Runnable;Ljava/lang/String;)",
+        [.Obj { o: task(id)? }, .Text { s: name.clone() }])?
+    droid.unit(thread, "java/lang/Thread.start()V", [])?
+    thread
+}
+
+/// Starts the engine on its own thread. It never ends but by a mistake, which would leave the app open and deaf:
+/// the process ends then.
+pub fn keep_engine() needs { droid.Java } fails { droid.Thrown } {
+    let thread = start_thread(ENGINE, "engine")?
+    droid.unit(thread, "java/lang/Thread.join()V", [])?
+    droid.log_error("engine")
+    let _ = droid.Java.static_call("java/lang/System.exit(I)V", [.Int { v: 10 }])?
+}
+
+/// Runs until the process ends. `files` is the private directory of the app.
+pub fn run(handle: u64, files: str) needs { Machine, droid.Java } {
+    let client = droid.scoped() { try { droid.Java.keep(droid.authorization_client()?) } catch { e => droid.died(e) } }
+    provide { droid.Folder.Live, droid.Keys.Live, app.Ids.Live, tls.Unaudited, app.Paths, app.SubjectText.Vtt } {
+        provide { net.Http.Live(net.android_cert_dirs(), false, net.removed_certs_dir(droid.user_id())) } {
+            provide { work.Stt.Live(7_200_000), work.Llm.Live(7_200_000), work.Schedule.Live, work.Told.Live(handle) } {
+                provide { droid.ble.Radio.Live } {
+                    provide { app.Phone.Live(handle), app.Screenless.Live(handle), app.Scanner.Live } {
+                        serve(handle, files, client)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn serve(handle: u64, files: str, client: droid.Obj) needs { Machine, LiveMachine, droid.Java } {
+    let .Some(inbox) = with(handle, { mut s => std.mem.replace(mut s.inbox, .None) }) else { return }
+    defer inbox.release()
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded()
+    let writes: std.sync.Channel<Order> = std.sync.Channel.unbounded()
+    let loaded: std.sync.Channel<state.Repo> = std.sync.Channel.unbounded()
+    let idle = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { write_in_order(handle, writes, loaded) })
+        let e = Engine { handle, files: files.clone(), cell: app.LiveCell.new(), version: droid.version_name(),
+            orders: orders.sink(), writes: writes.sink(), runs: app.JobRuns.new() }
+        hand(mut e, .Start { files: files.clone(), version: e.version.clone(), release: droid.android_release() })
+        hand(mut e, .Load)
+        loop {
+            while e.waiting > 0 {
+                e.waiting -= 1
+                // A task that waits takes it, else a new one.
+                if idle.load(.SeqCst) > 0 { let _ = idle.fetch_sub(1, .SeqCst) }
+                else { tasks.push_linear(fork { obey(handle, orders, loaded, idle) }) }
+            }
+            let now = std.sys.Clock.now()
+            if e.dirty && now >= e.next_frame {
+                droid.Java.enter()
+                publish(mut e)
+                droid.Java.leave()
+                e.next_frame = now + FRAME_NS
+            }
+            let patience = if e.dirty { e.next_frame.saturating_sub(std.sys.Clock.now()) } else { std.u64.MAX }
+            let playing = e.record.player is .Some(p) && p.state.playing
+            if playing { patience = std.num.min(patience, droid.PLAYBACK_POLL_MS * 1_000_000) }
+            match move inbox.recv_timeout(patience) {
+                .Ok(event) => {
+                    droid.Java.enter()
+                    handled(mut e, client, loaded, move event)
+                    droid.Java.leave()
+                }
+                .Err(why) => if why is .Closed { break }
+                else if playing {
+                    droid.Java.enter()
+                    poll_player(mut e)
+                    droid.Java.leave()
+                }
+            }
+        }
+        e.end()
+        orders.close()
+        writes.close()
+        tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+    }
+    orders.close_drain({ move left => drop_order(move left) })
+    writes.close_drain({ move left => drop_order(move left) })
+    loaded.close_drain({ move left => drop_loaded(move left) })
+    droid.Java.release(client)
+}
+
+fn hand(mut e: Engine, move order: Order) {
+    send_order(e.orders, move order)
+    e.waiting += 1
+}
+
+/// Gives a job to a task. Before the state is read there is nothing to work with.
+fn launch(mut e: Engine, move job: app.Job) {
+    let .Some(world) = e.world else { return }
+    let ordered = job.in_order()
+    let order = Order.Run { world: world.share(), job: move job }
+    if ordered { send_order(e.writes, move order) } else { hand(mut e, move order) }
+}
+
+/// The channel closes only when the engine ends.
+priv fn send_order(sink: std.sync.Sink<Order>, move order: Order) {
+    match move sink.send(move order) {
+        .Ok(()) => ()
+        .Err(refused) => match move refused {
+            .Full { item } => drop_order(move item)
+            .Closed { item } => drop_order(move item)
+        }
+    }
+}
+
+priv fn obey(handle: u64, orders: std.sync.Channel<Order>, loaded: std.sync.Channel<state.Repo>,
+    idle: std.sync.Atomic<u64>) needs { Machine, LiveMachine, droid.Java } {
+    loop {
+        let order = try { orders.recv()? } catch { std.sync.ChannelClosed {} => return }
+        perform(handle, loaded, move order)
+        let _ = idle.fetch_add(1, .SeqCst)
+    }
+}
+
+priv fn write_in_order(handle: u64, writes: std.sync.Channel<Order>, loaded: std.sync.Channel<state.Repo>)
+    needs { Machine, LiveMachine, droid.Java } {
+    loop {
+        let order = try { writes.recv()? } catch { std.sync.ChannelClosed {} => return }
+        perform(handle, loaded, move order)
+    }
+}
+
+priv fn perform(handle: u64, loaded: std.sync.Channel<state.Repo>, move order: Order)
+    needs { Machine, LiveMachine, droid.Java } {
+    match move order {
+        .Start { files, version, release } => {
+            leave_work_manager()
+            start_journal(files, version, release)
+        }
+        .Load => {
+            let sink = loaded.sink()
+            match move sink.send(open_repo()) {
+                .Ok(()) => post(handle, .Loaded)
+                .Err(refused) => match move refused {
+                    .Full { item } => drop_loaded(move item)
+                    .Closed { item } => drop_loaded(move item)
+                }
+            }
+            sink.release()
+        }
+        .Run { world, job } => {
+            let reload = job is .RetryState
+            if job is .OpenAudio { id, folder, file } {
+                post(handle, .AudioOpened { id, source: droid.open_descriptor(folder, file) })
+            } else {
+                for next in world.turn(handle, .Run { job: job.clone() }).jobs { post(handle, .Then { job: next.clone() }) }
+            }
+            if reload { post(handle, .Loaded) }
+            world.release()
+        }
+        .Resume { world, run, local_id, stop } => {
+            post(handle, .JobDone { run, retry: resume_run(world, local_id, move stop) })
+            world.release()
+        }
+    }
+}
+
+
+priv fn drop_loaded(move repo: state.Repo) { repo.release() }
+
+priv fn Engine.end(move e: Engine) {
+    let Engine { cell, world, orders, writes, runs, .. } = move e
+    runs.release()
+    cell.release()
+    orders.release()
+    writes.release()
+    if move world is .Some(kept) { kept.release() }
+}
+
+/// Runs a turn on this thread and gives its jobs to tasks.
+fn take_turn(mut e: Engine, move turn: app.Turn) needs { Machine, LiveMachine, droid.Java } {
+    let .Some(world) = e.world else { return }
+    let turned = world.turn(e.handle, move turn)
+    for job in turned.jobs { launch(mut e, job.clone()) }
+}
+
+priv fn handled(mut e: Engine, client: droid.Obj, loaded: std.sync.Channel<state.Repo>, move event: Event)
+    needs { Machine, LiveMachine, droid.Java } {
+    match move event {
+        .Activity { step, .. } => match step {
+            .Created { dark } | .Look { dark } => {
+                if step is .Created { .. } { screens_left(mut e, 1) }
+                e.system_dark = dark
+                e.dirty = true
+                chore(e.handle, .Bars { dark: shown(e.handle).dark })
+            }
+            .Start => {
+                e.started += 1
+                e.dirty = true
+                take_turn(mut e, .Foreground)
+            }
+            .Stop => {
+                if e.started > 0 { e.started -= 1 }
+                if e.record.player.take() is .Some(player) {
+                    let paused = player
+                    paused.pause()
+                    e.record.player = .Some(paused)
+                    e.dirty = true
+                }
+                take_turn(mut e, .Background)
+            }
+            .Gone => screens_left(mut e, 0)
+        }
+        .Then { job } => launch(mut e, job.clone())
+        .Changed => {
+            with(e.handle) { mut s => s.rung = false }
+            e.dirty = true
+            follow_volatile(mut e)
+        }
+        .Loaded => {
+            match move loaded.try_recv() {
+                .Ok(repo) => opened(mut e, client, move repo)
+                .Err(_) => retried(mut e)
+            }
+            e.dirty = true
+        }
+        .SaveFailed { reason } => {
+            let message = "Impossible d'enregistrer l'état local : $reason"
+            model.Log.error(.Fs, message)
+            e.cell.say(message)
+        }
+        .Act { msg } => asked(mut e, move msg)
+        .Document { frame } => place_document(e.handle, frame)
+        .LongPressed => chore(e.handle, .LongPressed)
+        .Service { event: heard } => service_heard(mut e, heard)
+        .Job { job, params, number, local_id } => job_started(mut e, job, params, number, local_id)
+        .JobStopped { number } => job_stopped(mut e, number)
+        .JobDone { run, retry } => job_done(mut e, run, retry)
+        .Answer { request, result, data, .. } => system_answered(mut e, client, .Activity { request, result, data })
+        .Permissions { request, granted, .. } => system_answered(mut e, client, .Permissions { request, granted })
+        .Heard { id, what } => {
+            if what is .GattConnection { .. } { take_turn(mut e, .Heard) }
+            if what is .Player { event } { player_said(mut e, id, event) }
+            what.drop_kept()
+        }
+        .Chore { work } => chore(e.handle, work)
+        .ShareFailed { reason } => share_failed(e, reason)
+        .Notice { notice } => show_result(notice)
+        .AudioOpened { id, source } => audio_opened(mut e, id, move source)
+    }
+}
+
+/// The first reading of the state. A foreground seen before it is taken up now.
+priv fn opened(mut e: Engine, client: droid.Obj, move repo: state.Repo) needs { Machine, LiveMachine, droid.Java } {
+    let world = app.World.new(app.Core.new(move repo, e.cell.share()), std.path.join(e.files, "synthesis"), client)
+    let old = std.mem.replace(mut e.world, .Some(move world))
+    if move old is .Some(former) { former.release() }
+    e.retrying = false
+    if e.started > 0 { take_turn(mut e, .Foreground) }
+    take_up(mut e, client)
+}
+
+/// The reload of "Réessayer" ended: when it succeeded, what the start could not do is done.
+priv fn retried(mut e: Engine) {
+    if !e.retrying { return }
+    e.retrying = false
+    if problem(e).is_none() { launch(mut e, .Core { job: .RefreshAfterRetry }) }
+}
+
+/// Why the state could not be loaded.
+priv fn problem(e: Engine) -> Option<str> {
+    let .Some(world) = e.world else { return .None }
+    let .Some(failure) = world.core.repo.problem() else { return .None }
+    .Some(failure.message.clone())
+}
+
+/// What a screen asks.
+priv fn asked(mut e: Engine, move msg: screens.Msg) needs { Machine, LiveMachine, droid.Java } {
+    if msg is .Retry {
+        if !e.retrying && problem(e).is_some() {
+            e.retrying = true
+            e.dirty = true
+            launch(mut e, .RetryState)
+        }
+        return
+    }
+    if problem(e).is_some() || e.retrying { return }
+    if played(mut e, msg) { return }
+    take_turn(mut e, .Screen { msg: move msg })
+}
+
+/// The model of the moment, published when it differs from the last one.
+priv fn publish(mut e: Engine) needs { Machine, LiveMachine, droid.Java } {
+    e.dirty = false
+    let next = model_of(mut e)
+    let message = next.message.clone()
+    let (changed, restyled) = with(e.handle) { mut s =>
+        let changed = s.model != next
+        let restyled = s.model.dark != next.dark
+        if changed { s.model = next.clone() }
+        (changed, restyled)
+    }
+    if restyled { chore(e.handle, .Bars { dark: next.dark }) }
+    if changed { chore(e.handle, .Draw) }
+    // Shown once, then consumed. Without a visible activity it waits for the next one.
+    if message is .Some(text) && e.started > 0 {
+        chore(e.handle, .Toast { message: text.clone() })
+        e.cell.consume_message()
+    }
+    follow_service(mut e, next)
+    follow_record(mut e, next)
+}
+
+priv fn model_of(mut e: Engine) -> screens.Model needs { Machine, LiveMachine, droid.Java } {
+    let why = problem(e)
+    if e.retrying || why.is_some() {
+        let error: Option<str> = if e.retrying { .None } else { why }
+        return initial_model(error, e.system_dark, e.version)
+    }
+    let .Some(world) = e.world else { return initial_model(.None, e.system_dark, e.version) }
+    let turned = world.turn(e.handle,
+        .Model { system_dark: e.system_dark, version: e.version.clone(), player: player_view(e.record) })
+    turned.model ?? initial_model(.None, e.system_dark, e.version)
+}

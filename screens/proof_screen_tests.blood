@@ -1,0 +1,61 @@
+/// Proofs of the inventory lines of the pages and their stack.
+namespace screens
+
+test "only the top page pushes and pops, never itself nor the root; each visit is new" {
+    let s = Stack.new()
+    assert !s.pop(0u64)
+    assert s.push(0u64, .Settings)
+    assert !s.push(0u64, .Journal)
+    let first = s.top().visit
+    assert !s.push(first, .Settings)
+    assert s.push(first, .DriveFolders)
+    assert !s.pop(first)
+    assert s.pop(s.top().visit) && s.depth() == 2u64
+    assert s.push(first, .DriveFolders) && s.top().visit != first + 1u64
+    assert s.push(s.top().visit, .Detail, "a") && s.push(s.top().visit, .Detail, "b")
+}
+
+test "with every file already sent there is no cloud bar" {
+    provide { ui.WindowHost } {
+        let m = list_driven()
+        m.recordings = [rec(A, true, model.PhoneFiles {})]
+        let s = opened(with_rows(move m))
+        assert !says(s, "Appui long sur Envoyer : choisir les formats")
+    }
+}
+
+test "the sheet goes down from the pipeline card to the player then the tabs" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), ready_view())
+        let (_, card) = point(s, "Téléphone : Fait")
+        let (_, file) = point(s, "Note-essai.mp3")
+        let (_, tabs) = point(s, "Transcription")
+        assert card < file && file < tabs
+    }
+}
+
+test "a field of a speaker starts with a name that differs from the label, else empty" {
+    let renamed = model.SpeakerLabel { current: "Alix", original: .Some("Speaker 1") }
+    let bare = model.SpeakerLabel { current: "Speaker 2", original: .None }
+    assert work.speaker_initial_input(renamed) == "Alix"
+    assert work.speaker_initial_input(bare) == ""
+}
+
+test "without an address the send dialog says it is unavailable" {
+    provide { ui.WindowHost } {
+        let m = sending([.Mp3])
+        m.local.drive_account = .None
+        assert says(opened(move m), "Compte : indisponible")
+    }
+}
+
+test "the Drive section shows account, folder and the three formats once switched on" {
+    provide { ui.WindowHost } {
+        let off = on_page(screens.Model { dark: false }, ["Stockage et Google Drive"])
+        assert says(off, "Envoyer vers Drive")
+        for text in ["Compte", "Envoyer MP3", "Envoyer VTT", "Envoyer MD"] { assert !says(off, text) }
+        let s = on_page(drive_on(), ["Stockage et Google Drive"])
+        for text in ["Envoyer vers Drive", "Compte", "essai@example.invalid", "Déconnecter", "Dossier", "Réunions",
+            "Envoyer MP3", "Envoyer VTT", "Envoyer MD"] { assert says(s, text) }
+    }
+}

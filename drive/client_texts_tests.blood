@@ -1,0 +1,19 @@
+namespace drive
+
+test "names and sizes are the ones Drive answers, a missing size being 0" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, "{\"files\":[{\"id\":\"M1\",\"name\":\"Répondu\"}]}")
+        let .Some(found) = find_folder("Cherché")? else {
+            assert false
+            return
+        }
+        assert found.name == "Répondu"
+        reply(200, "{\"id\":\"M2\",\"name\":\"Créé\"}")
+        assert create_folder("Demandé")?.name == "Créé"
+        reply(200, "{\"files\":[{\"id\":\"a\",\"name\":\"x\",\"size\":\"42\"},{\"id\":\"b\",\"name\":\"y\"}]}")
+        assert [e.size for e in list_entries("P1")?] == [42, 0]
+        reply(200, "{\"name\":\"n\"}")
+        let file = try check_folder("P1")
+        if file is .Err(e) { assert e.message == "« n » n'est pas un dossier" } else { assert false }
+    }
+}

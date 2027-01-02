@@ -1,0 +1,69 @@
+namespace state
+
+priv fn receipt(account: str, name: str, id: str) -> model.DriveReceipt {
+    model.DriveReceipt {
+        destination: model.DriveDestination { account: account.clone(), folder_id: "folder-1" },
+        file_name: name.clone(), drive_file_id: id.clone(), sha256: "a",
+    }
+}
+
+priv fn request(id: str, folder: str, phase: model.AutomaticProcessingPhase) -> model.AutomaticProcessingRequest {
+    model.AutomaticProcessingRequest { id: id.clone(), recording_name: "recording", folder_uri: folder.clone(), phase }
+}
+
+priv fn ok(name: str) -> model.RecoveryResult { model.RecoveryResult.Ok { name: name.clone(), file_name: "f", size: 10 } }
+
+test "each step keeps one error, and a name leaves with its last one" {
+    let s = model.LocalState {}
+    with_error(mut s, "a", .Send, "one")
+    with_error(mut s, "b", .Send, "other")
+    with_error(mut s, "a", .Send, "two")
+    with_error(mut s, "a", .Recover, "r")
+    assert (s.errors.lookup("a") ?? model.StepErrors {}).send == .Some("two")
+    without_errors(mut s, .Send)
+    assert s.errors.len() == 1
+    without_error(mut s, "a", .Recover)
+    without_error(mut s, "absent", .Recover)
+    assert s.errors.len() == 0
+}
+
+test "a receipt replaces the one of its destination and name, at the end" {
+    let s = model.LocalState {
+        drive_receipts: [receipt("account-1", "Note.vtt", "old"), receipt("account-2", "Note.vtt", "kept"),
+            receipt("account-1", "Other.vtt", "other")],
+    }
+    with_drive_receipt(mut s, receipt("account-1", "Note.vtt", "new"))
+    assert [r.drive_file_id.clone() for r in s.drive_receipts] == ["kept", "other", "new"]
+    without_drive_receipts(mut s, ["kept", "absent"])
+    without_drive_receipt(mut s, receipt("account-1", "x", "x").destination, "Other.vtt")
+    assert [r.drive_file_id.clone() for r in s.drive_receipts] == ["new"]
+}
+
+test "the intent is captured when the recovery starts" {
+    let off = model.LocalState {}
+    begin_automatic_recovery(mut off, "recording", "a", "request", false)
+    assert off.automatic_processing_requests.is_empty()
+    begin_automatic_recovery(mut off, "recording", "a", "forced", true)
+    assert off.automatic_processing_requests == [request("forced", "a", .Recovering)]
+    let on = model.LocalState {
+        auto_process_after_recovery: true,
+        automatic_processing_requests: [request("old", "a", .Recovering), request("ready", "a", .Ready),
+            request("other", "b", .Recovering)],
+    }
+    begin_automatic_recovery(mut on, "recording", "a", "new", false)
+    assert on.automatic_processing_requests == [request("other", "b", .Recovering), request("new", "a", .Recovering)]
+    on.auto_process_after_recovery = false
+    on.automatic_processing_requests.push(request("ready", "a", .Ready))
+    begin_automatic_recovery(mut on, "recording", "a", "ignored", false)
+    assert on.automatic_processing_requests == [request("other", "b", .Recovering), request("ready", "a", .Ready)]
+}
+
+test "a success makes the intent ready, a failure removes it" {
+    let s = model.LocalState { automatic_processing_requests: [request("r", "a", .Recovering), request("o", "b", .Recovering)] }
+    finish_automatic_recovery(mut s, ok("absent"), "a")
+    assert s.automatic_processing_requests.len() == 2
+    finish_automatic_recovery(mut s, ok("recording"), "a")
+    assert s.automatic_processing_requests == [request("r", "a", .Ready), request("o", "b", .Recovering)]
+    finish_automatic_recovery(mut s, model.RecoveryResult.Failed { name: "recording", reason: "x", stops_queue: true }, "b")
+    assert s.automatic_processing_requests == [request("r", "a", .Ready)]
+}

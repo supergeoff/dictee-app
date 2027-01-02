@@ -1,0 +1,37 @@
+namespace model
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum ThemeChoice { Light, Dark, System }
+
+/// The content of `state.json`, version 10.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct LocalState {
+    pub device_address: Option<str> = .None
+    pub device_name: Option<str> = .None
+    pub box_list: Vec<Entry> = []
+    pub phone_tree_uri: Option<str> = .None
+    pub drive_enabled: bool = false
+    /// Needed to revoke the access.
+    pub drive_account: Option<str> = .None
+    pub known_folders: Vec<KnownFolder> = []
+    pub chosen_folder_id: Option<str> = .None
+    pub errors: Map<str, StepErrors> = Map.new()
+    pub theme: ThemeChoice = .System
+    pub transcription_address_needs_review: bool = false
+    pub transcription_settings: TranscriptionSettings = TranscriptionSettings {}
+    pub synthesis_settings: SynthesisSettings = SynthesisSettings {}
+    pub synthesis_provenance: Vec<SynthesisProvenance> = []
+    pub recording_subjects: Map<str, str> = Map.new()
+    pub auto_process_after_recovery: bool = false
+    pub automatic_processing_requests: Vec<AutomaticProcessingRequest> = []
+    pub drive_send_choice: DriveSendChoice = .AllFiles
+    pub drive_send_formats: Vec<FileKind> = [.Vtt]
+    pub drive_receipts: Vec<DriveReceipt> = []
+    /// None before the first reading of the box.
+    pub box_status: Option<BoxStatus> = .None
+    /// Most recent first.
+    pub speaker_names: Vec<SpeakerName> = []
+    pub transcription_tasks: Vec<TranscriptionTask> = []
+}

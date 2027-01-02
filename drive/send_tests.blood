@@ -1,0 +1,417 @@
+namespace drive
+
+priv const N: str = "20261030084752"
+priv const OTHER: str = "20261031094837"
+priv const HASH: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+priv fn dest() -> model.DriveDestination { model.DriveDestination { account: "test@example.invalid", folder_id: "F1" } }
+
+priv fn receipt(file_name: str, id: str) -> model.DriveReceipt {
+    model.DriveReceipt { destination: dest(), file_name: file_name.clone(), drive_file_id: id.clone(), sha256: HASH.clone() }
+}
+
+/// Puts `abc` under each name in the phone folder.
+priv fn recording(name: str, files: [str]) -> model.Recording needs { model.FolderFake } {
+    let phone = model.PhoneFiles {}
+    for f in files {
+        model.FolderFake.put("phone", f, std.bytes.of_str("abc").view_of())
+        let file = model.PhoneFile { file_name: f.clone(), size: 3 }
+        if f.ends_with(".mp3") { phone.mp3 = .Some(move file) } else if f.ends_with(".vtt") {
+            phone.vtt = .Some(move file)
+        } else {
+            phone.md = .Some(move file)
+        }
+    }
+    model.Recording { name: name.clone(), r#type: .Call, size: 3, on_box: true, phone_files: move phone, state: .Recovered }
+}
+
+priv fn order(recordings: [model.Recording], receipts: [model.DriveReceipt]) -> SendOrder {
+    SendOrder {
+        folder: DriveFolder { id: "F1", name: "Dictée" },
+        phone_folder: "phone",
+        recordings: recordings.to_vec(),
+        formats: [.Mp3, .Vtt, .Md],
+        destination: dest(),
+        receipts: receipts.to_vec(),
+        cache_dir: "/cache",
+    }
+}
+
+priv struct Run {
+    outcome: SendOutcome
+    labels: Vec<str>
+    given: Vec<SendResult>
+    invalidated: Vec<str>
+}
+
+/// `fail_at` is the rank of the result refused by the receiver, `refuse` refuses the invalidation.
+priv fn run(job: SendOrder, fail_at: u64, refuse: bool) -> Run
+needs { net.Http, Tokens, model.Folder, model.Log, model.Ids, std.sys.Fs } fails { model.Failed } {
+    let labels: Vec<str> = []
+    let given: Vec<SendResult> = []
+    let invalidated: Vec<str> = []
+    let outcome = send_job(job, { _, p => labels.push(p.label()) }, { r =>
+        given.push(r.clone())
+        if given.len() == fail_at { Result.Err(model.Failed { why: .Other, message: "disque indisponible" }) } else { Result.Ok(()) }
+    }, { _, file_name =>
+        invalidated.push(file_name.clone())
+        if refuse { Result.Err(model.Failed { why: .Other, message: "disk failure" }) } else { Result.Ok(()) }
+    })?
+    Run { outcome, labels, given, invalidated }
+}
+
+priv fn results(o: SendOutcome) -> Vec<SendResult> {
+    match o {
+        .Done { results } => results.clone()
+        .Stopped { results, .. } => results.clone()
+    }
+}
+
+priv fn reason(o: SendOutcome) -> str {
+    match o {
+        .Done { .. } => "done"
+        .Stopped { reason, .. } => reason.clone()
+    }
+}
+
+priv fn text(r: SendResult) -> str {
+    match r {
+        .Sent { file_name, receipt, .. } => if receipt.is_some() { "sent+ $file_name" } else { "sent $file_name" }
+        .AlreadyThere { file_name, .. } => "there $file_name"
+        .Failed { file_name, reason, .. } => "failed $file_name : $reason"
+    }
+}
+
+priv fn texts(o: SendOutcome) -> str {
+    let out = ""
+    for r in results(o) { out.push("${text(r)};") }
+    out
+}
+
+priv fn listing(body: str) needs { net.HttpFake } { reply(200, "{\"files\":[$body]}") }
+
+priv fn remote(id: str, name: str) -> str { "{\"id\":\"$id\",\"name\":\"$name\",\"size\":\"3\"}" }
+
+priv fn upload(id: str, name: str, size: i64) needs { net.HttpFake } {
+    session("https://upload.example/s1")
+    reply(200, "{\"id\":\"$id\",\"name\":\"$name\",\"size\":\"$size\"}")
+}
+
+priv fn leftover() -> u64 needs { std.sys.Fs } {
+    let found: Option<u64> = try {
+        let entries = std.sys.Fs.list("/cache")?
+        entries.len()
+    }
+    found ?? 99
+}
+
+test "a missing file goes with its type, reports its progress and is journaled" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let rec = recording(N, ["Call-$N.mp3"])
+        listing("")
+        upload("X1", "f", 3)
+        let done = run(order([rec.clone()], []), 0, false)?
+        assert texts(done.outcome) == "sent Call-$N.mp3;"
+        assert done.labels == ["Envoi 1/1 · 0 %", "Envoi 1/1 · 100 %", "Envoi 1/1 · 100 %"]
+        assert header_of(1, "X-Upload-Content-Type") == "audio/mpeg"
+        assert body_of(2) == "abc"
+        assert model.LogFake.lines() == ["DRIVE Call-$N.mp3 déposé dans Dictée"]
+    }
+}
+
+test "the percentage follows the bytes sent" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        let rec = recording(N, ["Call-$N.mp3"])
+        let audio: Vec<u8> = []
+        for _ in 0u64..200_000u64 { audio.push('a') }
+        model.FolderFake.put("phone", "Call-$N.mp3", audio.view_of())
+        rec.phone_files.mp3 = .Some(model.PhoneFile { file_name: "Call-$N.mp3", size: 200_000 })
+        listing("")
+        upload("X1", "f", 200_000)
+        let done = run(order([rec.clone()], []), 0, false)?
+        assert done.labels == ["Envoi 1/1 · 0 %", "Envoi 1/1 · 32 %", "Envoi 1/1 · 65 %", "Envoi 1/1 · 98 %", "Envoi 1/1 · 100 %", "Envoi 1/1 · 100 %"]
+    }
+}
+
+test "documents are copied before any upload, hashed, sent from the copy and removed" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let rec = recording(N, ["Call-$N.vtt"])
+        let copy = capture_snapshot("phone", "Call-$N.vtt", "/cache")?
+        assert copy.sha256 == HASH && copy.size == 3
+        assert copy.path.starts_with("/cache/drive-upload-") && copy.path.ends_with(".tmp")
+        model.FolderFake.put("phone", "Call-$N.vtt", std.bytes.of_str("abd").view_of())
+        assert std.sys.Fs.read(copy.path)? == std.bytes.of_str("abc")
+        copy.discard()
+        assert leftover() == 0
+        model.FolderFake.put("phone", "Call-$N.vtt", std.bytes.of_str("abc").view_of())
+        listing("")
+        upload("V1", "Call-$N.vtt", 3)
+        let done = run(order([rec.clone()], []), 0, false)?
+        assert texts(done.outcome) == "sent+ Call-$N.vtt;"
+        assert body_of(2) == "abc"
+        assert leftover() == 0
+        let absent = try capture_snapshot("phone", "none", "/cache")
+        assert absent.is_err() && leftover() == 0
+    }
+}
+
+test "present files take one line, or one each with an explicit selection" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let rec = recording(N, ["Call-$N.mp3", "Call-$N.vtt", "Call-$N.md"])
+        listing("${remote("A1", "$N.mp3")},${remote("A2", "Call-$N.vtt")}")
+        upload("X1", "f", 3)
+        let done = run(order([rec.clone()], [receipt("Call-$N.vtt", "A2")]), 0, false)?
+        assert texts(done.outcome) == "there Call-$N.mp3;there Call-$N.vtt;sent+ Call-$N.md;"
+        assert model.LogFake.lines()[0] == "DRIVE 2 fichiers déjà dans Dictée, non envoyés"
+        listing(remote("A1", "Call-$N.mp3"))
+        upload("V", "f", 3)
+        upload("M", "f", 3)
+        let again = order([rec.clone()], [])
+        again.explicit_selection = true
+        let explicit = run(again, 0, false)?
+        assert texts(explicit.outcome) == "there Call-$N.mp3;sent+ Call-$N.vtt;sent+ Call-$N.md;"
+        assert model.LogFake.lines().contains("DRIVE Call-$N.mp3 déjà dans Dictée, non envoyé")
+        listing(remote("A1", "Call-$N.mp3"))
+        let one = recording(N, ["Call-$N.mp3"])
+        let _ = run(order([one], []), 0, false)?
+        assert model.LogFake.lines().contains("DRIVE 1 fichier déjà dans Dictée, non envoyé")
+    }
+}
+
+test "files follow the recordings then the formats, and only the asked ones" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let first = recording(N, ["Call-$N.md", "Call-$N.vtt"])
+        let second = recording(OTHER, ["Call-$OTHER.mp3"])
+        let job = order([second, first], [])
+        job.formats = [.Md, .Vtt]
+        listing("")
+        upload("V", "f", 3)
+        upload("M", "f", 3)
+        let done = run(job, 0, false)?
+        assert texts(done.outcome) == "sent+ Call-$N.vtt;sent+ Call-$N.md;"
+        job.formats = []
+        listing("")
+        assert results(run(job, 0, false)?.outcome).is_empty()
+        job.destination.account = " "
+        let refused = try run(job, 0, false)
+        assert refused.is_err()
+        job.destination.account = "a"
+        job.destination.folder_id = "F2"
+        let elsewhere = try run(job, 0, false)
+        assert elsewhere.is_err()
+    }
+}
+
+test "a listing that fails stops before any file" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        let rec = recording(N, ["Call-$N.mp3"])
+        reply(404, "{\"error\":{\"message\":\"File not found: F1.\"}}")
+        let gone = run(order([rec.clone()], []), 0, false)?
+        assert reason(gone.outcome) == "Dossier Drive inaccessible : Drive a répondu 404 : File not found: F1."
+        reply(401, "{}")
+        reply(401, "{}")
+        assert reason(run(order([rec.clone()], []), 0, false)?.outcome) == "Accès Google à renouveler"
+        assert model.LogFake.lines()[1] == "DRIVE erreur : Accès Google à renouveler"
+        assert lines().len() == 3
+    }
+}
+
+test "a duplicate fails alone, a failed file does not stop the queue" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let first = recording(N, ["Call-$N.mp3", "Call-$N.vtt"])
+        let second = recording(OTHER, ["Call-$OTHER.mp3"])
+        listing("${remote("A2", "Call-$N.vtt")},${remote("A3", "Call-$N.vtt")}")
+        reply(500, "{\"error\":{\"message\":\"Backend Error\"}}")
+        upload("X1", "f", 3)
+        let done = run(order([first, second], []), 0, false)?
+        assert texts(done.outcome) == "failed Call-$N.mp3 : Drive a répondu 500 : Backend Error;failed Call-$N.vtt : Plusieurs fichiers portent ce nom dans Drive;sent Call-$OTHER.mp3;"
+        assert model.LogFake.lines().contains("DRIVE erreur : Call-$N.mp3 : Drive a répondu 500 : Backend Error")
+        assert model.LogFake.lines().contains("DRIVE erreur : Call-$N.vtt : Plusieurs fichiers portent ce nom dans Drive")
+        assert done.labels[0] == "Envoi 1/2 · 0 %" && done.labels[1] == "Envoi 2/2 · 0 %"
+        assert leftover() == 0
+    }
+}
+
+test "a 401 during an upload stops the batch" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let first = recording(N, ["Call-$N.mp3", "Call-$N.md"])
+        listing("")
+        reply(401, "{}")
+        reply(401, "{}")
+        let done = run(order([first], []), 0, false)?
+        assert reason(done.outcome) == "Accès Google à renouveler"
+        assert results(done.outcome).is_empty() && lines().len() == 3
+        assert leftover() == 0
+    }
+}
+
+test "a phone file that cannot be read fails with its message, its cause goes to the journal" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let rec = recording(N, ["Call-$N.mp3", "Call-$N.vtt"])
+        model.FolderFake.fail_next("open", model.Failed { why: .Phone, message: "Dossier inaccessible.", detail: "Dossier inaccessible. (cause : X)" })
+        listing("")
+        let failing = order([rec.clone()], [])
+        failing.formats = [.Vtt]
+        let copy = run(failing, 0, false)?
+        assert texts(copy.outcome) == "failed Call-$N.vtt : Dossier inaccessible.;"
+        assert model.LogFake.lines() == ["DRIVE erreur : Call-$N.vtt : Dossier inaccessible. (cause : X)"]
+        assert lines().len() == 1
+        rec.phone_files.mp3 = .Some(model.PhoneFile { file_name: "absent.mp3", size: 3 })
+        let job = order([rec.clone()], [])
+        job.formats = [.Mp3]
+        listing("")
+        session("https://upload.example/s1")
+        let lost = run(job, 0, false)?
+        assert texts(lost.outcome) == "failed absent.mp3 : Fichier introuvable : absent.mp3;"
+    }
+}
+
+test "an unproven document is updated after its old proof is removed" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let rec = recording(N, ["Call-$N.vtt"])
+        listing(remote("A2", "Call-$N.vtt"))
+        upload("A2", "f", 3)
+        let done = run(order([rec.clone()], []), 0, false)?
+        assert done.invalidated == ["Call-$N.vtt"]
+        assert lines()[1].starts_with("PATCH https://www.googleapis.com/upload/drive/v3/files/A2?")
+        assert texts(done.outcome) == "sent+ Call-$N.vtt;"
+        listing(remote("A2", "Call-$N.vtt"))
+        let before = lines().len()
+        let stopped = run(order([rec.clone()], []), 0, true)?
+        assert reason(stopped.outcome) == "Impossible d'invalider le reçu Drive : disk failure"
+        assert lines().len() == before + 1 && leftover() == 0
+    }
+}
+
+test "another size is a failure without receipt, and a refused result stops the batch" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let rec = recording(N, ["Call-$N.vtt", "Call-$N.md"])
+        listing("")
+        upload("V", "f", 2)
+        upload("M", "f", 3)
+        let done = run(order([rec.clone()], []), 2, false)?
+        assert reason(done.outcome) == "Impossible d'enregistrer le résultat de l'envoi : disque indisponible"
+        assert texts(done.outcome) == "failed Call-$N.vtt : taille Drive 2 au lieu de 3;"
+        assert done.given.len() == 2 && leftover() == 0
+    }
+}
+
+priv fn chosen(id: str) -> model.LocalState {
+    model.LocalState { chosen_folder_id: .Some(id.clone()), known_folders: [model.KnownFolder { id: "P1", name: "Ancien", origin: .Picked }] }
+}
+
+priv fn folder_json(id: str, name: str, trashed: bool) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"mimeType\":\"application/vnd.google-apps.folder\",\"trashed\":$trashed,\"capabilities\":{\"canAddChildren\":true}}"
+}
+
+test "the chosen folder is checked, renamed when known and never replaced" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        reply(200, folder_json("P1", "Comptes rendus", false))
+        let (folder, next) = resolve_folder(chosen("P1"))?
+        assert folder.name == "Comptes rendus"
+        assert next.known_folders == [model.KnownFolder { id: "P1", name: "Comptes rendus", origin: .Picked }]
+        reply(200, folder_json("P2", "Autre", false))
+        let (_, added) = resolve_folder(chosen("P2"))?
+        assert added.known_folders.len() == 2 && added.known_folders[1].origin == .Picked
+        reply(200, folder_json("P1", "Comptes rendus", true))
+        let trashed = try resolve_folder(chosen("P1"))
+        assert trashed.is_err() && lines().len() == 3
+    }
+}
+
+test "without a choice, a known Dictée is taken, else searched, else created" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting } {
+        let local = model.LocalState { known_folders: [model.KnownFolder { id: "K1", name: "Dictée", origin: .Created }] }
+        reply(200, folder_json("K1", "Dictée", false))
+        let (known, kept) = resolve_folder(local)?
+        assert known.id == "K1" && kept.chosen_folder_id == .Some("K1") && kept.known_folders == local.known_folders
+        reply(401, "{}")
+        reply(401, "{}")
+        reply(200, "{\"files\":[{\"id\":\"M2\",\"name\":\"Dictée\"}]}")
+        let (found, both) = resolve_folder(local)?
+        assert found.id == "M2" && both.known_folders.len() == 2 && both.known_folders[1].origin == .Created
+        reply(200, "{\"files\":[]}")
+        reply(200, "{\"id\":\"M1\",\"name\":\"Dictée\"}")
+        let (made, state_after) = resolve_folder(model.LocalState {})?
+        assert made.id == "M1" && state_after.chosen_folder_id == .Some("M1")
+        assert lines()[lines().len() - 1].starts_with("POST ")
+    }
+}
+
+test "errors are set for failures and lifted only after a whole batch" {
+    let start = model.LocalState {}
+    state.with_error(mut start, N, .Send, "ancienne erreur")
+    let success = SendResult.AlreadyThere { name: N.clone(), file_name: "a" }
+    let failure = SendResult.Failed { name: N.clone(), file_name: "b", reason: "nouvelle erreur" }
+    let clear = start.clone()
+    apply_send_outcome(mut clear, SendOutcome.Done { results: [success.clone()] })
+    assert clear.errors.is_empty()
+    let failed = start.clone()
+    apply_send_outcome(mut failed, SendOutcome.Done { results: [success.clone(), move failure] })
+    assert failed.errors.get_cloned(N) == .Some(model.StepErrors { send: .Some("nouvelle erreur") })
+    let stopped = start.clone()
+    apply_send_outcome(mut stopped, SendOutcome.Stopped { reason: "r", results: [move success] })
+    assert stopped == start
+}
+
+priv fn context(local: model.LocalState, rec: model.Recording) -> SendContext {
+    SendContext {
+        captured: local.clone(),
+        account: "test@example.invalid",
+        phone_folder: "phone",
+        recordings: [rec.clone()],
+        request: model.DriveSendRequest { names: .None, formats: [.Vtt] },
+        cache_dir: "/cache",
+    }
+}
+
+test "the confirmed sending saves the folder, the receipt and the errors" {
+    provide { model.Folder.Memory, std.sys.MemFs, net.Http.Memory, Tokens.Counting, model.Log.Memory, model.Ids.Memory, model.Bell.Memory, state.Disk.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        let repo = state.Repo.open()
+        defer repo.release()
+        let rec = recording(N, ["Call-$N.vtt"])
+        let _ = repo.update({ mut s => state.with_error(mut s, N, .Send, "ancienne") })
+        let local = repo.get()
+        reply(200, "{\"files\":[{\"id\":\"F1\",\"name\":\"Dictée\"}]}")
+        listing("")
+        upload("V1", "f", 3)
+        let said = send_recordings(repo, context(local, rec), { _, _ => () })?
+        assert said is .None
+        let after = repo.get()
+        assert after.chosen_folder_id == .Some("F1")
+        assert after.drive_receipts == [receipt("Call-$N.vtt", "V1")]
+        assert after.errors.is_empty()
+        reply(404, "{}")
+        let refused = send_recordings(repo, context(after, rec), { _, _ => () })?
+        assert refused == .Some("Dossier Drive inaccessible : Drive a répondu 404 : {}")
+        assert model.LogFake.lines().contains("DRIVE erreur : Dossier Drive inaccessible : Drive a répondu 404 : {}")
+    }
+}
+
+/// A disk without room: files open, nothing is written.
+priv layer std.sys.Fs.Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other(28), path: "" } }
+    ..
+}
+
+test "a full disk says so and leaves no copy" {
+    provide { model.Folder.Memory, std.sys.MemFs, model.Ids.Memory } {
+        std.sys.Fs.create_dir("/cache")?
+        model.FolderFake.put("phone", "Call-$N.vtt", std.bytes.of_str("abc").view_of())
+        provide { std.sys.Fs.Full } {
+            let message: str = try { let _ = capture_snapshot("phone", "Call-$N.vtt", "/cache")?; "" } catch { e => e.message.clone() }
+            assert message == "Call-$N.vtt : espace insuffisant"
+        }
+        assert leftover() == 0
+    }
+}

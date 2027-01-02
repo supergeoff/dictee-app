@@ -1,0 +1,183 @@
+/// The settings of the sending to Drive and its folders.
+namespace app
+
+priv fn write(core: app.Core, change: (mut model.LocalState) -> ()) -> bool
+needs { state.Disk, state.Alerts, model.Bell } {
+    core.repo.update(change).is_ok()
+}
+
+pub fn set_drive_format(core: app.Core, kind: model.FileKind, enabled: bool) needs { state.Disk, state.Alerts, model.Bell } {
+    let _ = write(core, { mut s =>
+        let kept: Vec<model.FileKind> = [k for k in s.drive_send_formats if k != kind]
+        if enabled { kept.push(kind) }
+        s.drive_send_formats = kept
+    })
+}
+
+/// The write of the switch, in the queue of the repository; what it returns then uses the network
+///.
+pub fn set_drive_enabled(core: app.Core, on: bool) -> Vec<app.Job> needs { state.Disk, state.Alerts, model.Log, model.Bell } {
+    let saved = write(core, { mut s =>
+        s.drive_enabled = on
+        if !on { state.without_errors(mut s, .Send) }
+    })
+    if !saved { return [] }
+    model.Log.add(.App, if on { "Envoi vers Drive activé" } else { "Envoi vers Drive désactivé" })
+    if !on {
+        core.live.update({ mut v => v.drive = .None })
+        return []
+    }
+    [.Flow { job: .DriveGranted }]
+}
+
+/// The consent, the account while no folder is chosen, then the list.
+pub fn drive_granted(core: app.Core) needs { FlowMachine } fails { model.Failed } {
+    if !authorize_or_ask(core, .EnableDrive)? { return }
+    if core.repo.get().chosen_folder_id.is_none() { remember_account(core)? }
+    read_drive(core)?
+}
+
+/// The list shown was that of the former folder: it is dropped, then read again.
+priv fn drop_list(core: app.Core) -> Vec<app.Job> needs { model.Bell } {
+    core.live.update({ mut v => v.drive = .None })
+    [.Flow { job: .FolderChanged }]
+}
+
+pub fn folder_changed(core: app.Core) needs { FlowMachine } fails { model.Failed } {
+    check_folders(core)
+    read_drive(core)?
+}
+
+priv fn folder_name(local: model.LocalState, id: str) -> str {
+    for k in local.known_folders { if k.id == id { return k.name.clone() } }
+    id.clone()
+}
+
+pub fn choose_folder(core: app.Core, id: str) -> Vec<app.Job> needs { state.Disk, state.Alerts, model.Log, model.Bell } {
+    if !write(core, { mut s => s.chosen_folder_id = .Some(id.clone()) }) { return [] }
+    model.Log.add(.App, "Dossier Drive choisi : ${folder_name(core.repo.get(), id)}")
+    drop_list(core)
+}
+
+/// Takes the folder off the list without touching Drive.
+pub fn forget_folder(core: app.Core, id: str) -> Vec<app.Job> needs { state.Disk, state.Alerts, model.Log, model.Bell } {
+    let before = core.repo.get()
+    let chosen = before.chosen_folder_id is .Some(now) && now == id
+    let name = folder_name(before, id)
+    let saved = write(core, { mut s =>
+        s.known_folders = [k.clone() for k in s.known_folders if k.id != id]
+        if s.chosen_folder_id is .Some(now) && now == id { s.chosen_folder_id = .None }
+    })
+    if !saved { return [] }
+    model.Log.add(.App, "Dossier Drive retiré de la liste : $name")
+    if chosen { drop_list(core) } else { [.Flow { job: .CheckFolders }] }
+}
+
+/// The folders after `action`: those of the answer of Drive.
+priv fn resolved(local: model.LocalState, action: app.FolderAction) -> model.LocalState
+needs { net.Http, drive.Tokens } fails { model.Failed } {
+    let asked = local.clone()
+    match action {
+        .UseDefault => asked.chosen_folder_id = .None
+        .Picked { id } => asked.chosen_folder_id = .Some(id.clone())
+        .Create { name } => {
+            let made = drive.create_folder(name)?
+            let known: Vec<model.KnownFolder> = [k.clone() for k in asked.known_folders if k.id != made.id]
+            known.push(model.KnownFolder { id: made.id.clone(), name: made.name.clone(), origin: .Created })
+            asked.known_folders = known
+            asked.chosen_folder_id = .Some(made.id.clone())
+            return asked
+        }
+    }
+    let (_, next) = drive.resolve_folder(asked)?
+    next
+}
+
+/// A blank name of a new folder is ignored; the consent is asked first. Only a send is held to the kept
+/// account: the rest speaks for the one that Google has now.
+pub fn folder_action(core: app.Core, action: app.FolderAction) needs { FlowMachine } fails { model.Failed } {
+    let trimmed = match move action.clone() {
+        .Create { name } => app.FolderAction.Create { name: model.trim(name).clone() }
+        other => move other
+    }
+    if trimmed is .Create { name } && name.is_empty() { return }
+    if !authorize_or_ask(core, .Folders { action: trimmed.clone() })? { return }
+    let local = core.repo.get()
+    let outcome: Result<model.LocalState, model.Failed> = .Ok(local.clone())
+    provide { app.AccountTokens(.None), net.Http.Logged } {
+        outcome = try resolved(local, trimmed)
+    }
+    match outcome {
+        .Ok(next) => {
+            let saved = write(core, { mut s =>
+                s.known_folders = next.known_folders.clone()
+                s.chosen_folder_id = next.chosen_folder_id.clone()
+            })
+            if !saved { return }
+            let id = next.chosen_folder_id ?? ""
+            model.Log.add(.App, "Dossier Drive choisi : ${folder_name(next, id)}")
+            core.live.update({ mut v => v.drive = .None })
+            folder_changed(core)?
+        }
+        .Err(e) => {
+            if e.why == .Cancelled { fail e.clone() }
+            let message = if trimmed is .Picked { .. } { "Dossier refusé : ${e.message}" }
+                else if e.why is .Drive { code } && code == 401 { drive.RENEW_MESSAGE.clone() }
+                else { "Dossier Drive inaccessible : ${e.message}" }
+            model.Log.error(.Drive, message)
+            say(core, message)
+        }
+    }
+}
+
+pub fn open_picker(core: app.Core) needs { app.Google, model.Log, model.Bell } fails { model.Failed } {
+    let shown = try {
+        app.Google.open_picker()?
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(.Drive, "sélecteur : ${e.message}")
+            false
+        }
+    }
+    if !shown { say(core, "Sélecteur Drive indisponible") }
+}
+
+/// Which known folders answer, while the folder page is open.
+pub fn check_folders(core: app.Core) needs { app.Google, net.Http, model.Log, model.Now, model.Bell } {
+    if !core.live.with({ mut v => v.folders_open }) { return }
+    let local = core.repo.get()
+    let access: Map<str, bool> = Map.new()
+    provide { app.AccountTokens(.None), net.Http.Logged } {
+        for k in local.known_folders {
+            let answer = try drive.check_folder(k.id)
+            if answer is .Err(e) && e.why == .Cancelled { return }
+            access.insert(k.id.clone(), answer.is_ok())
+        }
+    }
+    core.live.update({ mut v => v.settings.folder_access = .Some(access.clone()) })
+}
+
+/// Revokes, then forgets the account and turns the sending off, even if Google did not answer.
+pub fn disconnect_google(core: app.Core) needs { FlowMachine } fails { model.Failed } {
+    let account: Option<str> = match move read_account(core)? {
+        .Some(email) => .Some(email.clone())
+        .None => core.repo.get().drive_account.clone()
+    }
+    if account is .Some(email) {
+        try { app.Google.revoke(email)? } catch {
+            e => {
+                if e.why == .Cancelled { fail e.clone() }
+                model.Log.error(.Drive, "révocation : ${e.message}")
+            }
+        }
+    } else {
+        model.Log.add(.Drive, "Compte Google inconnu, accès non révoqué")
+    }
+    let saved = write(core, { mut s =>
+        s.drive_account = .None
+        s.drive_enabled = false
+        state.without_errors(mut s, .Send)
+    })
+    if saved { core.live.update({ mut v => v.drive = .None }) }
+}

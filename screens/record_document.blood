@@ -1,0 +1,48 @@
+/// Where the TextView of the synthesis goes: the page keeps a place for it, and the host lays the view there.
+namespace screens
+
+const DOCUMENT_KEY: str = "document"
+/// The snackbar, below the page.
+const NOTICE_KEY: str = "notice-bar"
+
+@derive(Eq)
+pub struct DocumentFrame {
+    pub shown: model.MarkedText
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    /// What the page keeps for the text: 0 until the TextView told its height.
+    pub height: f32 = 0.0
+    /// What of the view shows, from its own top.
+    pub clip_top: f32
+    pub clip_bottom: f32
+    pub ink: u32
+    /// A menu, a dialog or a sheet is in front: the view would cover it.
+    pub covered: bool = false
+}
+
+/// `.None` out of the synthesis tab or once scrolled out of sight.
+pub fn record_document(s: screens.Shown, w: ui.Scene<screens.Act>) -> Option<screens.DocumentFrame> {
+    let .Some(view) = record_shown_view(s) else { return .None }
+    let .Read { .. } = view.document else { return .None }
+    if s.record.tab != .Synthesis { return .None }
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    let place: Option<u64> = .None
+    let covered = false
+    for i in 0..std.num.min<u64>(decl.len(), shown.live_row_len()) {
+        let above = decl.parent[i]
+        if above != ui.NO_NODE && decl.id[i] == ui.Id.child(decl.id[above.to_u64()], DOCUMENT_KEY) { place = .Some(i) }
+        let style = decl.styles[decl.style[i].to_u64()]
+        let notice = above != ui.NO_NODE && decl.id[i] == ui.Id.child(decl.id[above.to_u64()], NOTICE_KEY)
+        if style.overlay && !(style.bg is .None) && !notice { covered = true }
+    }
+    let .Some(i) = place else { return .None }
+    let full = shown.presented[i]
+    let part = ui.engine.clip_to(shown.clip[i], full)
+    if part.w <= 0.0 || part.h <= 0.0 { return .None }
+    .Some(screens.DocumentFrame {
+        shown: s.record.shown_text.clone(), x: full.x, y: full.y, width: full.w, height: s.record.document_height,
+        clip_top: part.y - full.y, clip_bottom: part.y + part.h - full.y, ink: screens.kit(s).t.text, covered,
+    })
+}

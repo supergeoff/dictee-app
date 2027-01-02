@@ -1,0 +1,91 @@
+/// What a phone does to a list: a finger that stops, a line that goes away under it, a thousand lines.
+namespace screens
+
+priv fn thousand() -> screens.Model {
+    let m = full()
+    let line = m.rows[1u64].clone()
+    m.rows = []
+    for i in 0..1000u64 {
+        let r = line.clone()
+        r.name = "r$i"
+        r.date = model.Date { year: 2026, month: 1, day: 1 }.plus_days(-(i / 5u64).to_i64())
+        m.rows.push(move r)
+    }
+    m
+}
+
+priv fn reach(s: screens.Screen) -> f32 {
+    if s.surface.inner.window.scroll_range(200.0, 500.0) is .Some(r) { r.most } else { 0.0 }
+}
+
+test "a line gone under the finger selects nothing, and a new line of the day keeps the tap" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        let (x, y) = point(s, line_b())
+        let _ = send(mut s, ui.engine.EV_DOWN, x, y, T0)
+        let m = full()
+        m.recordings = [rec(A, true, model.PhoneFiles {})]
+        show(mut s, with_rows(m), T0 + 10u64)
+        let _ = send(mut s, ui.engine.EV_UP, x, y, T0 + 20u64)
+        let _ = frame(mut s, T0 + SEC)
+        assert s.shown.list.checked.is_empty() && !s.shown.gesture.animating(T0 + 2u64 * SEC)
+        let kept = opened(full())
+        let _ = send(mut kept, ui.engine.EV_DOWN, x, y, T0)
+        let more = full()
+        more.recordings = [rec("20260110100000", true, model.PhoneFiles {}), rec(A, true, model.PhoneFiles {}), rec(B, true, mp3(B)), rec(C, false, mp3(C), .Call)]
+        show(mut kept, with_rows(more), T0 + 10u64)
+        let _ = send(mut kept, ui.engine.EV_UP, x, y, T0 + 20u64)
+        assert kept.shown.nav.depth() == 2u64
+    }
+}
+
+test "only the days near the window are declared, at their exact height" {
+    provide { ui.WindowHost } {
+        let s = opened(thousand())
+        let most = reach(s)
+        assert most > 50_000.0 && s.surface.inner.window.slab.v.decl.len() < 2000u64
+        put_down(mut s, 200 * 16, 500 * 16, T0)
+        for i in 0..60u64 {
+            let _ = send(mut s, ui.engine.EV_SCROLL, 0, -1300 * 16, T0 + 2u64 + i, (if i == 0u64 { 2u32 } else { 3u32 }) << 16u32)
+            let _ = frame(mut s, T0 + SEC + i)
+            assert says(s, line_b()) && std.f32.abs(reach(s) - most) < 1.0
+        }
+        assert s.shown.list.top > 40_000.0 && s.surface.inner.window.slab.v.decl.len() < 3000u64
+    }
+}
+
+test "the heights of the lines left out hold with a font twice the size" {
+    provide { ui.WindowHost } {
+        let s = opened(thousand())
+        let plain = reach(s)
+        enlarged(mut s, 2.0, T0)
+        let most = reach(s)
+        assert most > 1.4 * plain
+        put_down(mut s, 200 * 16, 500 * 16, T0)
+        for i in 0..40u64 {
+            let _ = send(mut s, ui.engine.EV_SCROLL, 0, -1300 * 16, T0 + 2u64 + i, (if i == 0u64 { 2u32 } else { 3u32 }) << 16u32)
+            let _ = frame(mut s, T0 + SEC + i)
+            assert std.f32.abs(reach(s) - most) < 1.0
+        }
+        assert s.shown.list.top > 20_000.0
+    }
+}
+
+test "a deletion confirmed on the list leaves the player of another sheet" {
+    provide { ui.WindowHost } {
+        let s = opened(sheet_model())
+        let m = sheet_model()
+        let all = plan(false)
+        all.targets[0u64].phone = true
+        m.deletion_request = .Some(all)
+        show(mut s, m.clone(), T)
+        m.deletion_request = .None
+        m.deleting = true
+        m.record = .Some(ready_view())
+        show(mut s, m.clone(), T + SEC)
+        settle(mut s, T + SEC)
+        press(mut s, line_b(), T + 4u64 * SEC)
+        settle(mut s, T + 5u64 * SEC)
+        assert says(s, "Note-essai.mp3")
+    }
+}

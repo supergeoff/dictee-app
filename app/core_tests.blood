@@ -1,0 +1,168 @@
+namespace app
+
+test "a start without folder reads the box only, and a recovery asks for a folder first" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let local = ck_state()
+        local.phone_tree_uri = .None
+        local.box_list = []
+        let core = ck_core(local)
+        BoxFake.entries([ck_entry(CK_A)])
+        for job in on_foreground(core) { run_core_job(core, job) }
+        assert QueueFake.queue_calls() == ["tasks", "automatic", "resume"]
+        assert core.repo.get().box_list == [ck_entry(CK_A)]
+        assert core.live.with({ mut v => v.phone.files.len() }) == 0
+        assert !ck_live(core).refreshing
+        run_core_job(core, .Recover { names: .None, process_after: false })
+        assert PhoneFake.asked() == [.PickPhoneFolder]
+        let kept = on_phone_folder_picked(core, .Some("folder"))
+        box.LinkFake.on(box.CMD_FILE, ck_transfer())
+        ck_cached(CK_A)
+        if kept is .Some(job) { run_core_job(core, job) }
+        assert core.repo.get().phone_tree_uri == .Some("folder")
+        assert model.FolderFake.content("folder", "Call-$CK_A.mp3") == .Some(ck_mp3())
+        assert !ck_live(core).recovering
+        core.release()
+    }
+}
+
+test "an interrupted recovery is reconciled at the start and the failure of one step does not stop the others" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        core.safety.begin_in(CK_A, "folder", true) catch { _ => { assert false } }
+        QueueFake.break_tasks()
+        run_core_job(core, .Reconcile)
+        assert QueueFake.queue_calls() == ["tasks", "automatic", "resume"]
+        assert model.LogFake.lines().contains("APP erreur : Reprise des traitements impossible : disque")
+        assert core.repo.get().automatic_processing_requests.len() == 1
+        core.release()
+    }
+}
+
+test "a box out of reach keeps the list and says so" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        BoxFake.out_of_range(true)
+        let admitted = connect_box(core)
+        assert ck_live(core).connecting_box_lists == 1
+        if admitted is .Some(job) { run_core_job(core, job) }
+        assert ck_live(core).message == .Some(OUT_OF_RANGE.clone())
+        assert ck_live(core).connecting_box_lists == 0
+        assert core.repo.get().box_list.len() == 3
+        run_core_job(core, .Recover { names: .None, process_after: false })
+        assert ck_live(core).message == .Some(OUT_OF_RANGE.clone())
+        assert !ck_live(core).recovering
+        core.release()
+    }
+}
+
+test "without Bluetooth the gesture waits for the answer and is taken up once" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        PhoneFake.without_bluetooth()
+        assert connect_box(core).is_none()
+        assert PhoneFake.asked() == [.BluetoothPermission]
+        assert on_bluetooth_permission(core, false).is_none()
+        assert ck_live(core).message == .Some("Les permissions Bluetooth sont nécessaires")
+        assert connect_box(core).is_none()
+        PhoneFake.grant_bluetooth()
+        assert on_bluetooth_permission(core, true) is .Some(.ConnectBox)
+        assert on_bluetooth_permission(core, true).is_none()
+        core.release()
+    }
+}
+
+test "three recoveries, the second refused, the others written" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        box.LinkFake.on(box.CMD_FILE, ck_transfer())
+        box.LinkFake.on(box.CMD_FILE, [box.reply(box.CMD_FILE, [1])])
+        box.LinkFake.on(box.CMD_FILE, ck_transfer())
+        ck_cached(CK_A)
+        ck_cached(CK_C)
+        run_core_job(core, .Recover { names: .None, process_after: false })
+        assert BoxFake.box_calls() == ["hold", "done"]
+        assert model.FolderFake.content("folder", "Call-$CK_A.mp3").is_some()
+        assert model.FolderFake.content("folder", "Call-$CK_B.mp3").is_none()
+        assert model.FolderFake.content("folder", "Call-$CK_C.mp3").is_some()
+        assert core.repo.get().errors.get_cloned(CK_B).is_some()
+        assert QueueFake.queue_calls() == ["automatic"]
+        assert PhoneFake.asked() == [.NotificationPermission]
+        assert !ck_live(core).recovering && ck_live(core).recovery_names.is_empty()
+        core.release()
+    }
+}
+
+test "the guard stops a recovery whose box or selection changed, and no service without target" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        run_core_job(core, .Recover { names: .Some(["20251231000000"]), process_after: false })
+        assert BoxFake.box_calls().is_empty()
+        PhoneFake.lose_access()
+        run_core_job(core, .Recover { names: .None, process_after: false })
+        assert ck_live(core).message == .Some(PHONE_FOLDER_LOST.clone())
+        assert BoxFake.box_calls().is_empty()
+        core.release()
+    }
+}
+
+test "a second recovery and a setting are refused while one runs, and a refresh waits for it" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        box.LinkFake.on(box.CMD_FILE, [box.reply(box.CMD_FILE, [1])])
+        BoxFake.entries([ck_entry(CK_A)])
+        BoxFake.block_next()
+        let first = ck_sent(core)
+        let second = ck_sent(core)
+        scope {
+            let recovery = fork { ck_run(first, .Recover { names: .Some([CK_A]), process_after: false }) }
+            BoxFake.wait_blocked()
+            assert ck_live(core).recovering
+            run_core_job(core, .Recover { names: .None, process_after: false })
+            let refresh = fork { ck_run(second, .Refresh) }
+            BoxFake.unblock()
+            let _ = std.tasks.Task.join(move recovery)
+            let _ = std.tasks.Task.join(move refresh)
+        }
+        ck_end(move first)
+        ck_end(move second)
+        let calls = BoxFake.box_calls()
+        assert calls[0] == "hold" && calls[1] == "done"
+        assert !ck_live(core).refreshing && !ck_live(core).recovering
+        core.release()
+    }
+}
+
+test "going to the background during a reading closes the link after it" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, model.Ids.Memory,
+        box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        BoxFake.entries([ck_entry(CK_B)])
+        BoxFake.block_next()
+        let first = ck_sent(core)
+        let second = ck_sent(core)
+        scope {
+            let reading = fork { ck_run(first, .ConnectBox) }
+            BoxFake.wait_blocked()
+            let job = on_background(core)
+            let closing = fork { ck_run(second, job) }
+            BoxFake.unblock()
+            let _ = std.tasks.Task.join(move reading)
+            let _ = std.tasks.Task.join(move closing)
+        }
+        ck_end(move first)
+        ck_end(move second)
+        assert BoxFake.box_calls() == ["list", "close"]
+        assert core.repo.get().box_list == [ck_entry(CK_B)]
+        // In the background nothing is read, and nothing is said.
+        run_core_job(core, .ConnectBox)
+        assert BoxFake.box_calls() == ["list", "close"]
+        core.release()
+    }
+}

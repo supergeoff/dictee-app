@@ -1,0 +1,102 @@
+/// Texts and state of the speakers dialog.
+namespace work
+
+@derive(std.Json, Eq)
+pub enum SpeakerRenameResult {
+    Done
+    Refused { reason: str }
+}
+
+/// The toast after a grouped rename.
+pub fn speaker_rename_message(result: SpeakerRenameResult) -> str {
+    match result {
+        .Done => "VTT mis à jour. Le MD va être refait avec ces noms."
+        .Refused { reason } => reason.clone()
+    }
+}
+
+pub fn speaker_rename_unavailable_reason(task_active: bool) -> Option<str> {
+    if task_active { .Some("Un traitement est en cours sur cet enregistrement.") } else { .None }
+}
+
+/// The label shown on the left of the line.
+pub fn speaker_shown_origin(label: model.SpeakerLabel) -> str {
+    if label.original is .Some(o) { o.clone() } else { label.current }
+}
+
+/// The first content of the field: empty while the speaker keeps its origin.
+pub fn speaker_initial_input(label: model.SpeakerLabel) -> str {
+    if label.original is .Some(o) && label.current != o { label.current.clone() } else { "" }
+}
+
+@derive(std.Json, Eq)
+pub struct SpeakerRenameDraft {
+    pub renames: Vec<SpeakerRename>
+    pub invalid_labels: Vec<model.SpeakerLabel>
+    pub merge_notices: Vec<str>
+}
+
+pub fn SpeakerRenameDraft.can_save(d: SpeakerRenameDraft) -> bool { !d.renames.is_empty() && d.invalid_labels.is_empty() }
+
+priv struct Final {
+    label: model.SpeakerLabel
+    name: str
+}
+
+priv fn join_with_and(items: Vec<str>) -> str {
+    let head: Vec<str> = []
+    for i in 0..items.len() - 1 { head.push(items[i].clone()) }
+    "${std.text.join(head, ", ")} et ${items[items.len() - 1]}"
+}
+
+priv fn merge_notices(finals: Vec<Final>, renames: Vec<SpeakerRename>) -> Vec<str> {
+    let names: Vec<str> = []
+    for f in finals {
+        if !names.contains(f.name) { names.push(f.name.clone()) }
+    }
+    let notices: Vec<str> = []
+    for name in names {
+        let size: u64 = 0
+        let changes = false
+        let origins: Vec<str> = []
+        for f in finals {
+            if f.name != name { continue }
+            size += 1
+            changes = changes || renames.any({ r => r.label == f.label })
+            let origin = speaker_shown_origin(f.label)
+            if !origins.contains(origin) { origins.push(origin) }
+        }
+        if size > 1 && changes && origins.len() > 1 { notices.push("${join_with_and(origins)} seront fusionnés.") }
+    }
+    notices
+}
+
+/// `inputs` holds what was typed, by speaker; a blank field aims at the origin.
+pub fn speaker_rename_draft(labels: [model.SpeakerLabel], inputs: [SpeakerRename]) -> SpeakerRenameDraft {
+    let invalid: Vec<model.SpeakerLabel> = []
+    let renames: Vec<SpeakerRename> = []
+    let finals: Vec<Final> = []
+    for label in labels {
+        let input = target_of(inputs, label) ?? ""
+        let name = if model.is_blank(input) {
+            speaker_shown_origin(label)
+        } else if validate_speaker_name(input) is .Some(valid) {
+            valid
+        } else {
+            if !invalid.contains(label) { invalid.push(label.clone()) }
+            continue
+        }
+        // A repeated label keeps its first place.
+        if finals.any({ f => f.label == label }) { continue }
+        finals.push(Final { label: label.clone(), name: name.clone() })
+        if name != label.current { renames.push(SpeakerRename { label: label.clone(), to: name }) }
+    }
+    let notices = merge_notices(finals, renames)
+    SpeakerRenameDraft { renames, invalid_labels: invalid, merge_notices: notices }
+}
+
+/// Suggestions of the dialog: nothing to suggest for what is already typed exactly.
+pub fn speaker_suggestions(book: [model.SpeakerName], query: str) -> Vec<model.SpeakerName> {
+    let typed = model.trim(query)
+    [n.clone() for n in speaker_book_suggestions(book, query) if n.name != typed]
+}

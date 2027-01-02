@@ -1,0 +1,20 @@
+/// Which answers are followed.
+namespace net
+
+priv const MAX_FOLLOW_UPS: u64 = 20
+
+/// The address to follow. Only a GET is redirected, and the scheme never changes.
+priv fn redirect(request: Request, from: Target, response: Response) -> Option<(str, Target)> {
+    let code = response.code
+    if request.method != "GET" || !(code >= 300 && code <= 303 || code == 307 || code == 308) { return .None }
+    let .Some(location) = header(response.headers.view_of(), "Location") else { return .None }
+    let .Ok(url) = try std.url.resolve(request.url, location) else { return .None }
+    let found: Result<Target, Trouble> = try parse_url(url.text)
+    let .Ok(next) = found else { return .None }
+    if next.secure != from.secure { return .None }
+    .Some((url.text.clone(), move next))
+}
+
+priv fn same_origin(a: Target, b: Target) -> bool {
+    a.secure == b.secure && a.port == b.port && a.host == b.host
+}

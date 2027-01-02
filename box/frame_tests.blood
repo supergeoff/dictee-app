@@ -1,0 +1,162 @@
+namespace box
+
+priv fn bytes(s: str) -> Vec<u8> fails { std.Malformed } { std.text.from_hex(s)? }
+
+priv fn parsed(s: str) -> DeviceFrame fails { std.Malformed, NotFound } {
+    let .Some(frame) = parse_frame(bytes(s)?) else { fail NotFound {} }
+    frame.clone()
+}
+
+/// The frames of an invented session that were sent (`TX`) or received (`RX`), in the order of
+/// `box/testdata/frames.txt`. TX frames have a big-endian CRC, RX frames a little-endian one.
+fn session_frames(direction: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("box/testdata/frames.txt")?
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("$direction ") { out.push(line[3..].trim().clone()) }
+    }
+    out
+}
+
+test "command codes" {
+    let codes = [CMD_SERIAL, CMD_BIND_READ, CMD_BIND, CMD_TIME, CMD_INFO, CMD_NEW_RECORD, 0x07, CMD_LIST]
+    assert codes == [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a]
+    let others = [CMD_FILE, CMD_DELETE, 0x15, CMD_SEGMENT_DURATION, CMD_NOISE_REDUCTION, CMD_BEFORE_LIST, CMD_BACKLIGHT]
+    assert others == [0x0b, 0x0d, 0x15, 0x16, 0x17, 0x18, 0x1a]
+}
+
+test "CRC-16/ARC vectors" {
+    assert crc16(std.bytes.of_str("123456789")) == 0xBB3D
+    assert crc16(bytes("a00a010200")?) == 0x61d3
+    assert crc16(bytes("a00a010a00")?) == 0xa1d4
+    assert crc16(bytes("a00a01180100")?) == 0xca00
+    assert crc16(bytes("a00a01030100")?) == 0xcd70
+    assert crc16(bytes("a00a01071500323032363031303131323030303000005fa00101")?) == 0x747f
+}
+
+test "application frames carry a big-endian CRC and rebuild identically" {
+    assert model.hex(build_frame(CMD_BIND_READ, [])?) == "a00a01020061d3"
+    assert model.hex(build_frame(CMD_LIST, [])?) == "a00a010a00a1d4"
+    assert model.hex(build_frame(0x15, [])?) == "a00a01150091dc"
+    assert model.hex(build_frame(0x18, [0])?) == "a00a01180100ca00"
+    let sent = provide { std.sys.SystemFs } { session_frames("TX")? }
+    assert sent.len() == 8
+    for frame in sent {
+        let raw = bytes(frame)?
+        assert model.hex(build_frame(raw[3], raw[5..raw.len() - 2])?) == frame
+    }
+}
+
+test "a payload over 255 bytes is refused" {
+    let long: Vec<u8> = Vec.filled<u8>(256, 0)
+    let message = message_of(try build_frame(1, long))
+    assert message == "payload trop long : 256"
+    assert build_frame(1, long[..255])?.len() == 262
+}
+
+test "box frames are read with a little-endian CRC" {
+    let received = provide { std.sys.SystemFs } { session_frames("RX")? }
+    assert received.len() == 13
+    for frame in received {
+        let raw = bytes(frame)?
+        let read = parsed(frame)?
+        assert read.cmd == raw[3]
+        assert read.payload.len() == raw[4].to_u64()
+    }
+    for bad in ["a00a01030100cd70", "a00a01030100ffff", "a00a010301", "55aa01030100700d", "a00a0103020070cd", "a00a0103010070cd00"] {
+        assert parse_frame(bytes(bad)?).is_none()
+    }
+}
+
+test "the status is the first byte or -1" {
+    assert payload_status(parsed("a00a0103010070cd")?.payload) == 0
+    assert payload_status([]) == -1
+    assert payload_status([200]) == 200
+}
+
+test "text fields are US-ASCII and lose only trailing NULs" {
+    assert ascii_field([0, 65, 0x80, 0, 0]) == "\0A\u{fffd}"
+    assert ascii_field([0, 0]) == ""
+    assert ascii_text([65, 0]) == "A\0"
+}
+
+test "0x02 gives the identifier and 0x03 sends it back with a NUL" {
+    let answer = parsed("a00a010210313233343536000000000000000000000792")?
+    assert ascii_field(answer.payload) == "123456"
+    assert model.hex(build_frame(CMD_BIND, bind_request(answer.payload))?) == "a00a0103113132333435360000000000000000000000c2bf"
+    assert bind_request([]) == [0]
+}
+
+test "0x04 codes the date on six bytes" {
+    let t = model.DateTime { date: model.Date { year: 2026, month: 1, day: 2 }, hour: 12, minute: 34, second: 56 }
+    assert model.hex(build_frame(CMD_TIME, time_request(t))?) == "a00a0104061a01020c223872af"
+    let late = model.DateTime { date: model.Date { year: 2257, month: 1, day: 1 }, hour: 0, minute: 0, second: 0 }
+    assert time_request(late)[0] == 1
+}
+
+test "the listing gives names, sizes and flags, then the end" {
+    let items: Vec<ListItem> = []
+    let received = provide { std.sys.SystemFs } { session_frames("RX")? }
+    for frame in received {
+        let read = parsed(frame)?
+        if read.cmd == CMD_LIST { items.push(list_item(read.payload)?) }
+    }
+    assert items == [
+        ListItem.Item(model.Entry { name: "20260101090000", size: 176596, flag: 0 }),
+        ListItem.Item(model.Entry { name: "20260101140000", size: 27196, flag: 1 }),
+        ListItem.Item(model.Entry { name: "20260101103000", size: 1234572, flag: 1 }),
+        ListItem.End,
+    ]
+    let short: Vec<u8> = [9]
+    for b in std.bytes.of_str("20260101090000") { short.push(b) }
+    for b in bytes("0002b1d4")? { short.push(b) }
+    assert list_item(short)? == .Item(model.Entry { name: "20260101090000", size: 176596, flag: -1 })
+}
+
+test "a short list entry other than the end marker is refused" {
+    let bad: Vec<Vec<u8>> = [[], [0], [1], [2, 0], Vec.filled<u8>(18, 0)]
+    for payload in bad {
+        let message = message_of(try list_item(payload))
+        assert message == "entrée de liste mal formée"
+    }
+}
+
+test "0x0b answers announce the size, then the end status" {
+    let start = parsed("a00a010b050000012b644da0")?
+    assert payload_status(start.payload) == 0
+    assert file_size(start.payload) == .Some(76644)
+    let end = parsed("a00a010b010270ce")?
+    assert payload_status(end.payload) == FILE_END
+    assert file_size(end.payload).is_none()
+    assert file_size([0, 0xff, 0xff, 0xff, 0xff]) == .Some(4294967295)
+}
+
+test "0x0d carries exactly the ASCII name" {
+    assert delete_request("20260101010101")? == std.bytes.of_str("20260101010101")
+    for name in ["20260101010101.mp3", "2026010101010", "2026010101010\0", "2026010101010é"] {
+        assert message_of(try delete_request(name)) == "nom inattendu : $name"
+    }
+}
+
+test "0x0b carries the name then the position on four bytes" {
+    let request = file_request("20260101103000", 0)?
+    assert request.len() == 18
+    assert request[..14].to_vec() == std.bytes.of_str("20260101103000")
+    assert request[14..].to_vec() == [0, 0, 0, 0]
+    assert file_request("20260101103000", 258)?[15..].to_vec() == [0, 1, 2]
+    assert model.hex(build_frame(CMD_FILE, file_request("20260101153000", 0)?)?) == "a00a010b123230323630313031313533303030000000006b8d"
+    assert message_of(try file_request("court", 0)) == "nom inattendu : court"
+}
+
+test "0x06 gives the name of the new recording" {
+    assert new_record_name(parsed("a00a01061000323032363031303131323030303001fa97")?.payload) == .Some("20260101120000")
+    assert new_record_name(Vec.filled<u8>(14, 0)).is_none()
+}
+
+test "the MP3 header is recognised" {
+    assert is_mp3_header(bytes("fff348c4")?)
+    assert is_mp3_header(bytes("fffb")?)
+    assert !is_mp3_header(bytes("ff")?)
+    assert !is_mp3_header(bytes("4f67")?)
+    assert !is_mp3_header([])
+}

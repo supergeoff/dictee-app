@@ -1,0 +1,55 @@
+/// A private copy of a document: the hash and the upload read the same bytes.
+namespace drive
+
+priv const BLOCK: u64 = 8192
+
+/// The copy lives until `discard`.
+@derive(std.Json, Eq)
+pub struct Snapshot {
+    pub path: str
+    pub sha256: str
+    pub size: i64
+}
+
+pub fn Snapshot.discard(s: Snapshot) needs { std.sys.Fs } {
+    remove_copy(s.path)
+}
+
+priv fn remove_copy(path: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn copy_failure(path: str, kind: std.sys.IoKind) -> model.Failed {
+    model.Failed { why: .Other, message: model.io_message(path, kind) }
+}
+
+pub fn capture_snapshot(folder: str, name: str, cache_dir: str) -> Snapshot
+needs { model.Folder, model.Ids, std.sys.Fs } fails { model.Failed } {
+    let path = "$cache_dir/drive-upload-${model.Ids.uuid()}.tmp"
+    errdefer remove_copy(path)
+    try { copy_to(folder, name, path)? } catch {
+        std.sys.IoError { kind, .. } => fail copy_failure(path, kind)
+        _ => ?
+    }
+}
+
+priv fn copy_to(folder: str, name: str, path: str) -> Snapshot
+needs { model.Folder, std.sys.Fs } fails { model.Failed, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let handle = model.Folder.open(folder, name)?
+    defer model.Folder.close(handle)
+    let digest = std.crypto.Sha256.new()
+    let size: i64 = 0
+    loop {
+        let block = model.Folder.read(handle, BLOCK)?
+        if block.is_empty() { break }
+        try { std.sys.Fs.write_all(fd, block.view_of())? } catch {
+            e => fail model.Failed { why: .Other, message: model.io_message(name, e.kind) }
+        }
+        digest.update(block)
+        size += block.len().to_i64()
+    }
+    let sum = digest.finish()
+    Snapshot { path: path.clone(), sha256: model.hex(sum), size }
+}

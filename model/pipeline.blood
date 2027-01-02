@@ -1,0 +1,72 @@
+/// What the recording sheet and the list show about the processing of one recording.
+namespace model
+
+@derive(std.Json, Eq, Copy)
+pub enum PipelineStage { Phone, Vtt, Md, Drive }
+
+@derive(std.Json, Eq, Copy)
+pub enum PipelineStatus { Done, Running, Waiting, Todo, Error }
+
+@derive(std.Json, Eq)
+pub struct PipelineStep {
+    pub stage: PipelineStage
+    pub status: PipelineStatus
+    pub label: str
+    pub reason: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct PipelineReason {
+    pub stage: PipelineStage
+    pub text: str
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum PipelineAction {
+    CancelVtt
+    CancelMd
+    RemoveFromQueue
+    RetryRecovery
+    Recover
+    RetryVtt
+    CreateVttAndMd
+    CreateVtt
+    RetryMd
+    OpenSettings
+    CreateMd
+    RedoMd
+    RetrySend
+    Send
+}
+
+@derive(std.Json, Eq)
+pub struct PipelineButton {
+    pub action: PipelineAction
+    pub label: str
+    pub enabled: bool = true
+    pub secondary: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct PipelinePresentation {
+    pub steps: Vec<PipelineStep>
+    pub reason: Option<PipelineReason>
+    pub button: Option<PipelineButton>
+    pub badge: str
+    pub queue_rank: Option<i32>
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum SettingsDestination { Storage, Transcription, Synthesis }
+
+@derive(std.Json, Eq)
+pub struct PipelineInput {
+    pub recording: Recording
+    pub local: LocalState
+    pub busy: Busy
+    pub drive: Option<DriveListing>
+    pub connected: bool
+    pub synthesis_configured: bool
+    pub provenance: ProvenanceStatus = .Unknown
+    pub document_hashes: Map<str, str> = Map.new()
+}

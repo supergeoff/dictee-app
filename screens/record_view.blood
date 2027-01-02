@@ -1,0 +1,221 @@
+/// The layout of the recording page: its bar, then the card, the player, the tabs and their content.
+namespace screens
+
+priv const HINT: str = "Appui long : choisir les formats"
+
+/// « 12:04 », or « 1:02:03 » from one hour.
+pub fn record_clock(ms: i64) -> str {
+    let total = std.num.max<i64>(ms / 1000, 0)
+    let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60)
+    let two = if seconds < 10 { "0$seconds" } else { "$seconds" }
+    if hours == 0 { return "$minutes:$two" }
+    let middle = if minutes < 10 { "0$minutes" } else { "$minutes" }
+    "$hours:$middle:$two"
+}
+
+priv fn ask(msg: screens.Msg) -> screens.Act { .Ask { msg: msg.clone() } }
+
+priv fn record_bar(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.RecordView) {
+    v.row("bar", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 10.0 } }) { mut v =>
+        icon_button(mut v, k, "back", .Back, "Retour", .Back)
+        v.col("texts", ui.Box { gap: 2.0 }) { mut v =>
+            let style = text_style(mut v, k, TITLE_ITEM, k.t.text)
+            v.text_box("title", view.title, .Fill, .Fixed { pt: k.line_box(TITLE_ITEM) }, style)
+            as_text(mut v)
+            v.row("state", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                label(mut v, k, "duration", view.duration, CAPTION, k.t.text_secondary)
+                label(mut v, k, "badge", view.presentation.badge, CAPTION_STRONG, badge_ink(k.t, view.presentation.badge))
+            }
+        }
+        icon_button(mut v, k, "more", .More, "Plus d'actions", .Record { msg: .Menu { open: true } })
+    }
+}
+
+priv fn hint(mut v: ui.View<screens.Act>, k: screens.Kit, key: str) {
+    para(mut v, k, key, HINT, CAPTION, k.t.text_secondary)
+}
+
+/// What the one button of the card does.
+priv fn action_of(s: screens.Shown, view: screens.RecordView, action: model.PipelineAction, visit: u64) -> screens.Act {
+    let name = view.name.clone()
+    match action {
+        .CancelVtt | .CancelMd => .Record { msg: .ConfirmCancel { open: true } },
+        .RemoveFromQueue => ask(.CancelTranscription { name }),
+        .Recover | .RetryRecovery => ask(.Recover { names: [name] }),
+        .Send | .RetrySend => ask(.Send { names: .Some([name]), customize: false }),
+        .CreateVtt | .CreateVttAndMd | .CreateMd => ask(.Transcribe { names: [name] }),
+        .RetryVtt => ask(.ResumeTranscription { name }),
+        .RetryMd => if view.synthesis_task is .Some(id) { ask(.RetrySynthesis { local_id: id.clone() }) } else { .Nothing },
+        .RedoMd => ask(.Redo { name, request: .RedoMd }),
+        .OpenSettings => .Open { from: visit, page: settings_page_of(view.settings), name: "" },
+    }
+}
+
+priv fn actions(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.RecordView, visit: u64) {
+    let choose = ask(.Send { names: .Some([view.name.clone()]), customize: true })
+    let sends = false
+    if view.presentation.button is .Some(b) {
+        sends = b.action == .Send || b.action == .RetrySend
+        let kind: screens.ButtonKind = if b.secondary { .Secondary } else { .Primary }
+        let face = screens.Button { label: b.label.clone(), kind, enabled: b.enabled, fill: true }
+        let tap = action_of(s, view, b.action, visit)
+        if sends {
+            long_button(mut v, k, "action", face, tap, choose.clone())
+            hint(mut v, k, "action-hint")
+        } else {
+            button(mut v, k, "action", face, tap)
+        }
+    }
+    if view.can_choose_formats && !sends {
+        v.col("drive", ui.Box { align: .Start }) { mut v =>
+            long_button(mut v, k, "send", screens.Button { label: "Envoyer sur Drive", kind: .Secondary, enabled: !s.model.sending },
+                ask(.Send { names: .Some([view.name.clone()]), customize: false }), choose.clone())
+        }
+        hint(mut v, k, "drive-hint")
+    }
+}
+
+priv fn missing_mp3(mut v: ui.View<screens.Act>, k: screens.Kit) {
+    card(mut v, k, "missing") { mut v =>
+        v.col("pad", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
+            para(mut v, k, "text", "Le MP3 n'est pas encore sur le téléphone.", BODY, k.t.text_secondary)
+        }
+    }
+}
+
+priv fn mono_small() -> screens.Type { screens.Type { sp: 12.0, line: 1.33, weight: 400u16, mono: true } }
+
+priv fn file_line(mut v: ui.View<screens.Act>, k: screens.Kit, name: str, folder: Option<str>) {
+    card(mut v, k, "file") { mut v =>
+        v.row("line", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+            row_icon(mut v, k, "icon", .File)
+            v.col("texts", ui.Box {}) { mut v =>
+                let style = text_style(mut v, k, mono_small(), k.t.text)
+                v.text_box("name", name, .Fill, .Fixed { pt: k.line_box(mono_small()) }, style)
+                as_text(mut v)
+                if folder is .Some(path) {
+                    let style = text_style(mut v, k, CAPTION, k.t.text_secondary)
+                    v.text_box("folder", path, .Fill, .Fixed { pt: k.line_box(CAPTION) }, style)
+                    as_text(mut v)
+                }
+            }
+            v.col("present", ui.Box { w: .Hug }) { mut v => icon(mut v, "check", .Check, 16.0, k.t.text_secondary) }
+        }
+    }
+}
+
+priv fn tabs(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    v.row("tabs", ui.Box {}) { mut v =>
+        let both: [screens.RecordTab; 2] = [.Synthesis, .Transcript]
+        for i in 0..2u64 {
+            let tab = both[i]
+            let name = if tab == .Synthesis { "Synthèse" } else { "Transcription" }
+            let chosen = s.record.tab == tab
+            let style = v.style(ui.Style { pressed_bg: .Some(screens.color(screens.faded(k.t.text, 0.1))) })
+            // `SecondaryTabRow`: the label 16 dp from the sides, in the middle of 48 dp, or of 20 sp more than its
+            // height, over a line of 3 dp or the divider of 1. The highest tab sets the height of both.
+            let above = ui.android.scaled_size(k.curve.view_of(), 20.0) / 2.0
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Fill, min_h: TOUCH, style }) { mut v =>
+                v.col("face", ui.Box { h: .Fill, align: .Center, justify: .Center,
+                    pad: ui.Insets { left: 16.0, right: 16.0, top: above, bottom: above } }) { mut v =>
+                    label(mut v, k, "label", name, CONTROL, k.t.text)
+                    v.decorative()
+                }
+                v.col("foot", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    let line = v.style(ui.Style { bg: .Some(screens.color(if chosen { k.t.primary } else { k.t.border })) })
+                    v.rect("line", ui.Box { h: .Fixed { pt: if chosen { 3.0 } else { 1.0 } }, style: line })
+                }
+            }
+            v.on_click(.Record { msg: .Tab { tab } })
+            v.describe(if chosen { ui.SELECTED } else { 0u8 }, "")
+            v.describe_label(name)
+        }
+    }
+}
+
+priv fn provenance_line(document: model.SynthesisDocument) -> str {
+    let used = document.model.clone() ?? "null"
+    match document.status {
+        .Unknown => "Modèle et provenance inconnus.",
+        .Stale => "Cette synthèse utilise l'ancien VTT. Modèle utilisé : $used",
+        .Current => "Modèle utilisé : $used",
+    }
+}
+
+priv fn synthesis_tab(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.RecordView, height: f32) {
+    card(mut v, k, "synthesis") { mut v =>
+        v.col("body", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            match view.document {
+                .Read { document } => {
+                    // The TextView of Android lies here.
+                    v.rect(DOCUMENT_KEY, ui.Box { h: .Fixed { pt: std.num.max<f32>(height, 1.0) } })
+                    para(mut v, k, "provenance", provenance_line(document), CAPTION, k.t.text_secondary)
+                }
+                .Unreadable => para(mut v, k, "error", "Le fichier MD n'est pas lisible.", BODY, k.t.destructive),
+                .Reading => if view.md_present {
+                    para(mut v, k, "reading", "Lecture…", CAPTION, k.t.text_secondary)
+                } else {
+                    para(mut v, k, "none", "La synthèse reste à créer", ROW_TITLE, k.t.text)
+                    let next = if view.has_vtt { "Le VTT présent sera utilisé sans retranscrire l'audio." }
+                        else { "La synthèse pourra être créée lorsque le VTT sera disponible." }
+                    para(mut v, k, "next", next, CAPTION, k.t.text_secondary)
+                },
+            }
+        }
+    }
+}
+
+pub fn record_sheet(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, at: screens.Entry, view: screens.RecordView) {
+    record_bar(mut v, k, view)
+    let width = page_width(s, v.vw) - 32.0
+    let gone = s.model.deleting && s.record.takes_phone
+    let player: Option<screens.PlayerView> = if view.mp3 is .None || gone { .None } else { view.player }
+    v.scroll("sheet", ui.Box { h: .Fill, gap: 12.0, pad: page_pad(0.0, 16.0) }) { mut v =>
+        pipeline_card(mut v, k, view.presentation, width)
+        actions(s, mut v, k, view, at.visit)
+        if view.mp3 is .Some(file) {
+            if player is .Some(p) {
+                player_card(s, mut v, k, p, width)
+                file_line(mut v, k, file, s.model.phone_folder)
+            }
+        } else {
+            missing_mp3(mut v, k)
+        }
+        if view.document is .Read { document } && document.status == .Stale {
+            notice(mut v, k, "stale", "Cette synthèse utilise l'ancien VTT. Le MD précédent reste lisible jusqu'à son remplacement.", false, .None)
+        }
+        tabs(s, mut v, k)
+        match s.record.tab {
+            .Synthesis => synthesis_tab(mut v, k, view, s.record.document_height),
+            .Transcript => if view.has_vtt { transcript_tab(mut v, k, view, player) }
+                else { notice(mut v, k, "no-vtt", "La transcription n'est pas encore disponible.", false, .None) },
+        }
+    }
+}
+
+priv fn choose(msg: screens.Msg) -> screens.Act { .Record { msg: .Choose { ask: msg.clone() } } }
+
+pub fn record_menu(s: screens.Shown, mut v: ui.View<screens.Act>, view: screens.RecordView) {
+    let name = view.name.clone()
+    let k = screens.kit(s)
+    // Under its button, which stands in the middle of a bar that grows with its texts.
+    let state = page_width(s, v.vw) - 104.0 - v.measure_text(view.duration, k.font(CAPTION)) - 6.0
+    let badge = text_tall(mut v, k, view.presentation.badge, CAPTION_STRONG, std.num.max<f32>(state, 1.0))
+    let bar = std.num.max<f32>(k.line_box(TITLE_ITEM) + 2.0 + std.num.max<f32>(k.line_box(CAPTION), badge), TOUCH)
+    menu(mut v, k, "menu", s.around.insets.top + 4.0 + bar / 2.0 + 20.0, [
+        ("Supprimer partout", true, choose(.RequestDeletion { mode: .Everywhere, names: [name.clone()] })),
+        ("Libérer l'espace", true, choose(.RequestDeletion { mode: .FreeSpace, names: [name.clone()] })),
+        ("Refaire le VTT et le MD", view.can_redo_vtt, choose(.Redo { name: name.clone(), request: .RedoVttAndMd })),
+        ("Refaire le MD", view.can_redo_md, choose(.Redo { name: name.clone(), request: .RedoMd })),
+        ("Récupérer à nouveau", view.can_recover, choose(.Recover { names: [name.clone()] })),
+    ], .Record { msg: .Menu { open: false } })
+}
+
+pub fn cancel_dialog(mut v: ui.View<screens.Act>, k: screens.Kit, view: screens.RecordView) {
+    let what = if view.cancel_synthesis { "Annuler la synthèse" } else { "Annuler la transcription" }
+    let d = screens.Dialog { title: "$what ?", confirm: what, destructive: true }
+    dialog(mut v, k, "cancel", d, .Record { msg: .Choose { ask: .CancelTranscription { name: view.name.clone() } } },
+        .Record { msg: .ConfirmCancel { open: false } }) { mut v =>
+        para(mut v, k, "message", view.cancel_message, CAPTION, k.t.text_secondary)
+    }
+}

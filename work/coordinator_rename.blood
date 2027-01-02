@@ -1,0 +1,93 @@
+/// Grouped rename of the speakers in the VTT of the phone.
+namespace work
+
+priv fn refused(reason: str) -> SpeakerRenameResult { .Refused { reason: reason.clone() } }
+
+/// One write of the VTT. Refused for an invalid name, no change, a running task or an unknown speaker.
+/// The MD and its provenance are left as they are.
+pub fn Coordinator.rename_speakers(
+    c: Coordinator,
+    recording_name: str,
+    folder_uri: str,
+    vtt_name: str,
+    renames: [SpeakerRename],
+) -> SpeakerRenameResult needs { QueueEnv } fails { model.Failed } {
+    wait_permit(c.queue)?
+    defer free_permit(c.queue)
+    let effective: Vec<SpeakerRename> = []
+    for r in renames {
+        let restored = if r.label.original is .Some(o) { r.to == o } else { false }
+        let name = r.to.clone()
+        if !restored {
+            let .Some(valid) = validate_speaker_name(r.to) else { return refused("Nom invalide.") }
+            name = valid
+        }
+        if r.label.current != name { effective.push(SpeakerRename { label: r.label.clone(), to: name }) }
+    }
+    if effective.is_empty() { return refused("Aucun nom modifié.") }
+    if c.repo.get().transcription_tasks.any({ t => t.recording_name == recording_name && !t.phase.is_terminal() }) {
+        return refused("Un traitement est en cours sur cet enregistrement.")
+    }
+    rename_in_vtt(c, folder_uri, vtt_name, effective)?
+}
+
+priv fn rename_in_vtt(c: Coordinator, folder: str, vtt_name: str, renames: Vec<SpeakerRename>) -> SpeakerRenameResult
+needs { QueueEnv } fails { model.Failed } {
+    let written = false
+    let attempt = try apply_rename(c, folder, vtt_name, renames, mut written)
+    let result: Result<SpeakerRenameResult, model.Failed> = .Ok(.Done)
+    match attempt {
+        .Ok(done) => { result = .Ok(done) }
+        .Err(e) => {
+            if e.why == .Cancelled {
+                result = .Err(e)
+            } else if written {
+                model.Log.error(.App, "Locuteurs renommés dans le VTT, état local non enregistré")
+                result = .Ok(refused("VTT renommé, mais l'état local n'a pas pu être enregistré."))
+            } else if e.why == .Phone || e.why == .Vtt {
+                result = .Ok(refused(e.message))
+            } else if e.why == .Other {
+                result = .Ok(refused("Dossier ou fichier inaccessible."))
+            } else {
+                result = .Err(e)
+            }
+        }
+    }
+    if written { files_promoted(folder)? }
+    result?
+}
+
+priv fn apply_rename(c: Coordinator, folder: str, vtt_name: str, renames: Vec<SpeakerRename>, mut written: bool) -> SpeakerRenameResult
+needs { QueueEnv } fails { model.Failed } {
+    let old = read_file(folder, vtt_name)?
+    let labels = speaker_labels(old.view_of())?
+    for r in renames {
+        if !labels.contains(r.label) { return refused("Locuteur introuvable.") }
+    }
+    let next = rename_speakers_in_vtt(old.view_of(), renames.view_of())?
+    replace_guarded(c, folder, vtt_name, next, model.sha256_hex(old.view_of()), "Le VTT a changé.")?
+    written = true
+    let used: Vec<str> = []
+    for r in renames {
+        let restored = if r.label.original is .Some(o) { r.to == o } else { false }
+        if !restored && !used.contains(r.to) { used.push(r.to.clone()) }
+    }
+    if !used.is_empty() {
+        let _ = c.repo.update_durably({ mut s =>
+            for name in used { s.speaker_names = use_speaker_name(s.speaker_names.view_of(), name, model.Now.ms()) }
+        })?
+    }
+    model.Log.add(.App, "Locuteurs renommés")
+    .Done
+}
+
+/// Writes over `name` only while it still has the fingerprint that was read.
+priv fn replace_guarded(c: Coordinator, folder: str, name: str, bytes: Vec<u8>, expected: str, changed: str)
+needs { model.Folder } fails { model.Failed } {
+    let handle = model.Folder.prepare(folder, name, .Bytes { bytes: bytes.clone() })?
+    errdefer model.Folder.abandon(handle)
+    hold_guard(c)
+    defer free_permit(c.guard)
+    if file_sha256(folder, name)? != expected { fail model.Failed { why: .Phone, message: changed.clone() } }
+    model.Folder.promote(handle, true)?
+}

@@ -1,0 +1,130 @@
+namespace state
+
+priv fn at(stamp: str) -> i64 { (model.DateTime.from_stamp(stamp) ?? model.DateTime.from_ms(0)).to_ms() }
+
+priv fn go(stamp: str) needs { model.Now, model.NowFake } { model.NowFake.advance(at(stamp) - model.Now.ms()) }
+
+test "a line is written in the file of its day, breaks become spaces" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/files/journal") } {
+        go("20261031102940")
+        model.Log.add(.Ble, "connexion à AA:BB\r\nsuite\nfin\r")
+        assert std.sys.Fs.read_text("/files/journal/journal-2026-10-31.txt")? == "10:29:40 BLE connexion à AA:BB suite fin \n"
+        assert Journal.revision() == 1
+        assert model.BellFake.rings() == 1
+    }
+}
+
+test "a journal that cannot be written loses the line without failing" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/blocked") } {
+        std.sys.write_text("/blocked", "x")?
+        model.Log.add(.App, "perdue")
+        model.Log.error(.Drive, "perdue aussi")
+        assert Journal.lines()?.is_empty()
+        assert Journal.revision() == 0
+    }
+}
+
+test "errors are marked and the filters keep their sources" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        go("20261031102940")
+        model.Log.add(.Drive, "Dictée : 3 fichiers")
+        model.Log.error(.Drive, "Drive a répondu 403")
+        model.Log.add(.Fs, "x")
+        let lines = Journal.lines()?
+        let errors = lines.filter { l => JournalFilter.Errors.accepts(l) }
+        assert [l.message.clone() for l in errors] == ["erreur : Drive a répondu 403"]
+        assert [f.label() for f in JOURNAL_FILTERS] == ["Tout", "Erreurs", "Bluetooth", "Drive", "Transcription", "Synthèse"]
+        assert [lines.filter({ l => f.accepts(l) }).len() for f in JOURNAL_FILTERS] == [3, 1, 0, 2, 0, 0]
+    }
+}
+
+test "reading spans yesterday and today, eight hours, the limit included" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        std.sys.Fs.make_dir_all("/j")?
+        std.sys.write_text("/j/journal-2026-10-30.txt", "19:59:59 APP vieille\n20:00:00 APP gardee\n")?
+        std.sys.write_text("/j/journal-2026-10-31.txt",
+            "03:00:00 APP recente\nillisible\n03:00:01 XYZ inconnue\n99:00:00 APP heure\n")?
+        go("20261031040000")
+        let lines = Journal.lines()?
+        assert [l.message.clone() for l in lines] == ["gardee", "recente", "heure"]
+        assert lines[0].date == model.Date { year: 2026, month: 10, day: 30 }
+    }
+}
+
+test "the export has one block per day, unreadable recent lines included" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        go("20261031102940")
+        assert Journal.export_text()? == ""
+        go("20261030235959")
+        model.Log.add(.App, "a")
+        go("20261031000001")
+        model.Log.add(.App, "b")
+        assert Journal.export_text()? == "== 2026-10-30 ==\n23:59:59 APP a\n\n== 2026-10-31 ==\n00:00:01 APP b\n"
+        assert journal_copy_text(Journal.lines()?) == Journal.export_text()?
+    }
+}
+
+test "the purge drops older files and old or blank lines, keeping unreadable ones" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        std.sys.Fs.make_dir_all("/j")?
+        for day in ["23", "29", "30"] { std.sys.write_text("/j/journal-2026-10-$day.txt", "10:00:00 APP x\n")? }
+        std.sys.write_text("/j/journal-2026-10-31.txt", "01:00:00 APP vieille\n\nillisible\n09:00:00 APP recente\n")?
+        std.sys.write_text("/j/autre.txt", "x")?
+        go("20261031102940")
+        Journal.purge()
+        let left = [e.name.clone() for e in std.sys.Fs.list("/j")?]
+        assert left.len() == 2 && left.contains("autre.txt") && left.contains("journal-2026-10-31.txt")
+        assert std.sys.Fs.read_text("/j/journal-2026-10-31.txt")? == "illisible\n09:00:00 APP recente\n"
+    }
+}
+
+test "clearing removes every journal file, whatever its date, and nothing else" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        std.sys.Fs.make_dir_all("/j")?
+        std.sys.write_text("/j/journal-2001-01-01.txt", "x\n")?
+        std.sys.write_text("/j/journal-x.txt", "x\n")?
+        model.Log.add(.App, "a")
+        Journal.clear()
+        assert [e.name.clone() for e in std.sys.Fs.list("/j")?] == ["journal-x.txt"]
+        assert Journal.revision() == 2
+    }
+}
+
+test "the export is written under its dated name" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        go("20261031102940")
+        model.Log.add(.App, "dictee 0.2.0 sur Android 15")
+        let path = Journal.export("/cache/export")?
+        assert path == "/cache/export/dictee-journal-2026-10-31.txt"
+        assert std.sys.Fs.read_text(path)? == "== 2026-10-31 ==\n10:29:40 APP dictee 0.2.0 sur Android 15\n"
+    }
+}
+
+test "a request is journalised without headers, parameters or body" {
+    let url = "https://www.googleapis.com/drive/v3/files?q=secret"
+    assert http_log_line("GET", url, 200, 5, 10) == "GET /drive/v3/files 200 · 5 ms · 10 o"
+    assert http_failure_line("GET", url, "coupure") == "GET /drive/v3/files échec : coupure"
+}
+
+test "each source is read back under its own filter" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        go("20261031102940")
+        std.sys.Fs.make_dir_all("/j")?
+        std.sys.write_text("/j/journal-2026-10-31.txt",
+            "10:00:00 APP a\r\n10:00:00 BLE b\n10:00:00 FS c\n10:00:00 STT d\n10:00:00 LLM e\n10:00:00 DRIVE f\n")?
+        let lines = Journal.lines()?
+        assert [l.message.clone() for l in lines] == ["a", "b", "c", "d", "e", "f"]
+        assert [l.source.name() for l in lines] == ["APP", "BLE", "FS", "STT", "LLM", "DRIVE"]
+        assert [lines.filter({ l => f.accepts(l) }).len() for f in JOURNAL_FILTERS] == [6, 0, 1, 1, 1, 1]
+    }
+}
+
+test "a line of the last valid time of day is old like any other" {
+    provide { std.sys.MemFs, model.Now.Memory, model.Bell.Memory, Journal.Live("/j") } {
+        go("20261031120000")
+        std.sys.Fs.make_dir_all("/j")?
+        std.sys.write_text("/j/journal-2026-10-30.txt",
+            "23:00:00 APP a\n10:59:00 APP b\n10:00:59 APP c\n24:00:00 APP d\n10:60:00 APP e\n10:00:60 APP f\n")?
+        assert [l.message.clone() for l in Journal.lines()?] == ["d", "e", "f"]
+    }
+}

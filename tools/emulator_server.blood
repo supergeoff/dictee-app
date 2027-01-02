@@ -1,0 +1,155 @@
+/// The fake transcription and synthesis servers, HTTPS on the loopback, reached through `adb reverse`.
+namespace tools
+
+priv const PORT: u16 = 8443
+priv const VTT: str = "WEBVTT\n\n00:00:00.000 --> 00:00:04.000\n<v A>Bonjour, ceci est un essai inventé.\n\n00:00:04.000 --> 00:00:09.000\n<v B>Nous validons le parcours.\n"
+priv const SUMMARY: str = "## Résumé\n\nEssai inventé.\n\n## Décisions\n\n- Valider le parcours.\n\n## Actions\n\n- Aucune.\n"
+
+/// The status and the body answered to a request line. `mode` chooses an error; `polls` counts the follow-ups.
+pub fn answered(method: str, path: str, mode: str, polls: u64) -> (u16, str) {
+    if mode == "500" { return (500, "{}") }
+    if mode == "401" { return (401, "{}") }
+    if path == "/v1/models" { return (200, "{\"data\":[]}") }
+    if path == "/v1/audio/transcriptions" && method == "POST" {
+        return (200, "{\"id\":\"essai1\",\"status\":\"queued\",\"progress\":0}")
+    }
+    if path.starts_with("/v1/audio/transcriptions/essai1/cancel") {
+        return (200, "{\"id\":\"essai1\",\"status\":\"cancelled\"}")
+    }
+    if path.starts_with("/v1/audio/transcriptions/essai1") {
+        if mode == "slow" || polls < 2 { return (200, "{\"id\":\"essai1\",\"status\":\"in_progress\",\"progress\":0.5}") }
+        if mode == "failed" { return (200, "{\"id\":\"essai1\",\"status\":\"failed\"}") }
+        return (200, "{\"id\":\"essai1\",\"status\":\"completed\",\"progress\":1,\"output\":\"${escaped(VTT)}\"}")
+    }
+    if path == "/v1/chat/completions" {
+        return (200, "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"${escaped(SUMMARY)}\"}}]}")
+    }
+    (404, "{}")
+}
+
+priv fn escaped(text: str) -> str { text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").clone() }
+
+priv fn ends_with_at(raw: [u8], tail: str) -> bool {
+    if raw.len() < tail.len() { return false }
+    for i in 0..tail.len() {
+        if raw[raw.len() - tail.len() + i] != tail.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether the whole request has arrived: its head, then its chunks or its announced length.
+pub fn complete(raw: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(raw)
+    let at = text.find("\r\n\r\n") ?? text.len()
+    if at == text.len() { return false }
+    let head = std.text.ascii_lower_str(text[0..at].clone())
+    if head.contains("transfer-encoding: chunked") { return ends_with_at(raw, "\r\n0\r\n\r\n") }
+    let length: u64 = 0
+    for line in head.split("\r\n") {
+        if line.starts_with("content-length: ") {
+            let n: Option<u64> = try std.num.parse_u64(line[16..line.len()].clone())
+            length = n ?? 0
+        }
+    }
+    raw.len() >= at + 4 + length
+}
+
+priv fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(2)) }
+
+priv fn identity(dir: str) -> tls.Server needs { tls.Tls, std.sys.Fs }
+    fails { tls.Error, tls.ServerConfigError, std.sys.IoError } {
+    let chain = std.sys.Fs.read("$dir/leaf.der")?
+    let pem = std.sys.Fs.read("$dir/leaf.key")?
+    let key = tls.ServerKey.from_pem(pem.view_of())?
+    tls.Tls.open_server(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [move chain], key, names: ["localhost"] }],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+    })?
+}
+
+/// One connection, one request, one answer. Returns the method and the path, empty when nothing came.
+priv fn one(move fd: std.os.Fd, dir: str, polls: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let built: Option<tls.Server> = try { identity(dir)? }
+    let .Some(server) = move built else {
+        std.sys.Net.close_quiet(move fd)
+        return ""
+    }
+    let started = try tls.io.Handshake.server_manual(server, move fd, [9; 32])
+    tls.Tls.close_server(move server)
+    let .Ok(hs) = move started else { return "" }
+    let waits: u64 = 0
+    let opened = loop (h: tls.io.Handshake = move hs) {
+        match move try { h.advance()? } {
+            .Err(_) => return ""
+            .Ok(.Open { stream }) => break move stream
+            .Ok(.Waiting { hs: again }) => {
+                waits += 1
+                if waits > 5000 {
+                    again.close()
+                    return ""
+                }
+                pause()
+                continue(move again)
+            }
+        }
+    }
+    let raw = std.bytes.Bytes.new()
+    let stream = move opened
+    waits = 0
+    while !complete(raw.view_of()) && waits < 5000 {
+        let (next, flow) = stream.read(mut raw)
+        stream = move next
+        if flow is .Blocked {
+            waits += 1
+            pause()
+        } else if !(flow is .Moved { .. }) { break }
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let line = text[0..(text.find("\r\n") ?? text.len())].clone()
+    let parts = line.split(" ")
+    let mode: Option<str> = try std.sys.Fs.read_text("$dir/mode")
+    let (status, body) = if parts.len() < 2 { (400u16, "{}") } else { answered(parts[0], parts[1], (mode ?? "").trim(), polls) }
+    let reply = std.bytes.of_str("HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    let at: u64 = 0
+    waits = 0
+    while (at < reply.len() || stream.wants_write()) && waits < 5000 {
+        if at < reply.len() {
+            let (next, flow) = stream.write(reply.view_of()[at..reply.len()])
+            stream = move next
+            if flow is .Moved { n } { at += n } else if flow is .Blocked {
+                waits += 1
+                pause()
+            } else { break }
+        } else {
+            let _ = stream.flush()
+            waits += 1
+            pause()
+        }
+    }
+    stream.close()
+    if parts.len() < 2 { return "" }
+    "${parts[0]} ${parts[1]}"
+}
+
+/// Serves until the file `stop` appears in `dir`.
+pub fn serve(dir: str) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, tls.Tls } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let polls: u64 = 0
+        loop {
+            if exists("$dir/stop") { break }
+            let fd = std.sys.Net.accept(listener)?
+            let line = one(move fd, dir, polls)
+            if line.is_empty() { continue }
+            if line.starts_with("GET /v1/audio/transcriptions/") { polls += 1 }
+            if line.starts_with("POST /v1/audio/transcriptions ") { polls = 0 }
+        }
+        0
+    } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("Le faux serveur ne démarre pas.")
+        1
+    } }
+}

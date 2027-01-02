@@ -1,0 +1,145 @@
+/// What the threads of Android and that of the engine share. The class `App` keeps its handle.
+namespace app
+
+pub enum Event {
+    Activity { activity: u64, step: Step }
+    Service { event: ServiceEvent }
+    /// The periodic job of one recording starts: `job` and `params` are kept until the job is finished.
+    Job { job: droid.Obj, params: droid.Obj, number: i32, local_id: str }
+    JobStopped { number: i32 }
+    /// A run of the periodic job ended on its task.
+    JobDone { run: u64, retry: bool }
+    /// What another activity answered to `startActivityForResult`; `data` is kept and may be null.
+    Answer { activity: u64, request: i32, result: i32, data: droid.Obj }
+    Permissions { activity: u64, request: i32, granted: bool }
+    /// From the view of an activity.
+    Act { msg: screens.Msg }
+    /// The place of the synthesis moved in a view, or left it.
+    Document { frame: Option<screens.DocumentFrame> }
+    /// A finger held a control long enough: it must feel it.
+    LongPressed
+    /// From a small object made by the app, known by its `id`.
+    Heard { id: i64, what: droid.Heard }
+    /// Something shown may have changed.
+    Changed
+    /// The loading of the state ended; its result waits in the engine.
+    Loaded
+    SaveFailed { reason: str }
+    /// What a task asks of the main thread, through the engine.
+    Chore { work: app.Chore }
+    /// The journal could not be read, or its file written.
+    ShareFailed { reason: str }
+    /// What the queue tells.
+    Notice { notice: model.ProcessingResultNotice }
+    /// A job asked from a task: the network that a write of the ordered queue leaves, or what the queue wants.
+    Then { job: app.Job }
+    AudioOpened { id: i64, source: Result<droid.Obj, str> }
+}
+
+/// What happens to an activity.
+@derive(Copy)
+pub enum Step { Created { dark: bool }, Start, Stop, Look { dark: bool }, Gone }
+
+@derive(Copy)
+pub enum ServiceEvent {
+    Started { start_id: i32 }
+    Destroyed
+    /// Android 15 gives no more time.
+    TimedOut
+}
+
+@derive(Copy)
+struct Window { number: u64, activity: droid.Obj, view: droid.Obj }
+
+/// The TextView of the synthesis, and what it shows.
+struct Lying { window: u64, view: droid.Obj, shown: model.MarkedText = model.MarkedText {} }
+
+/// What only the main thread may do, in the order of the engine.
+pub enum Chore {
+    /// The views show the screen again.
+    Draw
+    /// The system bars follow the theme of the app.
+    Bars { dark: bool }
+    Toast { message: str }
+    ShortToast { message: str }
+    StopService { start_id: i32 }
+    FinishJob { job: droid.Obj, params: droid.Obj, retry: bool }
+    /// The progress in the notification of the service.
+    ServiceText { text: str }
+    Ask { request: app.Request }
+    Consent { pending: droid.Obj }
+    Picker { pending: droid.Obj }
+    CopyText { text: str }
+    ShareText { date: str, body: str }
+    /// Lay the TextView of the synthesis where [Shared.document] says.
+    Document
+    LongPressed
+}
+
+pub struct Shared {
+    ctx: droid.Context
+    sink: std.sync.Sink<Event>
+    /// Taken by the engine when it starts.
+    inbox: Option<std.sync.Channel<Event>>
+    model: screens.Model
+    /// A `Changed` already waits.
+    rung: bool = false
+    /// Numbers the activities.
+    count: u64 = 0
+    windows: Vec<Window> = []
+    /// The running instance of the service, with its wake lock.
+    service: Option<(droid.Obj, droid.Obj)> = .None
+    /// The text of its notification, and its last start: both changed on the main thread only.
+    notice_text: str = ""
+    last_start: i32 = 0
+    /// It was told to stop, and no start came since: nothing more is notified.
+    stopping: bool = false
+    chores: Vec<Chore> = []
+    /// Where the screen wants the text of the synthesis, and the TextView that shows it.
+    document: Option<screens.DocumentFrame> = .None
+    lying: Option<Lying> = .None
+}
+
+/// Made once, when the process starts.
+pub fn open(ctx: droid.Context) -> u64 {
+    let inbox: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    let sink = inbox.sink()
+    let made = std.hot.try_box_new_shared<Shared>(Shared { ctx, sink: move sink, inbox: .Some(move inbox), model: initial_model(.None, false, "") })
+    let handle: u64 = match move made {
+        .Ok(handle) => handle
+        .Err(back) => {
+            shut(move back)
+            0
+        }
+    }
+    assert handle != 0
+    handle
+}
+
+/// Short and without any call to Java: another thread may be turning here until it can enter.
+pub fn with<R: ?Discard>(handle: u64, f: |mut Shared| -> R from { f }) -> R {
+    loop {
+        if std.hot.try_with_box_mut<Shared, R>(handle, f) is .Some(r) { return r }
+    }
+}
+
+pub fn context(handle: u64) -> droid.Context { with(handle, { mut s => s.ctx }) }
+
+pub fn post(handle: u64, move event: Event) {
+    let sink = with(handle, { mut s => s.sink.share() })
+    let _ = sink.send(move event)
+    sink.release()
+}
+
+priv fn shut(move s: Shared) {
+    let Shared { sink, inbox, .. } = move s
+    sink.release()
+    match move inbox {
+        .Some(open) => open.release()
+        .None => ()
+    }
+}
+
+/// What the views draw.
+pub fn shown(handle: u64) -> screens.Model { with(handle) { mut s => s.model.clone() } }
+

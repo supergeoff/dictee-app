@@ -1,0 +1,254 @@
+namespace app
+
+test "a search closes the link, keeps reading off until it ends, then reads the list" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        run_core_job(core, start_search(core))
+        run_core_job(core, .ConnectBox)
+        assert BoxFake.box_calls() == ["close"]
+        if cancel_search(core) is .Some(job) { run_core_job(core, job) }
+        assert BoxFake.box_calls() == ["close", "list"]
+        // The sheet is closed before the job of its search runs.
+        let late = start_search(core)
+        let again = cancel_search(core)
+        run_core_job(core, late)
+        if again is .Some(job) { run_core_job(core, job) }
+        assert !core.live.with({ mut v => v.searching })
+        assert BoxFake.box_calls() == ["close", "list", "list"]
+        core.release()
+    }
+}
+
+test "associating takes the refresh slot, resets the box, closes the link and reads its list" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        BoxFake.entries([ck_entry(CK_B)])
+        let job = associate(core, "Recorder", "11:22:33:44:55:66")
+        assert ck_live(core).refreshing
+        run_core_job(core, .Refresh)
+        assert BoxFake.box_calls().is_empty()
+        run_core_job(core, job)
+        let local = core.repo.get()
+        assert local.device_address == .Some("11:22:33:44:55:66") && local.box_list == [ck_entry(CK_B)]
+        assert BoxFake.box_calls() == ["close", "list"]
+        assert model.LogFake.lines().contains("APP Boîtier associé : Recorder (11:22:33:44:55:66)")
+        assert !ck_live(core).refreshing
+        core.release()
+    }
+}
+
+test "one setting at a time, and none without a fresh reading of the link" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        let setting = model.BoxSetting.Backlight { enabled: true }
+        let job = set_box_setting(core, setting)
+        assert ck_live(core).setting_box
+        assert set_box_setting(core, setting).is_none()
+        if job is .Some(j) { run_core_job(core, j) }
+        assert BoxFake.box_calls().is_empty() && !ck_live(core).setting_box
+        assert ck_live(core).message.is_none()
+        core.release()
+    }
+}
+
+test "a written setting says what the box answered and read back" {
+    let status = model.BoxStatus {
+        battery_percent: 80, total_mb: 100, free_mb: 50, noise: 1, segment_duration: 1, backlight: 1
+    }
+    let dark = status
+    dark.backlight = 0
+    let cases: Vec<(Result<model.BoxSettingResult, model.Failed>, Option<str>)> = [
+        (.Ok(model.BoxSettingResult { accepted: true, status }), .Some("Réglage appliqué et vérifié par relecture.")),
+        (.Ok(model.BoxSettingResult { accepted: false, status }), .Some("Le boîtier a refusé ce réglage.")),
+        (.Ok(model.BoxSettingResult { accepted: true, status: dark }), .Some("La valeur relue diffère du réglage demandé.")),
+        (.Err(model.Failed { why: .Cancelled, message: "" }), .None),
+        (.Err(model.Failed { why: .Session, message: "coupé" }), .Some(box.SETTING_UNVERIFIED.clone())),
+    ]
+    for (answer, said) in cases {
+        provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+            model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+            let core = ck_core(ck_state())
+            BoxFake.link(.Connected)
+            BoxFake.answer_write(answer.clone())
+            try {
+                let generation = core.publisher.open()
+                let _ = core.publisher.publish(generation, box.BoxReading { address: CK_BOX.clone(), status }, { _ => true })?
+            } catch { model.Failed { .. } => { assert false } }
+            if set_box_setting(core, .Backlight { enabled: true }) is .Some(j) { run_core_job(core, j) }
+            assert BoxFake.box_calls() == ["write"]
+            let live = ck_live(core)
+            assert live.message == said && !live.setting_box
+            assert live.message_publication.is_some() == answer.is_ok()
+            core.release()
+        }
+    }
+}
+
+test "a reading is kept only for the associated box, and a failed save goes up" {
+    provide { state.Disk.Memory, model.Bell.Memory } {
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        let _ = core.repo.update({ mut s => s.device_address = .Some(CK_BOX.clone()) })
+        let status = model.BoxStatus {
+            battery_percent: 80, total_mb: 100, free_mb: 50, noise: 1, segment_duration: 1, backlight: 1
+        }
+        try {
+            assert save_box_reading(core.repo, box.BoxReading { address: CK_BOX.clone(), status })?
+            assert !save_box_reading(core.repo, box.BoxReading { address: "other", status })?
+        } catch { model.Failed { .. } => { assert false } }
+        state.DiskFake.fail_with(.Some(model.Failed { why: .Other, message: "plein" }))
+        let failed = try save_box_reading(core.repo, box.BoxReading { address: CK_BOX.clone(), status })
+        assert failed is .Err(_)
+        core.release()
+    }
+}
+
+test "a new folder is kept, the old right given back, and refused during a work" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        assert on_phone_folder_picked(core, .None).is_none()
+        assert ck_live(core).message == .Some("Aucun dossier choisi")
+        core.live.update({ mut v => v.works = 1 })
+        choose_phone_folder(core)
+        assert PhoneFake.asked().is_empty()
+        assert on_phone_folder_picked(core, .Some("other")).is_none()
+        assert ck_live(core).message == .Some("Attends la fin du transfert pour changer de dossier.")
+        core.live.update({ mut v => v.works = 0 })
+        choose_phone_folder(core)
+        assert PhoneFake.asked() == [.PickPhoneFolder]
+        if on_phone_folder_picked(core, .Some("other")) is .Some(j) { run_core_job(core, j) }
+        assert core.repo.get().phone_tree_uri == .Some("other")
+        assert PhoneFake.released() == ["folder"]
+        assert model.LogFake.lines().any({ l => l.starts_with("APP Dossier du téléphone changé : ") })
+        PhoneFake.refuse_keep()
+        if on_phone_folder_picked(core, .Some("third")) is .Some(j) { run_core_job(core, j) }
+        assert core.repo.get().phone_tree_uri == .Some("other")
+        assert ck_live(core).message == .Some(PHONE_FOLDER_LOST.clone())
+        core.release()
+    }
+}
+
+test "a folder that does not answer keeps the last files, without hashes" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        model.FolderFake.put("folder", "Call-$CK_A.mp3", ck_mp3())
+        model.FolderFake.put("folder", "Call-$CK_A.vtt", [1, 2])
+        let first = read_folder("folder", app.PhoneSnapshot {})
+        assert first.ok && first.files.len() == 2 && first.document_hashes.len() == 1
+        model.FolderFake.fail_next("open", model.Failed { why: .Phone, message: "illisible" })
+        assert read_folder("folder", first).document_hashes.is_empty()
+        assert model.LogFake.lines().contains("FS erreur : Lecture du document : illisible")
+        PhoneFake.lose_access()
+        let lost = read_folder("folder", first)
+        assert !lost.ok && lost.files.len() == 2 && lost.document_hashes.is_empty()
+    }
+}
+
+test "Drive is listed only when granted, and the account is read once" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let local = ck_state()
+        local.drive_enabled = true
+        local.chosen_folder_id = .Some("root")
+        let core = ck_core(local)
+        CloudFake.drive_files([model.DriveFile { id: "1", name: "a", size: 2 }])
+        try { read_drive(core)? } catch { model.Failed { .. } => { assert false } }
+        assert core.live.with({ mut v => v.drive.clone() }) is .Some(listing) && listing.entries.len() == 1
+        assert core.repo.get().drive_account == .Some("someone@example.invalid")
+        core.release()
+    }
+}
+
+test "a retry reloads and then refreshes, in the foreground only" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        core.gate.on_background()
+        run_core_job(core, .RefreshAfterRetry)
+        assert BoxFake.box_calls().is_empty()
+        core.gate.on_foreground()
+        run_core_job(core, .RefreshAfterRetry)
+        assert BoxFake.box_calls() == ["list"]
+        core.release()
+    }
+}
+
+test "a failed load blocks a gesture, and an unhandled failure of a deletion is told" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        state.DiskFake.fail_with(.Some(model.Failed { why: .Other, message: "accès refusé" }))
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        request_deletion(core, .Everywhere, [CK_A])
+        assert ck_live(core).deletion_request.is_none()
+        run_core_job(core, .Recover { names: .None, process_after: false })
+        assert BoxFake.box_calls().is_empty()
+        let plan = model.UnifiedDeletionPlan {
+            mode: .FreeSpace, targets: [], blocked_names: [], mp3_lost_names: [], drive_skipped: false,
+            drive_unreadable: false, phone_unreadable: false, box_address: .None, folder_uri: .None, labels: Map.new()
+        }
+        run_core_job(core, .ConfirmDeletion { plan })
+        assert ck_live(core).notice == .Some("Suppression incomplète : accès refusé (voir le journal)")
+        assert model.LogFake.lines().contains("APP erreur : suppression : accès refusé")
+        core.release()
+    }
+}
+
+test "synthesis counts as configured only with every setting, and the box only when connected" {
+    provide { model.Now.Memory } {
+        let ready = model.SynthesisSettings {
+            base_url: "https://example.invalid/v1", model: "m", prompt: "p", credential_ref: .Some("k")
+        }
+        assert synthesis_configured(ready)
+        assert !synthesis_configured(model.SynthesisSettings { base_url: "/v1", ..ready.clone() })
+        assert !synthesis_configured(model.SynthesisSettings { prompt: " ", ..ready.clone() })
+        assert !synthesis_configured(model.SynthesisSettings { credential_ref: .None, ..ready })
+    }
+}
+
+test "a protection that cannot be saved forbids any file and any transfer" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = ck_core(ck_state())
+        state.DiskFake.fail_with(.Some(model.Failed { why: .Other, message: "plein" }))
+        run_core_job(core, .Recover { names: .Some([CK_A]), process_after: true })
+        assert box.LinkFake.written().is_empty()
+        assert model.FolderFake.content("folder", "Call-$CK_A.mp3").is_none()
+        assert ck_live(core).message is .Some(text) && text.starts_with("Impossible de sécuriser la récupération : ")
+        assert BoxFake.box_calls() == ["hold", "done"]
+        assert !ck_live(core).recovering
+        core.release()
+    }
+}
+
+test "a message after that of a setting keeps its own text, and an unknown flag is journalised once" {
+    provide { model.Bell.Memory, model.Now.Memory } {
+        let cell = app.LiveCell.new()
+        let status = model.BoxStatus {
+            battery_percent: 80, total_mb: 100, free_mb: 50, noise: 1, segment_duration: 1, backlight: 1
+        }
+        let about = box.Publication { id: 1, reading: box.BoxReading { address: CK_BOX.clone(), status } }
+        cell.update({ mut v => v.live.message_publication = .Some(about.clone()) })
+        cell.say("Impossible d'enregistrer l'état local : plein")
+        let live = cell.with({ mut v => v.live.clone() })
+        // The link of the setting is closed since.
+        let built = build_model(app.Sources { local: ck_state(), live, link: .Offline })
+        assert built.model.message == .Some("Impossible d'enregistrer l'état local : plein")
+        cell.update({ mut v => v.live.message_publication = .Some(about.clone()) })
+        cell.consume_message()
+        assert cell.with({ mut v => v.live.message_publication.is_none() })
+        assert cell.first_flag(CK_A) && !cell.first_flag(CK_A)
+        cell.release()
+    }
+}
+
+test "the cause of a folder that fails is written once" {
+    provide { std.tasks.PoolTasks, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory, Phone.Memory } {
+        let line = "$PHONE_FOLDER_LOST (cause : SecurityException : refus)"
+        model.FolderFake.fail_next("list", model.Failed { why: .Phone, message: PHONE_FOLDER_LOST.clone(), detail: line.clone() })
+        let _ = read_folder("folder", app.PhoneSnapshot {})
+        assert model.LogFake.lines() == ["FS erreur : $line"]
+    }
+}

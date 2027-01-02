@@ -1,0 +1,211 @@
+/// The layout of the list page: header or selection bar, progress, filters, lines, notice and action bar.
+namespace screens
+
+priv const FILTERS: [model.LocationFilter; 4] = [.All, .Box, .Phone, .Drive]
+
+priv fn matches(filter: model.LocationFilter, r: screens.ListEntry) -> bool {
+    match filter {
+        .All => true,
+        .Box => r.on_box,
+        .Phone => r.on_phone,
+        .Drive => r.on_drive,
+    }
+}
+
+priv fn count(s: screens.Shown, filter: model.LocationFilter) -> u64 {
+    let n = 0u64
+    for r in s.model.rows { if matches(filter, r) { n += 1u64 } }
+    n
+}
+
+priv fn selection_bar(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, names: Vec<str>) {
+    v.row("selection", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, top: 12.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+        icon_button(mut v, k, "close", .Close, "Quitter la sélection", .List { msg: .Close })
+        let n = s.list.checked.len()
+        label(mut v, k, "count", if n > 1u64 { "$n sélectionnés" } else { "$n sélectionné" }, TITLE_ITEM, k.t.text)
+        spacer(mut v, "space")
+        button(mut v, k, "all", screens.Button { label: "Tout", kind: .Secondary, shape: .Compact }, .List { msg: .CheckAll { names: names.clone() } })
+    }
+}
+
+/// The four pills, on as many lines as they need.
+priv fn location_filters(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let font = k.font(LABEL)
+    let widths = [v.measure_text(f.label(), font) + v.measure_text("${count(s, f)}", font) + 34.0 for f in FILTERS]
+    wrapped(mut v, "filters", ui.Box { pad: page_pad(0.0, 14.0) }, widths.view_of(),
+        page_width(s, v.width()) - 32.0) { mut v, i =>
+        let filter = FILTERS[i]
+        filter_pill(mut v, k, "filter$i", filter.label(), .Some(count(s, filter)), filter == s.list.filter, true, .List { msg: .Filter { filter } })
+    }
+}
+
+priv fn empty_text(m: screens.Model) -> str {
+    if m.link == .Connecting || m.refreshing { "Lecture du boîtier…" }
+    else if m.link == .Connected { "Aucun enregistrement sur le boîtier." }
+    else { "Boîtier hors de portée. Touche la pastille pour relancer." }
+}
+
+priv fn empty_list(mut v: ui.View<screens.Act>, k: screens.Kit, content: str) {
+    v.scroll("empty", ui.Box { h: .Fill, pad: ui.Insets { left: 32.0, right: 32.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        in_the_middle(mut v) { mut v => para(mut v, k, "text", content, BODY, k.t.text_secondary, true) }
+    }
+}
+
+priv fn list_line(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, r: screens.ListEntry, visit: u64) {
+    let selecting = !s.list.checked.is_empty()
+    let checked = s.list.checked.contains(r.name)
+    let id = control_id("recording", r.name)
+    let tap: screens.Act = if selecting { .List { msg: .Toggle { name: r.name.clone() } } }
+        else { .Open { from: visit, page: .Detail, name: r.name.clone() } }
+    // In a selection a long press does nothing, and does not toggle either.
+    let long: screens.Act = if selecting { .Nothing } else { .List { msg: .Start { name: r.name.clone() } } }
+    let swipe: Option<screens.Swipe> = if selecting { .None } else {
+        .Some(screens.Swipe {
+            right: .Ask { msg: .RequestDeletion { mode: .Everywhere, names: [r.name.clone()] } },
+            left: .Ask { msg: .ProcessOne { name: r.name.clone() } },
+        })
+    }
+    swipe_row(mut v, k, "swipe", r.title, id, s.gesture.offset(id, s.now_ns), tap, .Some(long), swipe, if selecting { .Some(checked) } else { .None }) { mut v =>
+        recording_row(mut v, k, "face", screens.RecordingRow {
+            title: r.title.clone(), detail: r.detail.clone(), badge: r.badge.clone(), steps: r.steps.clone(),
+            call: r.call, selecting, checked, room: badge_room(s, v.vw), more: badge_more(s, r.badge),
+        })
+    }
+}
+
+fn list_shown_lines(s: screens.Shown) -> Vec<screens.ListEntry> { [r.clone() for r in s.model.rows if matches(s.list.filter, r)] }
+
+/// The width of the texts of a line, in a window `width` dp wide.
+priv fn badge_room(s: screens.Shown, width: f32) -> f32 {
+    let mark: f32 = if s.list.checked.is_empty() { ICON_TILE } else { 22.0 }
+    page_width(s, width) - 32.0 - 28.0 - mark - 12.0
+}
+
+/// What the lines of the titles of the days and of the badges depend on.
+@derive(Eq)
+pub struct ListKey {
+    pub width: f32
+    pub badge: f32
+    pub curve: Vec<u8>
+}
+
+/// The titles of the days and the badges that take several lines, with what these add to their height, and the details.
+pub struct ListTexts {
+    pub key: screens.ListKey
+    pub known: Map<str, bool> = Map.new()
+    pub titles: Map<str, f32> = Map.new()
+    pub badges: Map<str, f32> = Map.new()
+}
+
+/// Measures the titles and the badges that are new since the last frame. Returns whether the height of a line changed.
+fn list_texts_laid(mut s: screens.Shown, mut v: ui.View<screens.Act>, width: f32) -> bool {
+    let k = screens.kit(s)
+    let key = screens.ListKey { width, badge: badge_room(s, width), curve: s.around.curve.clone() }
+    let texts = std.mem.replace(mut s.list.texts, .None) ?? screens.ListTexts { key: key.clone() }
+    let changed = false
+    if texts.key != key {
+        changed = !texts.titles.is_empty() || !texts.badges.is_empty()
+        texts = screens.ListTexts { key: move key }
+    }
+    for r in s.model.rows {
+        if !texts.known.contains(r.day) {
+            let more = text_tall(mut v, k, upper_fr(r.day), OVERLINE, page_width(s, width) - 40.0) - k.line_box(OVERLINE)
+            if more > 0.0 { let _ = texts.titles.insert(r.day.clone(), more) }
+            let _ = texts.known.insert(r.day.clone(), true)
+            changed = changed || more > 0.0
+        }
+        if !texts.known.contains(r.badge) {
+            let more = text_tall(mut v, k, r.badge, CAPTION_STRONG, texts.key.badge) - k.line_box(CAPTION_STRONG)
+            if more > 0.0 { let _ = texts.badges.insert(r.badge.clone(), more) }
+            let _ = texts.known.insert(r.badge.clone(), true)
+            changed = changed || more > 0.0
+        }
+    }
+    s.list.texts = .Some(move texts)
+    changed
+}
+
+/// What the lines of this badge after the first add to its height.
+priv fn badge_more(s: screens.Shown, badge: str) -> f32 {
+    let .Some(texts) = s.list.texts else { return 0.0 }
+    texts.badges.get(badge) ?? 0.0
+}
+
+/// The height of the title of a day.
+priv fn title_tall(s: screens.Shown, k: screens.Kit, day: str) -> f32 {
+    let .Some(texts) = s.list.texts else { return k.line_box(OVERLINE) }
+    k.line_box(OVERLINE) + (texts.titles.get(day) ?? 0.0)
+}
+
+/// The height of the card of the day of `lines`, with its title.
+priv fn day_height(s: screens.Shown, k: screens.Kit, lines: [screens.ListEntry]) -> f32 {
+    let line = 24.0 + k.line_box(ROW_TITLE) + k.line_box(CAPTION) + k.line_box(CAPTION_STRONG)
+    let n = lines.len().to_f32()
+    let tall = title_tall(s, k, lines[0u64].day) + 8.0 + n * line + (n - 1.0)
+    let .Some(texts) = s.list.texts else { return tall }
+    if texts.badges.is_empty() { return tall }
+    for r in lines { tall += (texts.badges.get(r.badge) ?? 0.0) }
+    tall
+}
+
+/// The lines of the filter, one card per day; consecutive lines of a date share a card.
+priv fn days(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, shown: Vec<screens.ListEntry>, visit: u64) {
+    v.scroll("list", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: 16.0, top: 2.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+        let from = 0u64
+        let y: f32 = 2.0
+        // The days out of sight leave their height, as a lazy list does.
+        let skipped: f32 = 0.0
+        let gaps = 0u64
+        while from < shown.len() {
+            let to = from + 1u64
+            while to < shown.len() && shown[to].date == shown[from].date { to += 1u64 }
+            let tall = day_height(s, k, shown.view_of()[from..to])
+            let near = y + tall >= s.list.top - s.list.height && y <= s.list.top + 2.0 * s.list.height
+            y += tall + 14.0
+            if !near {
+                skipped += tall + 14.0
+                from = to
+                continue
+            }
+            if skipped > 0.0 {
+                v.rect("gap$gaps", ui.Box { h: .Fixed { pt: skipped - 14.0 } })
+                gaps += 1u64
+                skipped = 0.0
+            }
+            v.col("day ${shown[from].date.to_days()}", ui.Box { gap: 8.0 }) { mut v =>
+                section_title(mut v, k, "title", shown[from].day, title_tall(s, k, shown[from].day))
+                card(mut v, k, "card") { mut v =>
+                    for i in from..to {
+                        v.col("line ${shown[i].name}", ui.Box {}) { mut v =>
+                            if i > from { divider(mut v, k, "divider") }
+                            list_line(s, mut v, k, shown[i], visit)
+                        }
+                    }
+                }
+            }
+            from = to
+        }
+        if skipped > 0.0 { v.rect("gap$gaps", ui.Box { h: .Fixed { pt: skipped - 14.0 } }) }
+    }
+}
+
+pub fn recordings_page(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, at: screens.Entry) {
+    let m = s.model
+    let shown = list_shown_lines(s)
+    if s.list.checked.is_empty() {
+        header(mut v, k, m.link, .Some(m.local.device_name.clone() ?? "MECHEN"), .Ask { msg: .Connect },
+            .Open { from: at.visit, page: .Settings, name: "" })
+    } else {
+        selection_bar(s, mut v, k, [r.name.clone() for r in shown])
+    }
+    progress_bars(mut v, k, page_width(s, v.vw), m.recovery, m.send, m.transcription, .None)
+    location_filters(s, mut v, k)
+    v.stack("body", ui.Box { h: .Fill }) { mut v =>
+        if m.rows.is_empty() { empty_list(mut v, k, empty_text(m)) }
+        else if shown.is_empty() { empty_list(mut v, k, "Aucun enregistrement pour ce filtre.") }
+        else { days(s, mut v, k, shown, at.visit) }
+        pull_disc(mut v, k, "refresh", s.list.pull.at(m.refreshing), m.refreshing)
+    }
+    if m.notice is .Some(n) { snackbar(mut v, k, n) }
+    action_bar(s, mut v, k)
+}

@@ -1,0 +1,215 @@
+/// The Drive v3 REST calls, with the `drive.file` scope.
+namespace drive
+
+pub const DEFAULT_FOLDER: str = "Dictée"
+pub const RENEW_MESSAGE: str = "Accès Google à renouveler"
+pub const FOLDER_MIME: str = "application/vnd.google-apps.folder"
+
+priv const API: str = "https://www.googleapis.com/drive/v3"
+priv const UPLOAD: str = "https://www.googleapis.com/upload/drive/v3"
+
+@derive(std.Json, Eq)
+pub struct DriveFolder {
+    pub id: str
+    pub name: str
+}
+
+priv fn drive_failure(code: i32, message: str) -> model.Failed {
+    model.Failed { why: .Drive { code }, message: message.clone() }
+}
+
+/// `URLEncoder.encode`.
+priv fn enc(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Form)
+    out
+}
+
+/// A value of the `q` parameter.
+priv fn escape(s: str) -> str { s.replace("\\", "\\\\").replace("'", "\\'") }
+
+/// One request with the current token. After a 401 the token is cleared and the request is done
+/// again once, with the same body.
+priv fn exchange(
+    method: str,
+    url: str,
+    headers: Vec<net.Header>,
+    content_type: Option<str>,
+    body: net.Source,
+    sent: i64 -> (),
+) -> net.Response needs { net.Http, Tokens } fails { model.Failed } {
+    let token = Tokens.token()?
+    let first = attempt(method, url, headers, content_type, token, body, sent)?
+    if first.code != 401 { return move first }
+    Tokens.clear(token)?
+    let next = Tokens.token()?
+    let second = attempt(method, url, headers, content_type, next, body, sent)?
+    if second.code == 401 { fail drive_failure(401, RENEW_MESSAGE) }
+    move second
+}
+
+priv fn attempt(
+    method: str,
+    url: str,
+    headers: Vec<net.Header>,
+    content_type: Option<str>,
+    token: str,
+    body: net.Source,
+    sent: i64 -> (),
+) -> net.Response needs { net.Http } fails { model.Failed } {
+    let all = headers.clone()
+    all.push(net.Header { name: "Authorization", value: "Bearer $token" })
+    if content_type is .Some(kind) { all.push(net.Header { name: "Content-Type", value: kind.clone() }) }
+    let request = net.Request { method: method.clone(), url: url.clone(), headers: all, follow_redirects: true }
+    try { net.Http.send(request, body, sent)? } catch {
+        net.Trouble.Cancelled => fail model.Failed { why: .Cancelled, message: "Envoi annulé" }
+        net.Trouble.NotSent { detail } => fail model.Failed { why: .Network, message: detail.clone() }
+        net.Trouble.NoResponse { detail } => fail model.Failed { why: .Network, message: detail.clone() }
+    }
+}
+
+priv fn get(url: str) -> net.Response needs { net.Http, Tokens } fails { model.Failed } {
+    exchange("GET", url, [], .None, .None, { _ => () })?
+}
+
+/// What Drive says of a file; each request asks for the fields that it reads.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Remote {
+    id: str = ""
+    name: Option<str>
+    size: Option<str>
+    mime_type: str = ""
+    trashed: bool = false
+    capabilities: Capabilities = Capabilities {}
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct Capabilities { can_add_children: bool = false }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Page { files: Vec<Remote> = [], next_page_token: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct About { user: AboutUser = AboutUser {} }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AboutUser { email_address: Option<str> = .None }
+
+@derive(std.Json)
+priv struct Refusal { error: RefusalText }
+
+@derive(std.Json)
+priv struct RefusalText { message: str }
+
+/// What is sent of a file.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Meta {
+    name: str
+    mime_type: str
+    @std.Json(omit_empty)
+    parents: Vec<str> = []
+}
+
+@derive(std.Json, Copy)
+priv struct Trashed { trashed: bool }
+
+/// A request with a JSON body.
+priv fn send_json<T: std.Json>(method: str, url: str, headers: Vec<net.Header>, json: T) -> net.Response
+needs { net.Http, Tokens } fails { model.Failed } {
+    let body = net.Source.Bytes { bytes: std.bytes.of_str(std.json.encode(json)) }
+    exchange(method, url, headers, .Some("application/json; charset=UTF-8"), body, { _ => () })?
+}
+
+/// The body of a 2xx answer.
+priv fn ok(response: net.Response) -> str fails { model.Failed } {
+    let body = std.text.from_utf8_lossy(response.body.view_of())
+    if response.code >= 200 && response.code <= 299 { return body }
+    let said = try std.json.decode<Refusal>(body)
+    let message = if said is .Ok(r) { r.error.message.clone() } else { model.take_chars(body, 200) }
+    fail drive_failure(response.code, "Drive a répondu ${response.code} : $message")
+}
+
+priv fn read<T: std.Json>(response: net.Response) -> T fails { model.Failed } {
+    let body = ok(response)?
+    std.json.decode<T>(body) catch { e => fail model.Failed { why: .Drive { code: response.code }, message: "Réponse de Drive illisible", detail: "Réponse de Drive illisible : $e" } }
+}
+
+/// Checks a folder chosen in the picker: out of the trash, and the app can add files to it.
+pub fn check_folder(id: str) -> DriveFolder needs { net.Http, Tokens } fails { model.Failed } {
+    let fields = enc("id,name,mimeType,trashed,capabilities(canAddChildren)")
+    let found = read<Remote>(get("$API/files/$id?fields=$fields")?)?
+    let name = found.name ?? id
+    if found.mime_type != FOLDER_MIME { fail drive_failure(0, "« $name » n'est pas un dossier") }
+    if found.trashed { fail drive_failure(0, "le dossier « $name » est dans la corbeille") }
+    if !found.capabilities.can_add_children { fail drive_failure(0, "Drive n'autorise pas l'app à ajouter des fichiers dans « $name »") }
+    DriveFolder { id: id.clone(), name: name.clone() }
+}
+
+priv fn folder_of(found: Remote, name: str) -> DriveFolder fails { model.Failed } {
+    DriveFolder { id: drive_id(found)?, name: (found.name ?? name).clone() }
+}
+
+priv fn drive_id(found: Remote) -> str fails { model.Failed } {
+    if model.is_blank(found.id) { fail drive_failure(0, "identifiant Drive absent") }
+    found.id.clone()
+}
+
+/// The first folder of this name out of the trash, anywhere in the Drive.
+pub fn find_folder(name: str) -> Option<DriveFolder> needs { net.Http, Tokens } fails { model.Failed } {
+    let q = "name = '${escape(name)}' and mimeType = '$FOLDER_MIME' and trashed = false"
+    let url = "$API/files?q=${enc(q)}&fields=${enc("files(id,name)")}&spaces=drive"
+    let found = read<Page>(get(url)?)?.files
+    if found.is_empty() { .None } else { .Some(folder_of(found[0], name)?) }
+}
+
+/// Creates a folder of this name at the root.
+pub fn create_folder(name: str) -> DriveFolder needs { net.Http, Tokens } fails { model.Failed } {
+    let meta = Meta { name: name.clone(), mime_type: FOLDER_MIME, parents: ["root"] }
+    folder_of(read<Remote>(send_json("POST", "$API/files?fields=${enc("id,name")}", [], meta)?)?, name)?
+}
+
+/// Every entry of the folder, homonyms included, all pages.
+pub fn list_entries(folder_id: str) -> Vec<model.DriveFile> needs { net.Http, Tokens } fails { model.Failed } {
+    let entries: Vec<model.DriveFile> = []
+    let page = ""
+    loop {
+        let q = "'${escape(folder_id)}' in parents and trashed = false"
+        let url = "$API/files?q=${enc(q)}&fields=${enc("nextPageToken,files(id,name,size)")}&pageSize=1000"
+        if page != "" { url.push("&pageToken=${enc(page)}") }
+        let json = read<Page>(get(url)?)?
+        for f in json.files { entries.push(drive_file(f, 0)?) }
+        page = json.next_page_token.clone()
+        if page == "" { break }
+    }
+    entries
+}
+
+/// The address of the Google account, when Drive gives it.
+pub fn account_email() -> Option<str> needs { net.Http, Tokens } fails { model.Failed } {
+    let about = read<About>(get("$API/about?fields=${enc("user(emailAddress)")}")?)?
+    let .Some(email) = about.user.email_address else { return .None }
+    if model.is_blank(email) { .None } else { .Some(email.clone()) }
+}
+
+priv fn drive_file(f: Remote, missing_size: i64) -> model.DriveFile fails { model.Failed } {
+    let size: Option<i64> = (try std.num.parse_i64(f.size ?? "")).ok()
+    let .Some(name) = f.name else { fail drive_failure(0, "nom Drive absent") }
+    model.DriveFile { id: drive_id(f)?, name: name.clone(), size: size ?? missing_size }
+}
+
+/// An id as a segment of a path.
+priv fn segment(id: str) -> str { enc(id).replace("+", "%20") }
+
+/// Moves the file to the trash. A file already deleted (404) is a success.
+pub fn trash(file_id: str) needs { net.Http, Tokens } fails { model.Failed } {
+    let url = "$API/files/${segment(file_id)}?supportsAllDrives=true"
+    let response = send_json("PATCH", url, [], Trashed { trashed: true })?
+    if response.code == 404 { return }
+    let _ = ok(response)?
+}

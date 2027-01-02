@@ -1,0 +1,64 @@
+namespace records
+
+priv fn se_recording(name: str, kinds: [model.FileKind]) -> model.Recording {
+    let files = model.PhoneFiles {}
+    for k in kinds {
+        let f = model.PhoneFile { file_name: record_file_name(.Note, name, k), size: 100 }
+        match k {
+            .Mp3 => { files.mp3 = .Some(f) }
+            .Vtt => { files.vtt = .Some(f) }
+            .Md => { files.md = .Some(f) }
+        }
+    }
+    model.Recording { name: name.clone(), r#type: .Note, size: 100, on_box: false, phone_files: move files, state: .Recovered }
+}
+
+priv fn se_flags(p: model.FilePlan) -> (str, bool, bool, bool, bool) {
+    (p.recording.name.clone(), p.make_vtt, p.make_md, p.replace_vtt, p.replace_md)
+}
+
+test "the missing matrix is the same with or without a selection, oldest first" {
+    let a = se_recording("20261101000000", [.Mp3])
+    let b = se_recording("20261102000000", [.Mp3, .Vtt])
+    let c = se_recording("20261103000000", [.Mp3, .Md])
+    let d = se_recording("20261104000000", [.Mp3, .Vtt, .Md])
+    let list: Vec<model.Recording> = [d.clone(), c.clone(), b.clone(), a.clone()]
+    let all = select_files(list, .None, Map.new(), [], .Missing)?
+    let flags: Vec<(str, bool, bool, bool, bool)> = [se_flags(p) for p in all.plans]
+    assert flags.len() == 3 && all.excluded.is_empty()
+    assert flags[0].0 == a.name && flags[0].1 && flags[0].2 && !flags[0].3 && !flags[0].4
+    assert flags[1].0 == b.name && !flags[1].1 && flags[1].2
+    assert flags[2].0 == c.name && flags[2].1 && !flags[2].2
+    let names: Vec<str> = [r.name.clone() for r in list]
+    assert select_files(list, .Some(names), Map.new(), [], .Missing)? == all
+}
+
+test "a redo names one recording and excludes the unusable" {
+    let a = se_recording("20261101000000", [.Mp3, .Vtt, .Md])
+    let b = se_recording("20261102000000", [.Mp3])
+    let gone = se_recording("20261103000000", [.Vtt])
+    let failed = se_recording("20261104000000", [.Mp3, .Vtt])
+    let busy = se_recording("20261105000000", [.Mp3, .Vtt])
+    let list: Vec<model.Recording> = [busy.clone(), failed.clone(), gone.clone(), b.clone(), a.clone()]
+    let errors: Map<str, model.StepErrors> = Map.new()
+    errors.insert(failed.name.clone(), model.StepErrors { recover: .Some("coupure") })
+    let active: [str; 1] = [busy.name.clone()]
+    let both = select_files(list, .Some([a.name.clone()]), errors, active, .RedoVttAndMd)?
+    let f = se_flags(both.plans[0])
+    assert f.1 && f.2 && f.3 && f.4
+    let md = select_files(list, .Some([a.name.clone()]), errors, active, .RedoMd)?
+    let g = se_flags(md.plans[0])
+    assert !g.1 && g.2 && !g.3 && g.4
+    assert select_files(list, .Some([b.name.clone()]), errors, active, .RedoMd)?.excluded.lookup(b.name) == .Some(.MissingVtt)
+    assert select_files(list, .Some([gone.name.clone()]), errors, active, .RedoVttAndMd)?.excluded.lookup(gone.name) == .Some(.MissingMp3)
+    assert select_files(list, .Some([failed.name.clone()]), errors, active, .RedoMd)?.excluded.lookup(failed.name) == .Some(.RecoveryFailed)
+    assert select_files(list, .Some([busy.name.clone()]), errors, active, .RedoMd)?.excluded.lookup(busy.name) == .Some(.AlreadyActive)
+    assert select_files(list, .Some(["inconnu"]), errors, active, .RedoMd)?.excluded.lookup("inconnu") == .Some(.MissingMp3)
+    for request in [model.RequestedWork.RedoMd, model.RequestedWork.RedoVttAndMd] {
+        let wrong: [Option<Vec<str>>; 3] = [.None, .Some([]), .Some([a.name.clone(), b.name.clone()])]
+        for selection in wrong {
+            let refused = try select_files(list, selection, errors, [], request)
+            assert refused.is_err()
+        }
+    }
+}

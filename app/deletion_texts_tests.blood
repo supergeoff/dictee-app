@@ -1,0 +1,72 @@
+namespace app
+
+test "a deletion whose folder changed or cannot be read again says which" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        errdefer core.release()
+        let nothing = model.PhoneDeletionResult { deleted: [], failures: Map.new() }
+        let moved = try reread_after_deletion(core, "other", [], nothing.clone())
+        if moved is .Err(e) { assert e.message == "Le dossier du téléphone a changé." } else { assert false }
+        model.FolderFake.fail_next("list", model.Failed { why: .Phone, message: "panne" })
+        let unread = try reread_after_deletion(core, "folder", [], nothing)
+        if unread is .Err(e) { assert e.message == "Lecture du dossier après suppression impossible." } else { assert false }
+        core.release()
+    }
+}
+
+test "a cancelled deletion says that the state was not checked" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        errdefer core.release()
+        cd_box_answers()
+        request_deletion(core, .Everywhere, [CK_A])
+        let job = confirm_deletion(core)
+        model.FolderFake.fail_next("delete", model.Failed { why: .Cancelled, message: "" })
+        if job is .Some(j) { run_core_job(core, j) }
+        assert model.LogFake.lines().contains("APP erreur : Suppression interrompue ; état non vérifié.")
+        core.release()
+    }
+}
+
+test "a recovery refused during a deletion, or on another box, says why" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        errdefer core.release()
+        core.deletion_guard.with_deletion([CK_A], { _ => try recover_now(core, .Some([CK_A]), false) })?
+        assert ck_live(core).message == .Some("Suppression en cours, récupération annulée.")
+        let other = Recovery { address: "autre", uri: "folder", entries: [], token: Map.new(), process_after: false }
+        let moved = try transfer(core, other, std.sync.Atomic.new(false))
+        if moved is .Err(e) {
+            assert e.message == "Impossible de sécuriser la récupération : Le boîtier a changé."
+        } else {
+            assert false
+        }
+        let stale = Recovery { address: CK_BOX.clone(), uri: "ailleurs", entries: [], token: Map.new(), process_after: false }
+        let changed = try before_recovery(core, stale, ck_entry(CK_A))
+        if changed is .Err(e) {
+            assert e.message == "Impossible de sécuriser la récupération : La sélection ou le dossier a changé."
+        } else {
+            assert false
+        }
+        core.release()
+    }
+}
+
+test "the switch of Drive and a forgotten folder are written to the journal" {
+    provide { std.tasks.PoolTasks, state.Disk.Memory, model.Bell.Memory, model.Log.Memory, model.Folder.Memory, model.Now.Memory,
+        model.Ids.Memory, box.Link.Memory, BoxHost.Memory, Cloud.Memory, Phone.Memory, Processing.Memory, std.sys.MemFs } {
+        let core = cd_world()
+        errdefer core.release()
+        let _ = set_drive_enabled(core, false)
+        let _ = set_drive_enabled(core, true)
+        core.repo.update_durably({ mut s => s.known_folders = [model.KnownFolder { id: "k", name: "Notes", origin: .Picked }] })?
+        let _ = forget_folder(core, "k")
+        let lines = model.LogFake.lines()
+        assert lines.contains("APP Envoi vers Drive désactivé") && lines.contains("APP Envoi vers Drive activé")
+        assert lines.contains("APP Dossier Drive retiré de la liste : Notes")
+        core.release()
+    }
+}

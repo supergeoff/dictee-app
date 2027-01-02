@@ -1,0 +1,37 @@
+namespace screens
+test "the disc follows the finger, goes back up with it and leaves on its release" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        let (x, y) = point(s, line_b())
+        put_down(mut s, x, y, T0)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, 84 * 16, T0 + 2u64, 2u32 << 16u32)
+        let _ = frame(mut s, T0 + 3u64)
+        assert near(s.shown.list.pull.at(false), 0.525)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, -20 * 16, T0 + 4u64, 3u32 << 16u32)
+        assert near(s.shown.list.pull.at(false), 0.4)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, 0, T0 + 5u64, 5u32 << 16u32)
+        let _ = frame(mut s, T0 + SEC)
+        assert s.shown.list.pull.at(false) == 0.0 && s.asked.len() == 0u64
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, 161 * 16, T0 + SEC + 1u64, 2u32 << 16u32)
+        let _ = send(mut s, ui.engine.EV_SCROLL, 0, 0, T0 + SEC + 2u64, 5u32 << 16u32)
+        assert s.asked.len() == 1u64
+    }
+}
+
+test "a page or the sheet that opens during a pull does not leave the disc behind" {
+    provide { ui.WindowHost } {
+        for (page, way, phase, asks) in [(true, 100i32, 5u32, 0u64), (true, 190i32, 5u32, 0u64), (false, 100i32, 6u32, 0u64), (false, 190i32, 5u32, 1u64)] {
+            let s = opened(full())
+            let (x, y) = point(s, line_b())
+            put_down(mut s, x, y, T0)
+            let _ = send(mut s, ui.engine.EV_SCROLL, 0, way * 16, T0 + 2u64, 2u32 << 16u32)
+            assert s.shown.list.pull.at(false) > 0.6
+            if page { update(mut s.shown, .Open { from: s.shown.nav.top().visit, page: .Settings, name: "" }) }
+            else { s.show(screens.Model { search: .Some(screens.BoxSearch {}), ..full() }) }
+            let _ = frame(mut s, T0 + 3u64)
+            let _ = send(mut s, ui.engine.EV_SCROLL, 0, 0, T0 + 4u64, phase << 16u32)
+            let _ = frame(mut s, T0 + SEC)
+            assert s.shown.list.pull.at(false) == 0.0 && !s.shown.list.pull.armed && s.asked.len() == asks
+        }
+    }
+}

@@ -1,0 +1,51 @@
+/// The advance of a recovery or of a send is shown again only when what it says changes, and a job that fails
+/// is written without stopping the others.
+namespace app
+
+priv fn pg_at(kind: model.ProgressKind, percent: i32) -> model.Progress { model.Progress { kind, index: 1, total: 2, percent } }
+
+test "the recovery is published again only for a new name or label" {
+    provide { state.Disk.Memory, model.Bell.Memory } {
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        publish_recovery(core, "a", pg_at(.Recovery, 10))
+        publish_recovery(core, "a", pg_at(.Recovery, 10))
+        assert model.BellFake.rings() == 1
+        publish_recovery(core, "a", pg_at(.Recovery, 11))
+        publish_recovery(core, "b", pg_at(.Recovery, 11))
+        assert model.BellFake.rings() == 3
+        assert core.live.with({ mut v => v.live.recovery_name == .Some("b") })
+        core.release()
+    }
+}
+
+test "the send is published again only for a new name or label" {
+    provide { state.Disk.Memory, model.Bell.Memory } {
+        let core = app.Core.new(open_repo(), app.LiveCell.new())
+        let cell = core.live.lock()
+        publish_send(cell, "a", pg_at(.Send, 10))
+        publish_send(cell, "a", pg_at(.Send, 10))
+        assert model.BellFake.rings() == 1
+        publish_send(cell, "a", pg_at(.Send, 11))
+        publish_send(cell, "b", pg_at(.Send, 11))
+        assert model.BellFake.rings() == 3
+        std.sync.Shared.release_mutex(move cell)
+        core.release()
+    }
+}
+
+test "a job that fails without handling it is written in APP and the next ones still run" {
+    provide { FlApp, state.Journal.Live("/journal") } {
+        let core = ck_core(fl_state())
+        let flows = app.Flows.new(core, "/uncaught")
+        try { let _ = flows.coordinator.start(.Some([FL_NAME.clone()]), .Missing, false)? } catch { _ => { assert false } }
+        state.DiskFake.fail_with(.Some(model.Failed { why: .StateNotPublished, message: "disque plein" }))
+        FlScript.say("submit", "queued")
+        fl_job(core, flows, .Follow)
+        assert (state.Journal.export_text() ?? "").contains("APP erreur : disque plein")
+        state.DiskFake.fail_with(.None)
+        fl_job(core, flows, .Settings { ask: .SetAutoProcess { enabled: true } })
+        assert core.repo.get().auto_process_after_recovery
+        flows.release()
+        core.release()
+    }
+}

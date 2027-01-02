@@ -1,0 +1,171 @@
+/// Cancellation, manual retry and the bounded intervention on one task.
+namespace work
+
+pub const LOCAL_ABANDON_WARNING: str = "Abandon local. L'arrêt côté serveur n'est pas confirmé."
+priv const CANCEL_UNCONFIRMED: str = "L'arrêt côté serveur ne peut pas être confirmé : l'envoi n'a pas reçu d'identifiant."
+priv const BILLING_WARNING: str = "L'arrêt côté serveur et la facturation ne peuvent pas être garantis."
+
+priv fn cancel_one(mut t: model.TranscriptionTask) {
+    if t.phase == .Synthesizing {
+        t.phase = .Cancelled
+        t.suspended = false
+        if t.synthesis is .Some(w) {
+            let work = w.clone()
+            work.phase = .Cancelled
+            work.suspension_reason = .Some(BILLING_WARNING)
+            t.synthesis = .Some(work)
+        }
+    } else if records.is_local_transcription_abandon(t) {
+        t.phase = .Cancelled
+        t.suspended = false
+        t.suspension_reason = .Some(LOCAL_ABANDON_WARNING)
+    } else {
+        if t.server_id.is_none() && t.phase is .Submitting | .UnknownSubmission { t.error = .Some(CANCEL_UNCONFIRMED) }
+        t.phase = .CancelRequested
+        t.suspended = false
+        t.suspension_reason = .None
+    }
+}
+
+/// Persists the intention before any network call, without waiting for the queue, and stops the synthesis call.
+pub fn Coordinator.persist_cancel(c: Coordinator, local_id: str)
+needs { state.Disk, state.Alerts, model.Bell, model.Log, std.sys.Fs } fails { model.Failed } {
+    hold_guard(c)
+    defer free_permit(c.guard)
+    let written = c.repo.update({ mut s =>
+        for t in mut s.transcription_tasks {
+            if t.local_id == local_id && !t.phase.is_terminal() { cancel_one(mut t) }
+        }
+    })
+    written?
+    let .Some(task) = find_task(c, local_id) else { return }
+    note(source_of(task), task, "annulation demandée")
+    let stopped = if task.synthesis is .Some(w) { w.phase == .Cancelled } else { false }
+    if task.phase == .Cancelled && stopped {
+        discard_synthesis(c.storage, local_id) catch {
+            e => if e.why != .Phone { fail e }
+        }
+        std.sync.Shared.with_mutex(c.calls, { mut calls =>
+            if calls.running.contains(local_id) { let _ = calls.stopped.insert(local_id.clone()) }
+        })
+    }
+}
+
+/// Waits for the intervention in progress on the task, then handles the persisted cancellation.
+pub fn Coordinator.follow_cancel(c: Coordinator, local_id: str) needs { QueueEnv } fails { model.Failed } {
+    while !take_task(c, local_id) {
+        alive()?
+        nap(POLL_NS)
+    }
+    defer leave_task(c, local_id)
+    let _ = run_locked(c, local_id)?
+}
+
+pub fn Coordinator.request_cancel(c: Coordinator, local_id: str) needs { QueueEnv } fails { model.Failed } {
+    c.persist_cancel(local_id)?
+    c.follow_cancel(local_id)?
+}
+
+priv fn take_task(c: Coordinator, local_id: str) -> bool {
+    std.sync.Shared.with_mutex(c.taken, { mut set => set.insert(local_id.clone()) })
+}
+
+priv fn leave_task(c: Coordinator, local_id: str) {
+    std.sync.Shared.with_mutex(c.taken, { mut set => let _ = set.remove(local_id) })
+}
+
+pub fn Coordinator.retry_synthesis(c: Coordinator, local_id: str) needs { QueueEnv } fails { model.Failed } {
+    c.safety.with_transfer_lock({ => retry_locked(c, local_id)? })?
+}
+
+priv fn retry_locked(c: Coordinator, local_id: str) needs { QueueEnv } fails { model.Failed } {
+    wait_permit(c.queue)?
+    defer free_permit(c.queue)
+    let .Some(task) = find_task(c, local_id) else { return }
+    let .Some(work) = task.synthesis else { return }
+    if !records.can_retry_suspended_synthesis(task) { return }
+    let recovered: Option<str> = .None
+    if work.staged_sha256 is .Some(hash) {
+        recovered = .Some(hash.clone())
+    } else if work.attempts > 0 {
+        hold_guard(c)
+        defer free_permit(c.guard)
+        let found = try staged_synthesis_sha256(c.storage, local_id)
+        match found {
+            .Ok(hash) => { recovered = hash }
+            .Err(e) => {
+                if e.why != .Phone { fail e }
+                return
+            }
+        }
+    }
+    Schedule.enqueue(local_id)?
+    let _ = update_task(c, local_id, { mut t =>
+        let next = work.clone()
+        next.phase = if recovered.is_some() { model.SynthesisPhase.SavePending } else { model.SynthesisPhase.Ready }
+        next.staged_sha256 = recovered.clone()
+        next.attempts = 0
+        next.next_attempt_at_millis = .None
+        next.suspension_reason = .None
+        t.suspended = false
+        t.suspension_reason = .None
+        t.synthesis = .Some(next)
+    })?
+    Told.launch()
+}
+
+/// One intervention per task. The network calls hold no lock of the queue.
+pub fn Coordinator.run_bounded(c: Coordinator, local_id: str) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    if !take_task(c, local_id) { return .Resume }
+    defer leave_task(c, local_id)
+    let .Some(current) = find_task(c, local_id) else { return .Resume }
+    if current.phase.is_terminal() { return .Finished }
+    if current.suspended { return .Suspended }
+    // A cancellation takes no slot: it must pass during a long call.
+    if current.phase == .CancelRequested { return run_locked(c, local_id)? }
+    if !try_permit(c.slot) { return .Resume }
+    defer free_permit(c.slot)
+    run_locked(c, local_id)?
+}
+
+priv fn head_of(tasks: [model.TranscriptionTask]) -> Option<str> {
+    let best: Option<(str, str)> = .None
+    for t in tasks {
+        if t.phase.is_terminal() || t.suspended || t.phase == .CancelRequested { continue }
+        let better = if best is .Some(b) { std.text.cmp(t.recording_name, b.0) == .Less } else { true }
+        if better { best = .Some((t.recording_name.clone(), t.local_id.clone())) }
+    }
+    if best is .Some(b) { .Some(b.1) } else { .None }
+}
+
+priv fn run_locked(c: Coordinator, local_id: str) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    alive()?
+    let local = c.repo.get()
+    let .Some(task) = task_in(local, local_id) else { return .Resume }
+    if task.phase.is_terminal() { return .Finished }
+    if task.suspended { return .Suspended }
+    if task.phase == .CancelRequested { return cancel_on_server(c, task)? }
+    if head_of(local.transcription_tasks) != .Some(local_id.clone()) { return .Resume }
+    if task.phase == .Synthesizing { return synthesize(c, task)? }
+    if task.phase == .Submitting {
+        let _ = update_task(c, local_id, { mut t =>
+            t.phase = .UnknownSubmission
+            t.suspended = true
+            t.suspension_reason = .Some("L'envoi a été interrompu. Vérifie la tâche avant de la relancer.")
+        })?
+        return .Suspended
+    }
+    if task.phase == .UnknownSubmission { return .Suspended }
+    if !(task.phase is .Pending | .Tracking | .Saving) { return .Resume }
+    if read_key(c, local_id)?.is_none() { return .Suspended }
+    if task.phase == .Saving { return save_vtt(c, local_id, .None)? }
+    // A new attempt after a busy server waits for its time without contacting it.
+    if task.phase == .Pending && task.next_attempt_at_millis is .Some(at) && model.Now.ms() < at { return .Resume }
+    if task.phase == .Pending { submit(c, task)? } else { track(c, task)? }
+}
+
+priv fn read_key(c: Coordinator, local_id: str) -> Option<str> needs { QueueEnv } fails { model.Failed } {
+    let key = read_task_key(c.repo, local_id, { previous, next => announce(previous, next) })?
+    alive()?
+    key
+}

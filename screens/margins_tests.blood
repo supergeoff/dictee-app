@@ -1,0 +1,39 @@
+/// The margins of the pages, read on the place of the nodes. The window of the tests is 400 dp wide and 800 high.
+namespace screens
+
+/// The place of the first node of this name, as (x, y, w, h).
+priv fn first_place(s: screens.Screen, wanted: str) -> (f32, f32, f32, f32) {
+    let found = nodes_of(s, wanted)
+    assert !found.is_empty()
+    (found[0u64].x, found[0u64].y, found[0u64].w, found[0u64].h)
+}
+
+test "the header keeps 12 dp above the gear and at its right, 12 between its parts" {
+    provide { ui.WindowHost } {
+        let s = opened(listed(false))
+        let (x, y, w, _) = first_place(s, "Réglages")
+        let (pill_x, _, pill_w, _) = first_place(s, "MECHEN essai")
+        assert near(y, STATUS_BAR + 12.0) && near(x + w, 392.0) && near(x - pill_x - pill_w, 12.0)
+        // The brand of 32 dp comes after 16 dp.
+        assert near(first_place(s, "DICTÉE").0, 16.0 + 32.0 + 12.0)
+    }
+}
+
+test "the welcome page keeps 32 dp at its sides and 96 below, its parts 20 dp apart" {
+    provide { ui.WindowHost } {
+        let s = opened(screens.Model { dark: false })
+        let (x, y, w, h) = first_place(s, "Rechercher le boîtier")
+        assert near(x, 32.0) && near(w, 336.0)
+        // The circle of 72 dp and its gap come before the title; the whole is centered between the header, 72 dp high,
+        // and the 96 dp below, which run under the navigation bar.
+        let top = first_place(s, "Associe ton enregistreur").1 - 20.0 - 72.0
+        assert near(top - STATUS_BAR - 72.0, 800.0 - 96.0 - y - h)
+    }
+}
+
+test "a settings page keeps 16 dp at its sides" {
+    provide { ui.WindowHost } {
+        let (x, _, w, _) = first_place(on_page(boxed(0), ["Stockage et Google Drive"]), "Changer")
+        assert near(x + w, 400.0 - 16.0 - 14.0)
+    }
+}

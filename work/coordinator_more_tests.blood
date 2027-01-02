@@ -1,0 +1,244 @@
+namespace work
+
+test "automatic intents: folder changed, missing settings, then one task with the id of the intent" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-11")?
+        defer c.release()
+        c.repo.update_durably({ mut s => s.automatic_processing_requests.push(model.AutomaticProcessingRequest { id: "r1", recording_name: QUEUE_FIRST, folder_uri: "other", phase: .Ready }) })?
+        assert c.start_automatic("r1")?.is_empty()
+        assert state.DiskFake.stored().automatic_processing_requests[0].phase == .WaitingSettings
+        assert c.start_automatic("absent")?.is_empty()
+        c.repo.update_durably({ mut s =>
+            s.automatic_processing_requests = [model.AutomaticProcessingRequest { id: "r2", recording_name: QUEUE_FIRST, folder_uri: "f", phase: .Ready }]
+        })?
+        assert c.start_automatic("r2")? == ["r2"]
+        assert only_task().local_id == "r2"
+        assert state.DiskFake.stored().automatic_processing_requests.is_empty()
+    }
+    }
+    }
+}
+
+test "reconcile schedules the live tasks without any request, and every change of phase is written down" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-12")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        c.reconcile()?
+        assert Script.seen() == ["enqueue $id", "launch", "enqueue $id"]
+        Script.say("submit", "queued")
+        let _ = c.run_bounded(id)?
+        assert model.LogFake.lines().contains("STT Note-$QUEUE_FIRST : phase SUBMITTING")
+        assert model.LogFake.lines().contains("STT Note-$QUEUE_FIRST : phase TRACKING")
+    }
+    }
+    }
+}
+
+test "a cancellation asks the server, a lost task stays unconfirmed, a cancelled one never changes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-13")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        assert c.run_bounded("absent")? == .Resume
+        Script.say("submit", "queued")
+        let _ = c.run_bounded(id)?
+        Script.say("stop", "404")
+        c.request_cancel(id)?
+        assert only_task().phase == .CancelRequested && only_task().suspended
+        assert c.run_bounded(id)? == .Suspended
+        c.repo.update_durably({ mut s => for t in mut s.transcription_tasks { t.suspended = false } })?
+        Script.say("stop", "completed")
+        assert c.run_bounded(id)? == .Finished
+        c.request_cancel(id)?
+        assert only_task().phase == .Cancelled
+        assert c.run_bounded(id)? == .Finished
+    }
+    }
+    }
+}
+
+test "a changed MP3 is not sent, an interrupted submission is unknown" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-14")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.mp3", std.bytes.of_str("other"))
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().phase == .Pending
+        assert !Script.seen().contains("submit")
+        c.repo.update_durably({ mut s =>
+            for t in mut s.transcription_tasks {
+                t.phase = .Submitting
+                t.suspended = false
+            }
+        })?
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().phase == .UnknownSubmission && only_task().suspended
+        assert only_task().suspension_reason == .Some("L'envoi a été interrompu. Vérifie la tâche avant de la relancer.")
+    }
+    }
+    }
+}
+
+test "a restart in SAVING reads the result again and accepts an equal VTT" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-15")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        c.repo.update_durably({ mut s =>
+            for t in mut s.transcription_tasks {
+                t.phase = .Saving
+                t.server_id = .Some("srv-1")
+            }
+        })?
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.vtt", std.bytes.of_str(QUEUE_VTT))
+        Script.say("get", "completed")
+        assert c.run_bounded(id)? == .Resume
+        assert only_task().phase == .Synthesizing
+        assert model.LogFake.lines().contains("STT Note-$QUEUE_FIRST : VTT enregistré")
+    }
+    }
+    }
+}
+
+test "an interrupted synthesis call is retried later, a changed VTT suspends it" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-16")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "direct")
+        let _ = c.run_bounded(id)?
+        c.repo.update_durably({ mut s =>
+            for t in mut s.transcription_tasks {
+                if t.synthesis is .Some(w) {
+                    let work = w.clone()
+                    work.phase = .Calling
+                    work.attempts = 1
+                    t.synthesis = .Some(work)
+                }
+            }
+        })?
+        assert c.run_bounded(id)? == .Resume
+        assert !Script.seen().contains("complete")
+        model.NowFake.advance(120_000)
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.vtt", std.bytes.of_str("WEBVTT\n"))
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("Le VTT a changé ou le contexte est invalide. Crée une nouvelle synthèse.")
+        assert !Script.seen().contains("subject")
+    }
+    }
+    }
+}
+
+test "a synthesis never replaces an MD it did not expect" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-17")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "direct")
+        let _ = c.run_bounded(id)?
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.md", std.bytes.of_str("mine"))
+        Script.say("complete", "ok")
+        assert c.run_bounded(id)? == .Suspended
+        assert only_task().suspension_reason == .Some("Écriture de la synthèse impossible ou fichier modifié. Vérifie le dossier.")
+        assert model.FolderFake.content("f", "Note-$QUEUE_FIRST.md") == .Some(std.bytes.of_str("mine"))
+        assert state.DiskFake.stored().synthesis_provenance.is_empty()
+    }
+    }
+    }
+}
+
+test "a redone MD already in place loses its provenance" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-20")?
+        defer c.release()
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.vtt", std.bytes.of_str(QUEUE_VTT))
+        let first = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("complete", "ok")
+        assert c.run_bounded(first)? == .Finished
+        assert state.DiskFake.stored().synthesis_provenance.len() == 1
+        let again = c.start(.Some([QUEUE_FIRST]), .RedoMd, false)?[0].clone()
+        Script.say("complete", "ok")
+        assert c.run_bounded(again)? == .Finished
+        assert state.DiskFake.stored().synthesis_provenance.is_empty()
+    }
+    }
+    }
+}
+
+test "a rename whose state cannot be saved says so after writing" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-18")?
+        defer c.release()
+        model.FolderFake.put("f", "Note-$QUEUE_FIRST.vtt", std.bytes.of_str(QUEUE_VTT))
+        let label = model.SpeakerLabel { current: "SPEAKER_00", original: .Some("SPEAKER_00") }
+        let renamed: Vec<SpeakerRename> = [SpeakerRename { label, to: "Alice" }]
+        state.DiskFake.fail_with(.Some(model.Failed { why: .StateNotPublished, message: "disk" }))
+        assert c.rename_speakers(QUEUE_FIRST, "f", "Note-$QUEUE_FIRST.vtt", renamed.view_of())?
+            == .Refused { reason: "VTT renommé, mais l'état local n'a pas pu être enregistré." }
+        assert model.LogFake.lines() == ["APP erreur : Locuteurs renommés dans le VTT, état local non enregistré"]
+    }
+    }
+    }
+}
+
+test "the follow-up cancels first, waits its turn, and hands a suspension over" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        let c = configured_queue("/tmp/blood-work-queue-19")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        Script.say("submit", "queued")
+        let _ = c.run_bounded(id)?
+        Script.say("stop", "queued")
+        Script.say("stop", "cancelled")
+        c.persist_cancel(id)?
+        let excluded: Set<str> = Set.new()
+        let done = c.run_interactive(mut excluded, TRANSCRIPTION_TIMEOUT_MS, { task, ms =>
+            Script.record("wait ${task.local_id} $ms")
+            .Ok(())
+        })?
+        assert done == .QueueEmpty
+        assert Script.seen().contains("wait $id 5000")
+        assert only_task().phase == .Cancelled
+        let next = c.start(.None, .Missing, false)?[0].clone()
+        assert c.run_interactive(mut excluded, 0, { _task, _ms => .Ok(()) })? == .Handoff
+        assert excluded.contains(next)
+        // A send of unknown outcome stops the run without suspending the task: it is left to the periodic job too.
+        let _ = c.repo.update_durably({ mut s => for t in mut s.transcription_tasks { if t.local_id == next { t.phase = .UnknownSubmission } } })?
+        let left: Set<str> = Set.new()
+        assert c.run_interactive(mut left, TRANSCRIPTION_TIMEOUT_MS, { _task, _ms => .Ok(()) })? == .Handoff
+        assert left.contains(next)
+    }
+    }
+    }
+}
+
+test "the notification says Synthèse while the head of the queue synthesizes" {
+    let task = model.TranscriptionTask {
+        local_id: "1", recording_name: "n", mp3_name: "n.mp3", vtt_name: "n.vtt", folder_uri: "f",
+        mp3_sha256: "", server_address: "", encrypted_key_ref: "", language: "", model: "", phase: .Synthesizing,
+    }
+    let progress = model.Progress { kind: .Transcription, index: 1, total: 1, percent: -1 }
+    assert transcription_notification_label(progress, [task]).starts_with("Synthèse")
+}

@@ -1,0 +1,319 @@
+/// The settings pages: their messages, their state on the thread of the View, and the home page.
+namespace screens
+
+pub enum SettingsMsg {
+    AddTerm,
+    RemoveTerm { index: u64 },
+    SaveTranscription,
+    AskRename { name: str },
+    ConfirmRename,
+    AskRemove { name: str },
+    ConfirmRemove,
+    Synthesis { op: screens.SynthesisOp },
+    InsertVariable { variable: str },
+    ResetPrompt,
+    /// A known folder, or the default one; both go back to the settings.
+    ChooseFolder { id: Option<str> },
+    NewFolder,
+    CreateFolder,
+    Filter { filter: state.JournalFilter },
+    CopyJournal,
+    AskClear,
+    ConfirmClear,
+    CloseDialog,
+}
+
+pub struct SettingsModel {
+    pub transcription: screens.TranscriptionDraft = screens.TranscriptionDraft {}
+    pub synthesis: screens.SynthesisDraft = screens.SynthesisDraft {}
+    /// The speaker of the open dialog.
+    pub renaming: Option<str> = .None
+    pub removing: Option<str> = .None
+    pub creating_folder: bool = false
+    /// The field that must take the focus once drawn.
+    pub focus: Option<str> = .None
+    pub folders_visit: Option<u64> = .None
+    pub journal_visit: Option<u64> = .None
+    pub filter: state.JournalFilter = .All
+    pub layout: Option<screens.JournalLayout> = .None
+    pub journal_top: f32 = 0.0
+    pub journal_height: f32 = 0.0
+    pub confirm_clear: bool = false
+}
+
+const URL_FIELD: str = "Adresse du serveur (/v1)"
+const KEY_FIELD: str = "Clé"
+const LANGUAGE_FIELD: str = "Langue"
+const MODEL_FIELD: str = "Modèle"
+const TERM_FIELD: str = "Terme du glossaire complémentaire"
+const PROMPT_FIELD: str = "Instructions et format Markdown"
+const SPEAKER_FIELD: str = "Nouveau nom du locuteur"
+const FOLDER_FIELD: str = "Nom du nouveau dossier"
+
+priv fn ask_engine(mut s: screens.Shown, move ask: screens.SettingsAsk) { s.sent.push(.Settings { ask }) }
+
+pub fn settings_update(mut s: screens.Shown, move msg: screens.SettingsMsg) {
+    match msg {
+        .AddTerm => s.settings.transcription.add_entry(),
+        .RemoveTerm { index } => s.settings.transcription.remove_entry(index),
+        .SaveTranscription => if s.settings.transcription.submit(s.now_ns) is .Some(ask) { ask_engine(mut s, ask.clone()) },
+        .Synthesis { op } => if s.settings.synthesis.operate(op, s.now_ns) is .Some(ask) { ask_engine(mut s, ask.clone()) },
+        .InsertVariable { variable } => insert_variable(mut s, variable),
+        .ResetPrompt => write_prompt(mut s, model.DEFAULT_SYNTHESIS_PROMPT, model.DEFAULT_SYNTHESIS_PROMPT.len()),
+        .AskRename { name } => {
+            s.fields.put(screens.FieldSetup { name: SPEAKER_FIELD.clone(), submit: .Some(.Settings { msg: .ConfirmRename }) })
+            s.fields.write(SPEAKER_FIELD, name)
+            s.settings.renaming = .Some(name.clone())
+        }
+        .ConfirmRename => {
+            let .Some(old) = s.settings.renaming.clone() else { return }
+            let .Some(new) = work.validate_speaker_name(s.fields.value(SPEAKER_FIELD)) else { return }
+            s.settings.renaming = .None
+            ask_engine(mut s, .RenameSpeaker { old: old.clone(), new: new.clone() })
+        }
+        .AskRemove { name } => s.settings.removing = .Some(name.clone()),
+        .ConfirmRemove => {
+            let .Some(name) = s.settings.removing.clone() else { return }
+            s.settings.removing = .None
+            ask_engine(mut s, .RemoveSpeaker { name: name.clone() })
+        }
+        .ChooseFolder { id } => {
+            match id {
+                .Some(chosen) => ask_engine(mut s, .ChooseFolder { id: chosen.clone() }),
+                .None => ask_engine(mut s, .UseDefaultFolder),
+            }
+            let _ = s.nav.pop(s.nav.top().visit)
+        }
+        .NewFolder => folder_named(mut s, ""),
+        .CreateFolder => {
+            let name = s.fields.value(FOLDER_FIELD)
+            if !s.settings.creating_folder || model.is_blank(name) { return }
+            s.settings.creating_folder = false
+            ask_engine(mut s, .CreateFolder { name: move name })
+        }
+        .Filter { filter } => s.settings.filter = filter,
+        .CopyJournal => {
+            let shown = journal_shown(s.model.settings, s.settings.filter)
+            if !shown.is_empty() { ask_engine(mut s, .CopyJournal { text: state.journal_copy_text(shown.view_of()) }) }
+        }
+        .AskClear => s.settings.confirm_clear = true,
+        .ConfirmClear => {
+            s.settings.confirm_clear = false
+            ask_engine(mut s, .ClearJournal)
+        }
+        .CloseDialog => close_dialog(mut s.settings),
+    }
+    settings_sync(mut s)
+}
+
+/// Opens the dialog of a new Drive folder.
+fn folder_named(mut s: screens.Shown, name: str) {
+    s.fields.put(screens.FieldSetup { name: FOLDER_FIELD.clone(), submit: .Some(.Settings { msg: .CreateFolder }) })
+    s.fields.write(FOLDER_FIELD, name)
+    s.settings.creating_folder = true
+    s.settings.focus = .Some(FOLDER_FIELD.clone())
+}
+
+priv fn close_dialog(mut m: screens.SettingsModel) {
+    m.renaming = .None
+    m.removing = .None
+    m.creating_folder = false
+    m.focus = .None
+    m.confirm_clear = false
+}
+
+priv fn dialog_open(m: screens.SettingsModel) -> bool {
+    m.renaming is .Some(_) || m.removing is .Some(_) || m.creating_folder || m.confirm_clear
+}
+
+priv fn visit_of(s: screens.Shown, page: screens.Page) -> Option<u64> {
+    for e in s.nav.entries {
+        if e.page == page { return .Some(e.visit) }
+    }
+    .None
+}
+
+/// Follows the stack and the model: announces the pages that open and close, ends the saves, fills the fields
+/// of the page on top.
+pub fn settings_sync(mut s: screens.Shown) {
+    if !s.loaded || !s.model.initialized { return }
+    let folders = visit_of(s, .DriveFolders)
+    if folders != s.settings.folders_visit {
+        if s.settings.folders_visit is .Some(_) {
+            s.settings.creating_folder = false
+            ask_engine(mut s, .LeaveDriveFolders)
+        }
+        if folders is .Some(_) { ask_engine(mut s, .OpenDriveFolders) }
+        s.settings.folders_visit = folders
+    }
+    let journal = visit_of(s, .Journal)
+    if journal != s.settings.journal_visit {
+        if s.settings.journal_visit is .Some(_) {
+            s.settings.filter = .All
+            s.settings.confirm_clear = false
+            ask_engine(mut s, .LeaveJournal)
+        }
+        if journal is .Some(_) { ask_engine(mut s, .OpenJournal) }
+        s.settings.journal_visit = journal
+    }
+    if s.model.settings.transcription_done is .Some(done) { s.settings.transcription.finish(done) }
+    if s.model.settings.synthesis_done is .Some(done) { s.settings.synthesis.finish(done) }
+    match s.nav.top().page {
+        .TranscriptionSettings => sync_transcription(mut s),
+        .SynthesisSettings => sync_synthesis(mut s),
+        .Prompt => sync_prompt(mut s),
+        // A key stays in no editor outside its form.
+        _ => s.fields.write(KEY_FIELD, ""),
+    }
+}
+
+/// Adds the field if needed, then writes what the draft holds.
+priv fn fill_field(mut fields: screens.Fields, move setup: screens.FieldSetup) {
+    let name = setup.name.clone()
+    let value = setup.value.clone()
+    let placeholder = setup.placeholder.clone()
+    fields.put(move setup)
+    fields.write(name, value)
+    let i = fields.index(name)
+    fields.list[i].editor.placeholder = move placeholder
+}
+
+priv fn key_field(value: str, stored: Option<str>) -> screens.FieldSetup {
+    screens.FieldSetup { name: KEY_FIELD.clone(), value: value.clone(), keyboard: .Password,
+        placeholder: if stored is .Some(_) { "••••••••" } else { "" } }
+}
+
+priv fn sync_transcription(mut s: screens.Shown) {
+    s.settings.transcription.initialize(s.model.local.transcription_settings)
+    let d = s.settings.transcription
+    fill_field(mut s.fields, screens.FieldSetup { name: URL_FIELD.clone(), value: d.base_url.clone(), keyboard: .Link })
+    fill_field(mut s.fields, key_field(d.secret, s.model.local.transcription_settings.credential_ref))
+    fill_field(mut s.fields, screens.FieldSetup { name: LANGUAGE_FIELD.clone(), value: d.language.clone(), keyboard: .Plain })
+    fill_field(mut s.fields, screens.FieldSetup { name: MODEL_FIELD.clone(), value: d.model_name.clone(), keyboard: .Plain })
+    fill_field(mut s.fields, screens.FieldSetup { name: TERM_FIELD.clone(), value: d.glossary_input.clone(),
+        placeholder: "Ajouter un terme", submit: .Some(.Settings { msg: .AddTerm }) })
+}
+
+priv fn sync_synthesis(mut s: screens.Shown) {
+    s.settings.synthesis.initialize(s.model.local.synthesis_settings)
+    let d = s.settings.synthesis
+    fill_field(mut s.fields, screens.FieldSetup { name: URL_FIELD.clone(), value: d.base_url.clone(), keyboard: .Link })
+    fill_field(mut s.fields, key_field(d.secret, s.model.local.synthesis_settings.credential_ref))
+    fill_field(mut s.fields, screens.FieldSetup { name: MODEL_FIELD.clone(), value: d.model_name.clone(), keyboard: .Plain })
+}
+
+priv fn sync_prompt(mut s: screens.Shown) {
+    s.settings.synthesis.initialize(s.model.local.synthesis_settings)
+    s.fields.write(KEY_FIELD, "")
+    fill_field(mut s.fields, screens.FieldSetup { name: PROMPT_FIELD.clone(), value: s.settings.synthesis.prompt.clone(),
+        keyboard: .Message, action: .Newline })
+}
+
+/// What was typed goes to the draft of the page on top.
+pub fn settings_typed(mut s: screens.Shown, name: str, value: str) {
+    match s.nav.top().page {
+        .TranscriptionSettings => {
+            let field: screens.TranscriptionField = if name == URL_FIELD { .BaseUrl }
+                else if name == KEY_FIELD { .Secret }
+                else if name == LANGUAGE_FIELD { .Language }
+                else if name == MODEL_FIELD { .ModelName }
+                else if name == TERM_FIELD { .GlossaryInput }
+                else { return }
+            s.settings.transcription.edit(field, value)
+        }
+        .SynthesisSettings | .Prompt => {
+            let field: screens.SynthesisField = if name == URL_FIELD { .BaseUrl }
+                else if name == KEY_FIELD { .Secret }
+                else if name == MODEL_FIELD { .ModelName }
+                else if name == PROMPT_FIELD { .Prompt }
+                else { return }
+            s.settings.synthesis.edit(field, value)
+        }
+        _ => {}
+    }
+    settings_sync(mut s)
+}
+
+/// Gives the focus, and so the keyboard, to the field that asked for it, once it is drawn.
+pub fn settings_focus(mut s: screens.Screen, handle: u64) needs { ui.WindowHost } {
+    let .Some(name) = s.shown.settings.focus.clone() else { return }
+    let w = s.surface.inner.window
+    for f in w.slab.v.fields {
+        if screens.label_of(w, f.id) != name { continue }
+        s.shown.settings.focus = .None
+        s.surface.inner.window.input(mut s.shown, .Focus { id: f.id })
+        s.surface.step(s.shown, handle)
+        return
+    }
+}
+
+pub fn settings_draw(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, at: screens.Entry) {
+    if at.page is .Journal {
+        journal_page(s, mut v, k)
+        return
+    }
+    top_bar(mut v, k, screens.page_title(at.page), .Back) { mut _v => }
+    match at.page {
+        .Settings => settings_home(s, mut v, k, at.visit),
+        .Prompt => prompt_page(s, mut v, k),
+        _ => {
+            v.scroll("content", ui.Box { h: .Fill, gap: 20.0, pad: page_pad(0.0, 32.0) }) { mut v =>
+                match at.page {
+                    .BoxSettings => box_section(s, mut v, k),
+                    .StorageSettings => {
+                        storage_section(s, mut v, k)
+                        drive_section(s, mut v, k, at.visit)
+                    }
+                    .TranscriptionSettings => transcription_section(s, mut v, k),
+                    .SynthesisSettings => synthesis_section(s, mut v, k, at.visit),
+                    .DriveFolders => drive_folders(s, mut v, k),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// The rubrics, the appearance and what is about the app.
+priv fn settings_home(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit, visit: u64) {
+    v.scroll("home", ui.Box { h: .Fill, gap: 20.0, pad: page_pad(0.0, 32.0) }) { mut v =>
+        card(mut v, k, "rubrics") { mut v =>
+            let pages: [screens.Page; 4] = [.BoxSettings, .StorageSettings, .TranscriptionSettings, .SynthesisSettings]
+            for i in 0..pages.len() {
+                if i > 0 { divider(mut v, k, "line$i") }
+                list_row(mut v, k, "rubric$i", screens.ListRow { title: screens.page_title(pages[i]) },
+                    .Some(.Open { from: visit, page: pages[i], name: "" })) { mut v => chevron(mut v, k) }
+            }
+        }
+        appearance(mut v, k, s.model.local.theme)
+        section(mut v, k, "about", "À propos") { mut v =>
+            card(mut v, k, "card") { mut v =>
+                list_row(mut v, k, "journal", screens.ListRow { title: "Journal" },
+                    .Some(.Open { from: visit, page: .Journal, name: "" })) { mut v => chevron(mut v, k) }
+                divider(mut v, k, "line")
+                list_row(mut v, k, "version", screens.ListRow { title: "Version", weight: .Some(400) }, .None) { mut v =>
+                    label(mut v, k, "value", s.model.version, MONO, k.t.text_secondary)
+                }
+            }
+        }
+    }
+}
+
+pub fn settings_overlays(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    match s.nav.top().page {
+        .TranscriptionSettings => speaker_dialogs(s, mut v, k),
+        .DriveFolders => folder_dialog(s, mut v, k),
+        .Journal => clear_dialog(s, mut v, k),
+        _ => {}
+    }
+}
+
+pub fn settings_back(mut s: screens.Shown) -> bool {
+    if !dialog_open(s.settings) { return false }
+    close_dialog(mut s.settings)
+    true
+}
+
+pub fn settings_takes_back(s: screens.Shown) -> bool { dialog_open(s.settings) }
+
+pub fn settings_left(mut s: screens.Shown, _visit: u64) { settings_sync(mut s) }

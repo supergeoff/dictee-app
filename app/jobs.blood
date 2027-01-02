@@ -1,0 +1,33 @@
+/// One variant for each background work or queued write, and what it does. No Android here.
+namespace app
+
+@derive(Eq)
+pub enum Job {
+    SetTheme { theme: model.ThemeChoice }
+    /// `retryLocalState`: loads again, without writing.
+    RetryState
+    Core { job: app.CoreJob }
+    Flow { job: app.FlowJob }
+    /// Opens the descriptor of an MP3 off the engine thread.
+    OpenAudio { id: i64, folder: str, file: str }
+}
+
+/// Whether the job writes the state in the order of the requests, as the queue of the repository did.
+pub fn Job.in_order(j: app.Job) -> bool {
+    match j {
+        .SetTheme { .. } => true
+        .Flow { job } => job is .Settings {
+            ask: .SetAutoProcess { .. } | .SetDriveEnabled { .. } | .SetDriveSendFormat { .. } | .ChooseFolder { .. }
+                | .ForgetFolder { .. } | .RenameSpeaker { .. } | .RemoveSpeaker { .. }
+        }
+        .RetryState | .Core { .. } | .OpenAudio { .. } => false
+    }
+}
+
+pub fn run_job(core: app.Core, job: app.Job) needs { state.Disk, state.Alerts, model.Bell } {
+    match job {
+        .SetTheme { theme } => { let _ = core.repo.update({ mut s => s.theme = theme }) }
+        .RetryState => { let _ = core.repo.retry() }
+        .Core { .. } | .Flow { .. } | .OpenAudio { .. } => {}
+    }
+}

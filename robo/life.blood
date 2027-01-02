@@ -1,0 +1,129 @@
+/// The whole application over Robolectric: its engine, activity, service and file sharing.
+namespace robo
+
+priv const RESOLVER: str = "android/content/ContentResolver"
+
+@export("Java_top_supergeoff_dictee_RoboLife_activityShows")
+pub fn life_activity_shows(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            assert app.number_of(engine, activity) == 1
+            assert !app.shown(engine).dark
+            passed("RoboLife.activityShows")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboLife_serviceStartsAndStops")
+pub fn life_service(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (controller, service) = component("Service", "WorkService", "create")?
+            let channel = droid.obj(droid.system_service("notification")?,
+                "android/app/NotificationManager.getNotificationChannel(Ljava/lang/String;)Landroid/app/NotificationChannel;", [.Text { s: "work" }])?
+            // IMPORTANCE_LOW.
+            assert droid.int(channel, "android/app/NotificationChannel.getImportance()I", [])? == 2
+            // START_NOT_STICKY.
+            assert droid.int(service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I",
+                [.Obj { o: droid.NULL }, .Int { v: 0 }, .Int { v: 1 }])? == 2
+            let seen = droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Service;)Lorg/robolectric/shadows/ShadowService;",
+                [.Obj { o: service }])?.as_obj()
+            // Nothing is left to do: the engine stops it.
+            until("arrêt") { => try { droid.bool(seen, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])? } catch { e => droid.died(e) } }
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ServiceController.destroy()Lorg/robolectric/android/controller/ServiceController;", [])?
+            passed("RoboLife.serviceStartsAndStops")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboLife_journalIsShared")
+pub fn life_share(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            // The controller installs the provider of the manifest.
+            let provider = droid.Java.static_call("org/robolectric/Robolectric.setupContentProvider(Ljava/lang/Class;Ljava/lang/String;)Landroid/content/ContentProvider;",
+                [.Obj { o: droid.Java.class("top/supergeoff/dictee/FileShare")? }, .Text { s: "top.supergeoff.dictee.files" }])?.as_obj()
+            assert !provider.is_null()
+            let cache = droid.obj(droid.Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+            let folder = droid.Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: cache }, .Text { s: "export" }])?
+            assert droid.bool(folder, "java/io/File.mkdirs()Z", [])?
+            let file = droid.Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: folder }, .Text { s: "journal.txt" }])?
+            let out = droid.Java.make("java/io/FileOutputStream(Ljava/io/File;)", [.Obj { o: file }])?
+            droid.unit(out, "java/io/FileOutputStream.write([B)V", [.Bytes { b: std.bytes.of_str("ligne") }])?
+            droid.unit(out, "java/io/FileOutputStream.close()V", [])?
+
+            let resolver = droid.obj(droid.Java.app(), "android/content/Context.getContentResolver()L$RESOLVER;", [])?
+            let uri = droid.Java.static_call("android/net/Uri.parse(Ljava/lang/String;)Landroid/net/Uri;",
+                [.Text { s: "content://top.supergeoff.dictee.files/export/journal.txt" }])?.as_obj()
+            assert droid.text(resolver, "$RESOLVER.getType(Landroid/net/Uri;)Ljava/lang/String;", [.Obj { o: uri }])? == .Some("text/plain")
+            let cursor = droid.obj(resolver, "$RESOLVER.query(Landroid/net/Uri;[Ljava/lang/String;Landroid/os/Bundle;Landroid/os/CancellationSignal;)Landroid/database/Cursor;",
+                [.Obj { o: uri }, .Obj { o: droid.NULL }, .Obj { o: droid.NULL }, .Obj { o: droid.NULL }])?
+            assert droid.bool(cursor, "android/database/Cursor.moveToFirst()Z", [])?
+            assert droid.text(cursor, "android/database/Cursor.getString(I)Ljava/lang/String;", [.Int { v: 0 }])? == .Some("journal.txt")
+            assert droid.long(cursor, "android/database/Cursor.getLong(I)J", [.Int { v: 1 }])? == 5
+            droid.unit(cursor, "android/database/Cursor.close()V", [])?
+            let stream = droid.obj(resolver, "$RESOLVER.openInputStream(Landroid/net/Uri;)Ljava/io/InputStream;", [.Obj { o: uri }])?
+            assert droid.int(stream, "java/io/InputStream.read()I", [])? == 108
+            droid.unit(stream, "java/io/InputStream.close()V", [])?
+            passed("RoboLife.journalIsShared")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv const CONTROLLER: str = "org/robolectric/android/controller/ActivityController"
+priv const PARCEL: str = "android/os/Parcel"
+
+priv fn drive(controller: droid.Obj, step: str, bundle: Option<droid.Obj> = .None) needs { droid.Java } fails { droid.Thrown } {
+    let kind = if bundle is .Some(_) { "Landroid/os/Bundle;" } else { "" }
+    let args: Vec<droid.Arg> = if bundle is .Some(b) { [.Obj { o: b }] } else { [] }
+    let _ = droid.obj(controller, "$CONTROLLER.$step($kind)L$CONTROLLER;", args)?
+}
+
+/// The bytes that Android keeps of `bundle` once the process is dead, read again.
+priv fn through_death(bundle: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let out = droid.Java.static_call("$PARCEL.obtain()L$PARCEL;", [])?.as_obj()
+    droid.unit(out, "$PARCEL.writeBundle(Landroid/os/Bundle;)V", [.Obj { o: bundle }])?
+    let bytes = droid.Java.bytes(droid.obj(out, "$PARCEL.marshall()[B", [])?)
+    let back = droid.Java.static_call("$PARCEL.obtain()L$PARCEL;", [])?.as_obj()
+    let size = bytes.len().to_i32()
+    droid.unit(back, "$PARCEL.unmarshall([BII)V", [.Bytes { b: move bytes }, .Int { v: 0 }, .Int { v: size }])?
+    droid.unit(back, "$PARCEL.setDataPosition(I)V", [.Int { v: 0 }])?
+    droid.obj(back, "$PARCEL.readBundle(Ljava/lang/ClassLoader;)Landroid/os/Bundle;",
+        [.Obj { o: droid.obj(droid.Java.class("top/supergeoff/dictee/MainActivity")?, "java/lang/Class.getClassLoader()Ljava/lang/ClassLoader;", [])? }])?
+}
+
+/// The text of the view goes to the next activity through the Bundle alone.
+@export("Java_top_supergeoff_dictee_RoboLife_bundleGivesTheStateBack")
+pub fn life_bundle(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            put_property("robo.given", "")?
+            let (first, _) = component("Activity", "MainActivity", "setup")?
+            until("première vue") { => try { property("robo.given")? == .Some("rien") } catch { e => droid.died(e) } }
+            put_property("robo.save", "{\"essai\":1}")?
+            let bundle = droid.Java.make("android/os/Bundle()", [])?
+            for step in ["pause", "stop"] { drive(first, step)? }
+            drive(first, "saveInstanceState", .Some(bundle))?
+            drive(first, "destroy")?
+
+            let saved = through_death(bundle)?
+            let builder = "org/robolectric/Robolectric.buildActivity(Ljava/lang/Class;)L$CONTROLLER;"
+            let next = droid.Java.static_call(builder, [.Obj { o: droid.Java.class("top/supergeoff/dictee/MainActivity")? }])?.as_obj()
+            drive(next, "create", .Some(saved))?
+            drive(next, "start")?
+            drive(next, "restoreInstanceState", .Some(saved))?
+            for step in ["resume", "visible"] { drive(next, step)? }
+            until("vue suivante") { => try { property("robo.given")? == .Some("{\"essai\":1}") } catch { e => droid.died(e) } }
+            // An activity that Android did not save starts from nothing.
+            drive(next, "destroy")?
+            let _ = component("Activity", "MainActivity", "setup")?
+            until("vue neuve") { => try { property("robo.given")? == .Some("rien") } catch { e => droid.died(e) } }
+            passed("RoboLife.bundleGivesTheStateBack")?
+        } catch { e => droid.died(e) } }
+    } }
+}

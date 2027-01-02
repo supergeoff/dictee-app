@@ -1,0 +1,100 @@
+/// The draft of the synthesis settings and of the prompt: one operation at a time.
+namespace screens
+
+@derive(Eq, Copy)
+pub enum SynthesisOp { Service, Prompt, Test }
+
+@derive(Eq)
+pub struct SynthesisDraft {
+    pub base_url: str = "/v1"
+    pub model_name: str = ""
+    pub prompt: str = model.DEFAULT_SYNTHESIS_PROMPT
+    pub secret: str = ""
+    pub initialized: bool = false
+    pub running: Option<screens.SynthesisOp> = .None
+    pub message: Option<str> = .None
+    priv request: u64 = 0
+}
+
+@derive(Eq, Copy)
+pub enum SynthesisField { BaseUrl, Secret, ModelName, Prompt }
+
+pub fn SynthesisDraft.initialize(mut d: screens.SynthesisDraft, s: model.SynthesisSettings) {
+    if d.initialized { return }
+    d = screens.SynthesisDraft { base_url: s.base_url.clone(), model_name: s.model.clone(), prompt: s.prompt.clone(),
+        initialized: true }
+}
+
+pub fn SynthesisDraft.editable(d: screens.SynthesisDraft) -> bool { d.initialized && d.running is .None }
+
+/// Whether its fields react. Saving is too short to take the focus from them; a test does.
+fn SynthesisDraft.reacts(d: screens.SynthesisDraft) -> bool { d.initialized && !(d.running is .Some(.Test)) }
+
+pub fn SynthesisDraft.edit(mut d: screens.SynthesisDraft, field: screens.SynthesisField, value: str) {
+    if !d.editable() { return }
+    let text = value.clone()
+    match field {
+        .BaseUrl => d.base_url = text,
+        .Secret => d.secret = text,
+        .ModelName => d.model_name = text,
+        .Prompt => d.prompt = text,
+    }
+    d.message = .None
+}
+
+pub fn SynthesisDraft.operate(mut d: screens.SynthesisDraft, op: screens.SynthesisOp, request: u64) -> Option<screens.SettingsAsk> {
+    if !d.editable() { return .None }
+    let base_url = model.trim(d.base_url)
+    let model_name = model.trim(d.model_name)
+    if op != .Prompt && !state.is_valid_synthesis_base_url(base_url) {
+        d.message = .Some(state.INVALID_ADDRESS_MESSAGE.clone())
+        return .None
+    }
+    if op == .Prompt && model.is_blank(d.prompt) {
+        d.message = .Some("Le prompt ne peut pas être vide.")
+        return .None
+    }
+    d.running = .Some(op)
+    d.message = .None
+    d.request = request
+    let secret = screens.Secret { text: d.secret.clone() }
+    match op {
+        .Service => .Some(.SaveSynthesis { request, base_url: move base_url, model_name: move model_name, secret: move secret }),
+        .Test => .Some(.TestSynthesis { request, base_url: move base_url, model_name: move model_name,
+            prompt: d.prompt.clone(), secret: move secret }),
+        .Prompt => .Some(.SavePrompt { request, prompt: d.prompt.clone() }),
+    }
+}
+
+priv fn failure_reason(kind: Option<model.SynthesisFailureKind>) -> str {
+    let .Some(k) = kind else { return "Vérifie les réglages." }
+    match k {
+        .Transient => "La connexion au service de synthèse a échoué ou a expiré."
+        .Permanent => "La requête de synthèse a été refusée ou sa configuration est invalide."
+        .InvalidResponse => "La réponse du service de synthèse est invalide ou incomplète."
+        .Credential => "Clé de synthèse inaccessible ou invalide."
+    }
+}
+
+pub fn SynthesisDraft.finish(mut d: screens.SynthesisDraft, done: screens.SynthesisDone) {
+    let .Some(op) = d.running else { return }
+    if done.request != d.request { return }
+    d.running = .None
+    let message: str = match done.outcome {
+        .Done => match op {
+            .Test => "Test de synthèse réussi."
+            .Service => {
+                d.secret = ""
+                "Réglages de synthèse enregistrés"
+            }
+            .Prompt => "Prompt enregistré pour les prochaines synthèses."
+        }
+        .Interrupted => "Opération interrompue. Réessaie."
+        .Failed(kind) => match op {
+            .Test => "Test de synthèse échoué. ${failure_reason(kind)}"
+            .Prompt => "Impossible d’enregistrer le prompt. Réessaie."
+            .Service => "Impossible d’enregistrer les réglages de synthèse. Réessaie."
+        }
+    }
+    d.message = .Some(message.clone())
+}

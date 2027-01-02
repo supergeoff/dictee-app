@@ -1,0 +1,89 @@
+/// What the `ContentProvider` answers, in place of the `FileProvider` of androidx: only `cacheDir/export/`, under
+/// the path `export`.
+namespace droid
+
+priv const NAME: str = "_display_name"
+priv const SIZE: str = "_size"
+priv const FILE: str = "java/io/File"
+
+/// The part of a path of an address below the shared folder, unless it could leave it.
+pub fn shared_part(path: str) -> Option<str> {
+    if !path.starts_with("/export/") { return .None }
+    let rest: str = path["/export/".len()..].clone()
+    if rest.is_empty() { return .None }
+    for part in rest.split("/") { if part.is_empty() || part == "." || part == ".." { return .None } }
+    .Some(rest)
+}
+
+pub fn extension(name: str) -> str {
+    let dot = name.rfind(".") ?? { return "" }
+    name[dot + 1..].clone()
+}
+
+/// The `File` of an address of ours.
+priv fn file_of(uri: Obj) -> Option<Obj> needs { Java } fails { Thrown } {
+    let path = text(uri, "android/net/Uri.getPath()Ljava/lang/String;", [])? ?? ""
+    let .Some(part) = shared_part(path) else { return .None }
+    let cache = obj(Java.app(), "android/content/Context.getCacheDir()L$FILE;", [])?
+    let root = Java.make("$FILE(L$FILE;Ljava/lang/String;)", [.Obj { o: cache }, .Text { s: "export" }])?
+    let file = Java.make("$FILE(L$FILE;Ljava/lang/String;)", [.Obj { o: root }, .Text { s: part }])?
+    // A link must not lead out of the folder.
+    let canon = "$FILE.getCanonicalPath()Ljava/lang/String;"
+    if !(text(file, canon, [])? ?? "").starts_with("${text(root, canon, [])? ?? ""}/") { return .None }
+    .Some(file)
+}
+
+priv fn known(uri: Obj) -> Obj needs { Java } fails { Thrown } {
+    if file_of(uri)? is .Some(file) { return file }
+    fail Thrown { class: "java.io.FileNotFoundException" }
+}
+
+pub fn share_type(uri: Obj) -> str needs { Java } fails { Thrown } {
+    let name = text(known(uri)?, "$FILE.getName()Ljava/lang/String;", [])? ?? ""
+    let map = Java.static_call("android/webkit/MimeTypeMap.getSingleton()Landroid/webkit/MimeTypeMap;", [])?.as_obj()
+    let found = text(map, "android/webkit/MimeTypeMap.getMimeTypeFromExtension(Ljava/lang/String;)Ljava/lang/String;",
+        [.Text { s: extension(name) }])?
+    found ?? "application/octet-stream"
+}
+
+/// A `MatrixCursor` of one row with the name and the size, those of them that `projection` asks for.
+pub fn share_query(uri: Obj, projection: Obj) -> Obj needs { Java } fails { Thrown } {
+    let file = known(uri)?
+    let asked: Vec<str> = if projection.is_null() { [NAME.clone(), SIZE.clone()] } else { texts(projection) }
+    let columns: Vec<Obj> = []
+    let row: Vec<Obj> = []
+    for column in asked {
+        if column == NAME {
+            row.push(obj(file, "$FILE.getName()Ljava/lang/String;", [])?)
+        } else if column == SIZE {
+            let length = long(file, "$FILE.length()J", [])?
+            row.push(Java.static_call("java/lang/Long.valueOf(J)Ljava/lang/Long;", [.Long { v: length }])?.as_obj())
+        } else {
+            continue
+        }
+        columns.push(Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: column.clone() }])?)
+    }
+    let cursor = Java.make("android/database/MatrixCursor([Ljava/lang/String;I)",
+        [.Obj { o: Java.new_array("java/lang/String", columns)? }, .Int { v: 1 }])?
+    unit(cursor, "android/database/MatrixCursor.addRow([Ljava/lang/Object;)V", [.Obj { o: Java.new_array("java/lang/Object", row)? }])?
+    cursor
+}
+
+/// The `ParcelFileDescriptor` of the file, opened as `mode` says.
+pub fn share_open(uri: Obj, mode: Obj) -> Obj needs { Java } fails { Thrown } {
+    let kind = "android/os/ParcelFileDescriptor"
+    let bits = Java.static_call("$kind.parseMode(Ljava/lang/String;)I", [.Obj { o: mode }])?.as_int()
+    Java.static_call("$kind.open(L$FILE;I)L$kind;", [.Obj { o: known(uri)? }, .Int { v: bits }])?.as_obj()
+}
+
+pub fn share_delete(uri: Obj) -> i32 needs { Java } fails { Thrown } {
+    let .Some(file) = file_of(uri)? else { return 0 }
+    if bool(file, "$FILE.delete()Z", [])? { 1 } else { 0 }
+}
+
+/// The strings of a `String[]`.
+pub fn texts(array: Obj) -> Vec<str> needs { Java } {
+    let out: Vec<str> = []
+    for item in Java.items(array) { out.push(Java.text(item)) }
+    out
+}

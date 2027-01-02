@@ -1,0 +1,231 @@
+namespace box
+
+priv const NAME: str = "20260101120000"
+
+priv fn status_payload(noise: u8, segment: u8, backlight: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(52, 0)
+    out[9] = 100
+    out[39] = noise
+    out[41] = segment
+    out[42] = backlight
+    out
+}
+
+priv fn entry(name: str, size: i64) -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    for b in std.bytes.of_str(name) { out.push(b) }
+    for shift in [24i64, 16, 8, 0] { out.push((size >> shift).to_u8()) }
+    out
+}
+
+priv fn handshake_replies() needs { LinkFake } {
+    LinkFake.on(CMD_BIND_READ, [reply(CMD_BIND_READ, std.bytes.of_str("123456"))])
+    LinkFake.on(CMD_BIND, [reply(CMD_BIND, [0])])
+    LinkFake.on(CMD_SERIAL, [reply(CMD_SERIAL, std.bytes.of_str("SN01\0"))])
+    LinkFake.on(CMD_INFO, [reply(CMD_INFO, status_payload(9, 3, 0))])
+    LinkFake.on(CMD_TIME, [reply(CMD_TIME, [0])])
+    LinkFake.on(CMD_BEFORE_LIST, [reply(CMD_BEFORE_LIST, [0])])
+    LinkFake.on(CMD_LIST, [reply(CMD_LIST, entry(NAME, 24480)), reply(CMD_LIST, [2])])
+}
+
+priv fn sent() -> Vec<u8> needs { LinkFake } { [frame[3] for frame in LinkFake.written()] }
+
+/// The message of the failure, or an empty text.
+priv fn message_of<T>(r: Result<T, model.Failed>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(failure) => failure.message.clone()
+    }
+}
+
+test "handshake replays the pairing, journals and sets the clock" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        model.NowFake.set_offset(model.DateTime.from_stamp("20260102123456").map({ move t => t.to_ms() }) ?? 0)
+        handshake_replies()
+        let status = handshake()?
+        assert status.map({ move s => (s.noise, s.segment_duration) }) == .Some((9i32, 3i32))
+        assert sent() == [0x02, 0x03, 0x01, 0x05, 0x04]
+        assert model.hex(LinkFake.written()[4]) == "a00a0104061a01020c223872af"
+        let lines = model.LogFake.lines()
+        assert lines[0] == "BLE TX a00a01020061d3"
+        assert lines[1].starts_with("BLE RX a00a0102")
+        assert lines.contains("BLE identifiant d'appairage : 123456")
+        assert lines.contains("BLE numéro de série : SN01\0")
+        assert read_status()?.battery_percent == 100
+    }
+}
+
+test "an empty identifier and a refused pairing stop the session" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_BIND_READ, [reply(CMD_BIND_READ, [])])
+        LinkFake.on(CMD_BIND_READ, [reply(CMD_BIND_READ, [65])])
+        LinkFake.on(CMD_BIND, [reply(CMD_BIND, [1])])
+        LinkFake.on(CMD_BIND, [reply(CMD_BIND, [])])
+        assert message_of(try handshake()) == "identifiant d'appairage vide"
+        assert message_of(try handshake()) == "appairage refusé"
+        assert message_of(try handshake()) == "appairage refusé"
+    }
+}
+
+test "an invalid state does not block the handshake or the listing" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_INFO, [reply(CMD_INFO, Vec.filled<u8>(51, 0))])
+        handshake_replies()
+        assert handshake()?.is_none()
+        assert model.LogFake.lines().contains("BLE état du boîtier invalide : état du boîtier : 51 octets, 52 attendus")
+        assert list_records()?.len() == 1
+    }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_INFO, [reply(CMD_INFO, Vec.filled<u8>(51, 0))])
+        assert message_of(try read_status()) == "état du boîtier : 51 octets, 52 attendus"
+    }
+}
+
+test "a command without answer fails after 5 seconds, without retry" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        assert message_of(try handshake()) == "pas de réponse à 0x02"
+        assert model.Now.ms() == 5000
+        assert sent() == [0x02]
+    }
+}
+
+test "the delay is global: other notifications do not restart it" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        let audio = file_audio([1, 2, 3], 2000)
+        audio.push(raw_reply([1, 2], 2000))
+        audio.push(reply(CMD_TIME, [0], 500))
+        audio.push(reply(CMD_INFO, status_payload(0, 0, 0), 1000))
+        LinkFake.on(CMD_INFO, audio)
+        assert message_of(try read_status()) == "pas de réponse à 0x05"
+        assert model.Now.ms() == 5000
+        let lines = model.LogFake.lines()
+        assert lines.contains("BLE audio inattendu sur 0011204a : 3 octets ignorés")
+        assert lines.contains("BLE RX 0102 (trame invalide, ignorée)")
+        assert lines[lines.len() - 1].starts_with("BLE RX a00a0104")
+    }
+}
+
+test "a cut while waiting is reported, nothing is sent again" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_BACKLIGHT, [cut()])
+        assert message_of(try write_setting(.Backlight(true))) == "liaison Bluetooth coupée"
+        assert sent() == [0x1a]
+    }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_NOISE_REDUCTION, [reply(CMD_NOISE_REDUCTION, [0])])
+        LinkFake.on(CMD_INFO, [cut()])
+        assert message_of(try write_setting(.Noise(.Moyen))) == "liaison Bluetooth coupée"
+        assert sent() == [0x17, 0x05]
+    }
+}
+
+test "a setting is written, then read back even after a refusal" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_NOISE_REDUCTION, [reply(CMD_NOISE_REDUCTION, [1])])
+        LinkFake.on(CMD_INFO, [reply(CMD_INFO, status_payload(9, 0, 0))])
+        let result = write_setting(.Noise(.Moyen))?
+        assert !result.accepted
+        assert setting_applied(.Noise(.Moyen), result.status)
+        assert sent() == [0x17, 0x05]
+        assert LinkFake.written()[0][5] == 9
+        let lines = model.LogFake.lines()
+        assert lines[0] == "BLE réglage demandé : commande 0x17, valeur 0x09"
+        assert lines.contains("BLE réglage : statut 0x01")
+        assert lines[lines.len() - 1] == "BLE réglage : valeur relue 0x09"
+    }
+}
+
+test "duration and backlight writes" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_SEGMENT_DURATION, [reply(CMD_SEGMENT_DURATION, [0])])
+        LinkFake.on(CMD_BACKLIGHT, [reply(CMD_BACKLIGHT, [0])])
+        LinkFake.on(CMD_INFO, [reply(CMD_INFO, status_payload(0, 2, 1))])
+        let duration = write_setting(.Duration(.Heures2))?
+        assert duration.accepted && setting_applied(.Duration(.Heures2), duration.status)
+        let light = write_setting(.Backlight(true))?
+        assert light.accepted && setting_applied(.Backlight(true), light.status)
+        assert !setting_applied(.Backlight(false), light.status)
+        assert sent() == [0x16, 0x05, 0x1a, 0x05]
+        assert LinkFake.written()[0][5] == 2
+        assert LinkFake.written()[2][5] == 1
+    }
+}
+
+test "a setting without answer fails after 5 seconds" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        assert message_of(try write_setting(.Duration(.Heure1))) == "pas de réponse à 0x16"
+        assert model.Now.ms() == 5000
+        assert sent() == [0x16]
+    }
+}
+
+test "the listing follows 0x18 and keeps the order of the box" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_BEFORE_LIST, [reply(CMD_BEFORE_LIST, [])])
+        LinkFake.on(CMD_LIST, [
+            reply(CMD_LIST, entry(NAME, 5), 4000),
+            reply(CMD_LIST, entry("20260101090000", 6), 4000),
+            reply(CMD_LIST, entry(NAME, 5), 4000),
+            reply(CMD_LIST, [2], 4000),
+        ])
+        let records = list_records()?
+        assert [r.name.clone() for r in records] == [NAME.clone(), "20260101090000", NAME.clone()]
+        assert model.hex(LinkFake.written()[0]) == "a00a01180100ca00"
+        assert model.hex(LinkFake.written()[1]) == "a00a010a00a1d4"
+        let lines = model.LogFake.lines()
+        assert lines.contains("BLE 0x18 : statut ffffffff")
+        assert lines[lines.len() - 1] == "BLE liste : 3 enregistrements"
+    }
+}
+
+test "an incomplete or malformed listing gives nothing" {
+    let bad: Vec<Vec<u8>> = [[], [0], [1], [2, 0], Vec.filled<u8>(18, 0)]
+    for payload in bad {
+        provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+            LinkFake.on(CMD_BEFORE_LIST, [reply(CMD_BEFORE_LIST, [3])])
+            LinkFake.on(CMD_LIST, [reply(CMD_LIST, entry(NAME, 1)), reply(CMD_LIST, payload)])
+            assert message_of(try list_records()) == "liste incomplète : entrée mal formée"
+            assert model.LogFake.lines().contains("BLE 0x18 : statut 03")
+        }
+    }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+        LinkFake.on(CMD_BEFORE_LIST, [reply(CMD_BEFORE_LIST, [0])])
+        LinkFake.on(CMD_LIST, [reply(CMD_LIST, entry(NAME, 1))])
+        assert message_of(try list_records()) == "liste incomplète : pas de fin de liste"
+        assert model.Now.ms() == 5000
+    }
+}
+
+test "deletion returns the raw status after one exchange" {
+    for status in [0u8, 1, 255] {
+        provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+            LinkFake.on(CMD_DELETE, [reply(CMD_DELETE, [status])])
+            assert delete_record(NAME)? == status.to_i32()
+            assert sent() == [0x0d]
+            assert LinkFake.written()[0][5..19].to_vec() == std.bytes.of_str(NAME)
+            let lines = model.LogFake.lines()
+            assert lines[0] == "BLE TX ${model.hex(LinkFake.written()[0])}"
+            assert lines[1].starts_with("BLE RX a00a010d")
+        }
+    }
+}
+
+test "deletion refuses a malformed status, an invalid frame, silence and a cut" {
+    let good = device_frame(CMD_DELETE, [0])
+    let invalid = good.clone()
+    invalid[invalid.len() - 1] ^= 0xff
+    let cases: Vec<(Vec<Event>, str)> = [
+        ([reply(CMD_DELETE, [])], "réponse à 0x0d : statut mal formé"),
+        ([reply(CMD_DELETE, [0, 1])], "réponse à 0x0d : statut mal formé"),
+        ([raw_reply(invalid), raw_reply(good)], "réponse à 0x0d : trame invalide"),
+        ([], "pas de réponse à 0x0d"),
+        ([cut()], "liaison Bluetooth coupée"),
+    ]
+    for case in cases {
+        provide { Link.Memory, model.Now.Memory, model.Log.Memory } {
+            LinkFake.on(CMD_DELETE, case.0)
+            assert message_of(try delete_record(NAME)) == case.1
+            assert sent() == [0x0d]
+        }
+    }
+}

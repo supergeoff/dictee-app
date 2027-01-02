@@ -1,0 +1,14 @@
+/// Messages of disk errors.
+namespace model
+
+test "a disk error says what failed and why" {
+    let cases: [(std.sys.IoKind, str)] = [
+        (.NotFound, "fichier introuvable"),
+        (.Denied, "accès refusé"),
+        (.IsDir, "c'est un dossier"),
+        (.Other(28), "espace insuffisant"),
+        (.Other(123), "erreur 123"),
+        (.TimedOut, "erreur d'entrée-sortie"),
+    ]
+    for (kind, why) in cases { assert io_message("/d/a", kind) == "/d/a : $why" }
+}

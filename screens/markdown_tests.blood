@@ -1,0 +1,76 @@
+namespace screens
+
+/// The text on a line, then its marks in the order of their ends.
+priv fn md_dump(source: str) -> str {
+    let shown = markdown_text(source)
+    let marks = ""
+    for m in shown.marks {
+        let name = match m.kind {
+            .Bold => "b",
+            .Italic => "i",
+            .Code => "c",
+            .Link { url } => "a<$url>",
+            .Heading { level } => "h$level",
+            .Quote => "q",
+            .Bullet => "in",
+            .CodeBlock => "pre",
+        }
+        marks.push(" $name:${m.from}-${m.to}")
+    }
+    "${shown.text.replace("\n", "|")}¦$marks"
+}
+
+priv fn md_case(source: str, expected: str) -> str {
+    let got = md_dump(source)
+    if got == expected { "" } else { "\n${source.replace("\n", "⏎")} => $got !! $expected" }
+}
+
+test "titles, paragraphs, runs, quotes and code take their styles" {
+    let bad: Vec<str> = []
+    bad.push(md_case("# Bilan\n\nTout **va** *bien* et `x<y`.", "Bilan||Tout va bien et x<y.¦ h1:0-5 b:12-14 i:15-19 c:23-26"))
+    bad.push(md_case("> cité\n> encore\n\nsuite", "cité|encore||suite¦ q:0-11"))
+    bad.push(md_case("avant\n\n```\n  a <b>\n\n  c\n```\naprès", "avant||  a <b>||  c||après¦ pre:7-19"))
+    bad.push(md_case("a  \nb\n\n***\n\n🎉 **é**", "a|b||———||🎉 é¦ b:13-14"))
+    assert std.text.join(bad, "") == ""
+}
+
+test "lists keep their bullets and numbers, and indent those inside" {
+    let bad: Vec<str> = []
+    bad.push(md_case("intro\n- un\n- **deux**\n    - trois\n\nfin", "intro||• un|• deux|• trois||fin¦ b:14-18 in:19-26"))
+    bad.push(md_case("3. a\n4. b\n   1. c", "3. a|4. b|1. c¦ in:10-14"))
+    bad.push(md_case("- a\n\n- b\n\n  suite", "• a|• b||suite¦"))
+    bad.push(md_case("-\n- x", "• |• x¦"))
+    assert std.text.join(bad, "") == ""
+}
+
+test "only web and mail links open, the others keep their address in sight" {
+    let bad: Vec<str> = []
+    bad.push(md_case("[ici](https://x.y/a?b=1&c=2) <a@b.co>", "ici a@b.co¦ a<https://x.y/a?b=1&c=2>:0-3 a<mailto:a@b.co>:4-10"))
+    bad.push(md_case("[a](notes.md) [b](javascript:alert(1)) ![c](u.png)", "a (notes.md) b c (u.png)¦"))
+    assert std.text.join(bad, "") == ""
+}
+
+test "a table, raw HTML and what md leaves out show as they were written" {
+    let bad: Vec<str> = []
+    bad.push(md_case("| a | b |\n|---|---|\n| 1 | 2 | 3 |", "| a | b |;|---|---|;| 1 | 2 | 3 |¦".replace(";", "|")))
+    bad.push(md_case("<b onclick=\"x\">a</b> &amp; &lt;", "<b onclick=\"x\">a</b> & <¦"))
+    bad.push(md_case("~~non~~ - [x]", "~~non~~ - [x]¦"))
+    bad.push(md_case("", "¦"))
+    bad.push(md_case("[r]: https://x.y", "[r]: https://x.y¦"))
+    assert std.text.join(bad, "") == ""
+}
+
+/// The text comes from a server.
+test "no text, long or ill formed, stops the reading" {
+    for unit in [">", "- ", "[", "*", "`", "<", "![", "[a](", "> - ", "#", "|a", "&", "\\", "\u{0}", "🎉\n"] {
+        let s = ""
+        for _ in 0u64..20000u64 { s.push(unit) }
+        assert markdown_text(s).text != ""
+    }
+    let deep = ""
+    for i in 0u64..1000u64 {
+        for _ in 0u64..std.num.min<u64>(i, 100u64) { deep.push("  ") }
+        deep.push("- x\n")
+    }
+    assert markdown_text(deep).text != ""
+}

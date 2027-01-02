@@ -1,0 +1,113 @@
+namespace box
+
+priv const A: str = "20261117120000"
+priv const B: str = "20261117120100"
+priv const C: str = "20261117120200"
+
+priv fn listing(names: [str]) -> Result<Vec<model.Entry>, model.Failed> {
+    .Ok([model.Entry { name: n.clone(), size: 1, flag: 1 } for n in names])
+}
+
+priv fn broken(message: str, why: model.Why = .Session) -> model.Failed { model.Failed { why, message: message.clone() } }
+
+priv fn answer(n: i32) -> Result<i32, model.Failed> { .Ok(n) }
+
+priv fn done() -> Result<(), model.Failed> { .Ok(()) }
+
+priv fn note(line: str) needs { model.Log } { model.Log.add(.App, line) }
+
+test "names are deleted once, the listing read after each, a refusal continues" {
+    provide { model.Log.Memory } {
+        let result = run_deletion(
+            [A.clone(), B.clone(), A.clone()],
+            { name =>
+                note("delete $name")
+                answer(if name == B { 1 } else { 0 })
+            },
+            { =>
+                let calls = model.LogFake.lines()
+                note("list")
+                if calls[calls.len() - 1].ends_with(B) { listing([]) } else { listing([B.clone()]) }
+            },
+            { entries =>
+                note("apply ${entries.len()}")
+                done()
+            },
+        )?
+        assert result.confirmed == [A.clone()]
+        assert result.refused.len() == 1 && result.refused.get_cloned(B) == .Some(1i32)
+        assert result.unverified.is_empty() && result.untreated.is_empty() && result.error.is_none()
+        assert model.LogFake.lines() == ["APP delete $A", "APP list", "APP apply 1", "APP delete $B", "APP list", "APP apply 0"]
+    }
+}
+
+test "a name still listed after a success stops the batch" {
+    provide { model.Log.Memory } {
+        let result = run_deletion([A.clone(), B.clone()], { name =>
+            note(name)
+            answer(0)
+        }, { => listing([A.clone()]) }, { _ =>
+            note("applied")
+            done()
+        })?
+        assert result.unverified == [A.clone()] && result.untreated == [B.clone()] && result.confirmed.is_empty()
+        assert result.error == .Some("suppression non vérifiée : $A est encore présent sur le boîtier")
+        assert model.LogFake.lines() == ["APP $A", "APP applied"]
+    }
+}
+
+test "a refusal of a name still listed lets the next one go" {
+    let result = run_deletion([A.clone(), B.clone()], { name => answer(if name == A { 1 } else { 0 }) }, { => listing([A.clone()]) }, { _ => done() })?
+    assert result.refused.get_cloned(A) == .Some(1i32)
+    assert result.confirmed == [B.clone()]
+}
+
+test "a failure of the deletion, the listing or its saving stops without retry" {
+    for step in 0u64..3 {
+        let sent: Vec<str> = []
+        let lists: u64 = 0
+        let applied: u64 = 0
+        let result = run_deletion(
+            [A.clone(), B.clone(), C.clone()],
+            { name =>
+                sent.push(name.clone())
+                if step == 0 && name == B { Result<i32, model.Failed>.Err(broken("liaison coupée")) } else { answer(0) }
+            },
+            { =>
+                lists += 1
+                if step == 1 && lists == 2 {
+                    Result<Vec<model.Entry>, model.Failed>.Err(broken("liaison coupée"))
+                } else {
+                    listing([C.clone()])
+                }
+            },
+            { _ =>
+                applied += 1
+                if step == 2 && applied == 2 { Result<(), model.Failed>.Err(broken("liaison coupée")) } else { done() }
+            },
+        )?
+        assert result.confirmed == [A.clone()] && result.unverified == [B.clone()] && result.untreated == [C.clone()]
+        assert result.error == .Some("liaison coupée")
+        assert sent == [A.clone(), B.clone()]
+    }
+}
+
+test "a refusal survives a failed listing" {
+    let result = run_deletion([A.clone(), B.clone()], { _ => answer(1) }, { => .Err(broken("liste incomplète")) }, { _ => done() })?
+    assert result.refused.get_cloned(A) == .Some(1i32)
+    assert result.unverified.is_empty() && result.untreated == [B.clone()]
+}
+
+test "a cancellation goes up without a result" {
+    let sent: Vec<str> = []
+    let cancelled = try {
+        let _ = run_deletion([A.clone(), B.clone()], { name =>
+            sent.push(name.clone())
+            .Err(broken("annulé", .Cancelled))
+        }, { => listing([]) }, { _ => done() })?
+        false
+    } catch {
+        model.Failed { why, .. } => why == .Cancelled
+    }
+    assert cancelled && sent == [A.clone()]
+}

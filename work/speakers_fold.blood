@@ -1,0 +1,20 @@
+/// Comparison of names without case nor accents.
+namespace work
+
+/// The canonical decomposition without its nonspacing marks, in lower case. Both sigmas are one letter.
+priv fn fold(text: str) -> str {
+    let out = ""
+    for c in text.chars() { push_base(mut out, c) }
+    std.text.lower(out).replace("ς", "σ")
+}
+
+priv fn push_base(mut out: str, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .Some(.Pair(a, b)) => {
+            push_base(mut out, a)
+            push_base(mut out, b)
+        }
+        .Some(.Single(a)) => push_base(mut out, a)
+        .None => if std.text.mark_kind(c) != .Some(.Nonspacing) { std.text.push_char(mut out, c) }
+    }
+}

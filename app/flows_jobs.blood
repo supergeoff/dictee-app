@@ -1,0 +1,158 @@
+/// The requests of the screens, and what runs for each on its own task.
+namespace app
+
+/// What a screen asks: what is immediate is done here, the rest is returned as jobs. Engine thread.
+pub fn ask_screen(core: app.Core, move msg: screens.Msg) -> Vec<app.Job>
+needs { app.BoxHost, app.Phone, app.Google, model.Now, model.Log, model.Bell } {
+    match msg {
+        .Retry => []
+        .SetTheme { theme } => [.SetTheme { theme }]
+        .Connect => one_core(connect_box(core))
+        .Refresh => [.Core { job: .Refresh }]
+        .Search => open_search(core)
+        .Associate { name, address } => {
+            core.live.update({ mut v => v.search = .None })
+            [.Core { job: associate(core, name, address) }]
+        }
+        .CancelSearch => {
+            core.live.update({ mut v => v.search = .None })
+            one_core(cancel_search(core))
+        }
+        .SearchAgain => [new_search(core)]
+        .RequestDeletion { mode, names } => {
+            request_deletion(core, mode, names.clone())
+            []
+        }
+        .ConfirmDeletion => one_core(confirm_deletion(core))
+        .CancelDeletion => { cancel_deletion(core)
+            [] }
+        .ProcessOne { name } => process_one(core, name)
+        .Recover { names } => [.Core { job: .Recover { names: .Some(names.clone()), process_after: false } }]
+        .Transcribe { names } => [.Flow { job: .Transcribe { names: .Some(names.clone()), request: .Missing, announce: false, resume: false } }]
+        .Send { names, customize } => one_flow(send(core, names.clone(), customize))
+        .ConfirmDriveSend { formats, names } => one_flow(confirm_send(core, formats.clone(), names.clone()))
+        .CancelDriveSend => { cancel_send(core)
+            [] }
+        .NoticeShown => { dismiss_notice(core)
+            [] }
+        .Settings { ask } => ask_settings(core, ask.clone())
+        .ShowRecording { name } => { show_recording(core, name.clone())
+            [] }
+        // The player belongs to the engine thread.
+        .PlayerToggle | .PlayerSeek { .. } | .PlayFrom { .. } => []
+        .CancelTranscription { name } => [.Flow { job: .CancelTranscription { name: name.clone() } }]
+        .RetrySynthesis { local_id } => [.Flow { job: .RetrySynthesis { id: local_id.clone() } }]
+        .Redo { name, request } =>
+            [.Flow { job: .Transcribe { names: .Some([name.clone()]), request, announce: false, resume: false } }]
+        .ResumeTranscription { name } =>
+            [.Flow { job: .Transcribe { names: .Some([name.clone()]), request: .Missing, announce: false, resume: true } }]
+        .RenameSpeakers { name, renames } => [.Flow { job: .Rename { name: name.clone(), renames: renames.clone() } }]
+    }
+}
+
+/// The sheet needs the permissions first; a reading of the box asks for them.
+fn open_search(core: app.Core) -> Vec<app.Job> needs { app.Phone, model.Bell } {
+    if !app.Phone.has_bluetooth() {
+        ask_bluetooth(core, .OpenSearch)
+        return []
+    }
+    [new_search(core)]
+}
+
+fn new_search(core: app.Core) -> app.Job needs { model.Bell } {
+    let _ = start_search(core)
+    let round = core.live.with({ mut v =>
+        v.search_round += 1
+        v.search = .Some(screens.BoxSearch {})
+        v.search_round
+    })
+    model.Bell.ring()
+    .Flow { job: .Search { round } }
+}
+
+/// What only moves a page is done here; the rest is the same request, on its own task.
+priv fn ask_settings(core: app.Core, move ask: screens.SettingsAsk) -> Vec<app.Job>
+needs { app.Phone, model.Now, model.Bell } {
+    let job: app.FlowJob = match ask {
+        .SetBoxSetting { setting } => return one_core(set_box_setting(core, setting))
+        .ChoosePhoneFolder => { choose_phone_folder(core)
+            return [] }
+        .OpenDriveFolders => {
+            core.live.update({ mut v =>
+                v.folders_open = true
+                v.settings.folder_access = .None
+            })
+            .CheckFolders
+        }
+        .LeaveDriveFolders => { core.live.with({ mut v => v.folders_open = false })
+            return [] }
+        .UseDefaultFolder => .Folders { action: .UseDefault }
+        .CreateFolder { name } => .Folders { action: .Create { name: name.clone() } }
+        .OpenJournal => { open_journal(core)
+            .ReadJournal }
+        .LeaveJournal => { leave_journal(core)
+            return [] }
+        _ => .Settings { ask: ask.clone() }
+    }
+    [.Flow { job: move job }]
+}
+
+/// Runs a job on its own task. What it does not handle is journalised and stops nothing else.
+pub fn run_flow_job(core: app.Core, flows: app.Flows, job: app.FlowJob) -> Vec<app.Job> needs { FlowMachine } {
+    let next: Vec<app.Job> = []
+    try {
+        match job {
+            .Settings { ask: .SetDriveEnabled { on } } => next = set_drive_enabled(core, on)
+            .Settings { ask: .ChooseFolder { id } } => next = choose_folder(core, id)
+            .Settings { ask: .ForgetFolder { id } } => next = forget_folder(core, id)
+            .Settings { ask } => changed_setting(core, flows, ask)?
+            _ => flow(core, flows, job)?
+        }
+    } catch {
+        e => if e.why != .Cancelled { model.Log.error(.App, e.message) }
+    }
+    next
+}
+
+priv fn changed_setting(core: app.Core, flows: app.Flows, ask: screens.SettingsAsk) needs { FlowMachine } fails { model.Failed } {
+    match ask {
+        .SetDriveSendFormat { kind, enabled } => set_drive_format(core, kind, enabled)
+        .OpenPicker => open_picker(core)?
+        .DisconnectGoogle => disconnect_google(core)?
+        .SetAutoProcess { enabled } => set_auto_process(core, enabled)
+        .RenameSpeaker { old, new } => rename_speaker_name(core, old, new)
+        .RemoveSpeaker { name } => remove_speaker_name(core, name)
+        .SaveTranscription { request, settings, secret } => save_transcription(core, flows, request, settings, secret.text)
+        .SaveSynthesis { request, base_url, model_name, secret } =>
+            save_synthesis(core, flows, request, base_url, model_name, secret.text)
+        .TestSynthesis { request, base_url, model_name, prompt, secret } =>
+            test_synthesis(core, flows, request, base_url, model_name, prompt, secret.text)
+        .SavePrompt { request, prompt } => save_prompt(core, flows, request, prompt)
+        .ClearJournal => clear_journal()
+        .CopyJournal { text } => app.Screenless.copy(text)
+        .ExportJournal => export_journal()
+        // Done by `ask_settings` or by `run_flow_job`.
+        .SetBoxSetting { .. } | .ChoosePhoneFolder | .SetDriveEnabled { .. } | .OpenDriveFolders | .LeaveDriveFolders
+        | .ChooseFolder { .. } | .UseDefaultFolder | .ForgetFolder { .. } | .CreateFolder { .. } | .OpenJournal | .LeaveJournal => {}
+    }
+}
+
+priv fn flow(core: app.Core, flows: app.Flows, job: app.FlowJob) needs { FlowMachine } fails { model.Failed } {
+    match job {
+        .Transcribe { names, request, announce, resume } => transcribe(core, flows, names.clone(), request, announce, resume)?
+        .CancelTranscription { name } => cancel_transcription(core, flows, name)?
+        .RetrySynthesis { id } => retry_synthesis(core, flows, id)?
+        .Rename { name, renames } => rename_speakers(core, flows, name, renames.clone())?
+        .Follow => requested_follow(core, flows)?
+        .SendNow { request, folder, displayed } => send_now(core, request.clone(), folder.clone(), displayed.clone())?
+        .DriveGranted => drive_granted(core)?
+        .FolderChanged => folder_changed(core)?
+        .Folders { action } => folder_action(core, action.clone())?
+        .CheckFolders => check_folders(core)
+        .ReadJournal => read_journal(core)
+        // Taken by `run_flow_job`.
+        .Settings { .. } => {}
+        .Search { round } => search_boxes(core, round)
+        .ReadRecord { name, md, vtt } => read_record(core, name, md.clone(), vtt.clone())
+    }
+}

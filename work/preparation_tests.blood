@@ -1,0 +1,66 @@
+namespace work
+
+priv fn ready() -> model.TranscriptionSettings {
+    model.TranscriptionSettings { base_url: "https://example.invalid/v1", language: "fr", credential_ref: .Some("key-ref"), glossary: "NeMo" }
+}
+
+priv fn llm() -> model.SynthesisSettings {
+    model.SynthesisSettings { base_url: "https://llm.invalid/v1", model: "m", credential_ref: .Some("s") }
+}
+
+priv fn prepare(settings: model.TranscriptionSettings, selected: Option<Vec<str>>) -> Vec<model.TranscriptionTask>
+needs { model.Folder, model.Ids } fails { model.Failed } {
+    prepare_tasks("f", settings, Map.new(), selected, model.SynthesisSettings {}, .Missing, [])?
+}
+
+test "a preparation freezes folder, fingerprint, settings and glossary" {
+    provide { model.Folder.Memory, model.Ids.Memory } {
+        model.FolderFake.put("f", "Note-20261111090000.mp3", std.bytes.of_str("abc"))
+        model.FolderFake.put("f", "Note-20261111120000.mp3", std.bytes.of_str("abc"))
+        model.FolderFake.put("f", "Note-20261111120000.vtt", std.bytes.of_str("old"))
+        let tasks = prepare(ready(), .None)?
+        assert tasks.len() == 1
+        let t = tasks[0]
+        assert t.recording_name == "20261111090000" && t.vtt_name == "Note-20261111090000.vtt"
+        assert t.mp3_sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert t.server_address == "https://example.invalid/v1" && t.encrypted_key_ref == "key-ref"
+        assert t.glossary == "NeMo" && t.phase == .Pending && !t.replace_vtt
+        assert prepare(ready(), .Some(Vec.new()))?.is_empty()
+    }
+}
+
+test "a missing key or address stops a transcription, never a lone MD" {
+    provide { model.Folder.Memory, model.Ids.Memory } {
+        model.FolderFake.put("f", "Note-20261111090000.mp3", std.bytes.of_str("abc"))
+        let no_key = try prepare(model.TranscriptionSettings { base_url: "https://example.invalid/v1" }, .None)
+        assert no_key.is_err()
+        let no_server = try prepare(model.TranscriptionSettings { credential_ref: .Some("k") }, .None)
+        assert no_server.is_err()
+        model.FolderFake.put("f", "Note-20261111090000.vtt", std.bytes.of_str("old"))
+        assert prepare(model.TranscriptionSettings {}, .None)?.is_empty()
+    }
+}
+
+test "automatic preparation says complete, unconfigured or prepared" {
+    provide { model.Folder.Memory, model.Ids.Memory } {
+        model.FolderFake.put("f", "Note-20261111090000.mp3", std.bytes.of_str("abc"))
+        let name = "20261111090000"
+        let first = prepare_automatic("f", ready(), Map.new(), name, llm())?
+        if first is .Prepared { task } {
+            assert task.synthesis.is_some()
+            if task.synthesis is .Some(w) { assert w.phase == .WaitingVtt }
+        } else {
+            assert false
+        }
+        model.FolderFake.put("f", "Note-20261111090000.vtt", std.bytes.of_str("WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n"))
+        assert prepare_automatic("f", ready(), Map.new(), name, model.SynthesisSettings {})? == .MdUnconfigured
+        let md_only = prepare_automatic("f", ready(), Map.new(), name, llm())?
+        if md_only is .Prepared { task } {
+            assert task.phase == .Synthesizing && task.mp3_sha256 == ""
+        } else {
+            assert false
+        }
+        model.FolderFake.put("f", "Note-20261111090000.md", std.bytes.of_str("x"))
+        assert prepare_automatic("f", ready(), Map.new(), name, llm())? == .Complete
+    }
+}

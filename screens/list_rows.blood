@@ -1,0 +1,76 @@
+/// The lines of the list, computed once per model: `app.build_model` calls this and fills `Model.rows`.
+namespace screens
+
+pub struct ListSource {
+    pub recordings: Vec<model.Recording>
+    pub local: model.LocalState
+    pub busy: model.Busy = model.Busy {}
+    pub drive: Option<model.DriveListing> = .None
+    /// The box is connected and nothing is being recovered.
+    pub connected: bool = false
+    /// The service, model, prompt and key of the synthesis are all set.
+    pub synthesis_configured: bool = false
+    /// What the MD of each recording was made from, read off the folder; absent without an MD.
+    pub provenance: Map<str, model.ProvenanceStatus> = Map.new()
+    pub document_hashes: Map<str, str> = Map.new()
+    pub today: model.Date
+}
+
+priv fn step_state(s: model.PipelineStatus) -> screens.StepState {
+    match s {
+        .Done => .Done,
+        .Running => .Running,
+        .Waiting => .Waiting,
+        .Todo => .Todo,
+        .Error => .Error,
+    }
+}
+
+priv fn stage_title(s: model.PipelineStage) -> str {
+    match s {
+        .Phone => "Téléphone",
+        .Vtt => "VTT",
+        .Md => "MD",
+        .Drive => "Drive",
+    }
+}
+
+priv fn entry(src: screens.ListSource, r: model.Recording) -> screens.ListEntry needs { model.Now } {
+    let provenance: model.ProvenanceStatus = if r.phone_files.md is .Some(_) {
+        src.provenance.lookup(r.name) ?? .Unknown
+    } else {
+        .Unknown
+    }
+    let p = records.calculate_pipeline(model.PipelineInput {
+        recording: r.clone(), local: src.local.clone(), busy: src.busy.clone(), drive: src.drive.clone(),
+        connected: src.connected, synthesis_configured: src.synthesis_configured, provenance,
+        document_hashes: src.document_hashes.clone(),
+    })
+    let date = (model.DateTime.from_stamp(r.name) ?? model.DateTime.from_ms(0)).date
+    let size = "${records.format_duration(records.duration_seconds(r.size))} · ${records.format_size(r.size)}"
+    let subject = src.local.recording_subjects.get_cloned(r.name)
+    let title: str = ""
+    let detail: str = ""
+    if subject is .Some(known) {
+        title = known.clone()
+        detail = "${records.detail_title(r.r#type, r.name) ?? r.name.clone()} · $size"
+    } else {
+        title = records.row_title(r.r#type, r.name) ?? r.name.clone()
+        detail = size
+    }
+    if p.badge == "En attente" && p.queue_rank is .Some(rank) { detail = "$detail · ${rank}e dans la file" }
+    screens.ListEntry {
+        name: r.name.clone(), date, day: records.day_label(date, src.today), title, detail, badge: p.badge.clone(),
+        steps: [(step_state(s.status), "${stage_title(s.stage)} : ${s.label}") for s in p.steps],
+        call: r.r#type == .Call,
+        on_box: records.filter_matches(.Box, r, src.drive),
+        on_phone: records.filter_matches(.Phone, r, src.drive),
+        on_drive: records.filter_matches(.Drive, r, src.drive),
+    }
+}
+
+pub fn list_rows(src: screens.ListSource) -> Vec<screens.ListEntry> needs { model.Now } {
+    let out: Vec<screens.ListEntry> = []
+    for r in src.recordings { out.push(entry(src, r)) }
+    out
+}

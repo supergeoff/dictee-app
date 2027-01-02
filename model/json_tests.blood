@@ -1,0 +1,49 @@
+namespace model
+
+test "the default synthesis prompt does not change, byte for byte" {
+    assert DEFAULT_SYNTHESIS_PROMPT.len() == 953
+    assert sha256_hex(std.bytes.of_str(DEFAULT_SYNTHESIS_PROMPT)) == "b49daa9f3bd2c7e3d32a676fca06e31c541f9f1350f81d1d655362f9abcd9afb"
+    assert SynthesisSettings {}.prompt == DEFAULT_SYNTHESIS_PROMPT
+}
+
+test "every field is written in order, absences as null" {
+    let entry = Entry { name: "20261030160502", size: 8 }
+    assert std.json.encode(entry) == r#"{"name":"20261030160502","size":8,"flag":-1}"#
+    assert std.json.encode(PhoneFiles {}) == r#"{"mp3":null,"vtt":null,"md":null}"#
+    let file = RecordFile { r#type: .Call, name: "n", kind: .Mp3 }
+    assert std.json.encode(file) == r#"{"type":"Call","name":"n","kind":"MP3"}"#
+}
+
+test "variants are a name, or a name with its fields" {
+    let states: Vec<DisplayState> = [.Ready, .Error { message: "x" }, .Transcribing { percent: .None }]
+    assert std.json.encode(states) == r#"["Ready",{"Error":{"message":"x"}},{"Transcribing":{"percent":null}}]"#
+    assert std.json.encode(LinkStatus.None) == r#""None""#
+    let failed = Failed { why: .Http { code: 502 }, message: "m" }
+    assert std.json.encode(failed) == r#"{"why":{"Http":{"code":502}},"message":"m","detail":""}"#
+    let content = Content.Bytes { bytes: [1, 2] }
+    assert std.json.encode(content) == r#"{"Bytes":{"bytes":[1,2]}}"#
+}
+
+test "the empty state has its defaults and reads back" {
+    let empty = LocalState {}
+    assert empty.theme == .System
+    assert empty.drive_send_choice == .AllFiles
+    assert empty.drive_send_formats == [.Vtt]
+    assert empty.transcription_settings.base_url == "/v1"
+    assert empty.transcription_settings.model == "dictee-diarize"
+    assert empty.synthesis_settings.base_url == "/v1"
+    let back = std.json.decode<LocalState>(std.json.encode(empty))?
+    assert back == empty
+}
+
+test "maps keep their insertion order" {
+    let listing = DriveListing { files: Map.new() }
+    listing.files.insert("b", 2)
+    listing.files.insert("a", 1)
+    assert std.json.encode(listing) == r#"{"files":{"b":2,"a":1},"entries":[]}"#
+}
+
+test "the labels of a progress" {
+    assert Progress { kind: .Recovery, index: 1, total: 2, percent: 40 }.label() == "Récupération 1/2 · 40 %"
+    assert Progress { kind: .Send, index: 1, total: 2, percent: UNKNOWN_PERCENT }.label() == "Envoi 1/2"
+}

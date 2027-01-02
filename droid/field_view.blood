@@ -1,0 +1,25 @@
+/// The native editor of `ui.android` over the field being edited. Everything here runs on the main thread.
+namespace droid
+
+priv const FIELD: str = "org/bloodlang/ui/BloodEditor"
+priv const FIELD_TEXT: str = "android/widget/TextView"
+priv const FIELD_VIEW: str = "android/view/View"
+
+/// Follows the text of the editor of `host`, the view in the frame `frame`.
+fn watch_editor(host: Obj, frame: i32) needs { Java } fails { Thrown } {
+    let watcher = Java.make("top/supergeoff/dictee/Typing(J)", [.Long { v: frame.to_i64() }])?
+    unit(editor_of(host)?, "$FIELD_TEXT.addTextChangedListener(Landroid/text/TextWatcher;)V", [.Obj { o: watcher }])?
+}
+
+fn editor_of(host: Obj) -> Obj needs { Java } fails { Thrown } { Java.field(host, "org/bloodlang/ui/BloodView.editor:L$FIELD;")?.as_obj() }
+
+/// `afterTextChanged`. Keeps every letter of a key masked: Android shows the last one typed for 1.5 s, on the screen
+/// and to the screen reader, by the only span that is a `Handler`.
+pub fn field_typed(text: Obj) needs { Java } fails { Thrown } {
+    let shown = obj(text, "android/text/Editable.getSpans(IILjava/lang/Class;)[Ljava/lang/Object;",
+        [.Int { v: 0 }, .Int { v: int(text, "android/text/Editable.length()I", [])? }, .Obj { o: Java.class("android/os/Handler")? }])?
+    for span in Java.items(shown) { unit(text, "android/text/Editable.removeSpan(Ljava/lang/Object;)V", [.Obj { o: span }])? }
+}
+
+/// The long press: the settings of the phone may silence it, and it needs no permission.
+pub fn feel_long_press(view: Obj) needs { Java } fails { Thrown } { let _ = bool(view, "$FIELD_VIEW.performHapticFeedback(I)Z", [.Int { v: 0 }])? }

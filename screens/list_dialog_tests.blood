@@ -1,0 +1,332 @@
+/// The action bar, the dialogs, the notice and the search of a box.
+namespace screens
+
+test "without Drive there is no bar; with it, the cloud button sends and holds to choose" {
+    provide { ui.WindowHost } {
+        assert !says(opened(full()), "Appui long sur Envoyer : choisir les formats")
+        let s = opened(list_driven())
+        assert says(s, "Appui long sur Envoyer : choisir les formats")
+        press(mut s, "Envoyer dans le cloud (2)", T0)
+        assert taken(mut s)[0u64] == screens.Msg.Send { names: .None, customize: false }
+        hold_on(mut s, "Envoyer dans le cloud (2)", T0 + SEC)
+        let long = taken(mut s)
+        assert long.len() == 1u64 && long[0u64] == screens.Msg.Send { names: .None, customize: true }
+        let busy = list_driven()
+        busy.sending = true
+        show(mut s, move busy, T0 + 3u64 * SEC)
+        press(mut s, "Envoi…", T0 + 4u64 * SEC)
+        assert taken(mut s).len() == 0u64
+    }
+}
+
+test "a long press is felt, even for nothing in a selection; neither a tap, a button that is off nor the reader is" {
+    provide { ui.WindowHost } {
+        let s = opened(list_driven())
+        press(mut s, "Envoyer dans le cloud (2)", T0)
+        assert !s.long_pressed
+        for (i, name) in [(1u64, "Envoyer dans le cloud (2)"), (2u64, line_a()), (3u64, line_b())] {
+            hold_on(mut s, name, T0 + i * 2u64 * SEC)
+            assert std.mem.replace(mut s.long_pressed, false)
+        }
+        let s = opened(list_driven())
+        let nodes: Vec<ui.engine.A11yNode> = []
+        ui.ios.visible(s.surface.inner.window, mut nodes)
+        for n in nodes {
+            if screens.label_of(s.surface.inner.window, ui.Id { bits: n.id }) == "Envoyer dans le cloud (2)" { reader_act(mut s, n.id, ui.android.LONG_CLICK, "") }
+        }
+        assert taken(mut s)[0u64] == screens.Msg.Send { names: .None, customize: true } && !s.long_pressed
+        let busy = list_driven()
+        busy.sending = true
+        show(mut s, move busy, T0 + 3u64 * SEC)
+        hold_on(mut s, "Envoi…", T0 + 4u64 * SEC)
+        assert !s.long_pressed
+    }
+}
+
+test "the bar of a selection recovers and makes the documents, then closes" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        hold_on(mut s, line_a(), T0)
+        // The hint shows even without Drive (bug 1), and no send button does.
+        assert says(s, "Appui long sur Envoyer : choisir les formats") && !says(s, "Envoyer (1)")
+        press(mut s, "Récupérer (1)", T0 + 2u64 * SEC)
+        assert taken(mut s)[0u64] == screens.Msg.Recover { names: [A] }
+        assert s.shown.list.checked.is_empty()
+        hold_on(mut s, line_b(), T0 + 3u64 * SEC)
+        press(mut s, "VTT + MD (1)", T0 + 5u64 * SEC)
+        assert taken(mut s)[0u64] == screens.Msg.Transcribe { names: [B] }
+        assert s.shown.list.checked.is_empty()
+    }
+}
+
+test "at twice the size, the bar of a selection leaves the list its place and scrolls to its last button" {
+    provide { ui.WindowHost } {
+        for (w, h) in [(320i32, 569i32), (360i32, 640i32)] {
+            let s = opened(full())
+            hold_on(mut s, line_a(), T0)
+            sized(mut s, w, h, T0 + 2u64 * SEC)
+            enlarged(mut s, 2.0, T0 + 3u64 * SEC)
+            let line = nodes_of(s, line_a())
+            assert ("$w", line.len() == 1u64 && line[0u64].h >= TOUCH) == ("$w", true)
+            wheel(mut s, h - 60i32, 2000, T0 + 4u64 * SEC)
+            let last = nodes_of(s, "Libérer l'espace")
+            assert ("$w", last.len() == 1u64 && last[0u64].h >= TOUCH && last[0u64].y + last[0u64].h <= h.to_f32()) == ("$w", true)
+        }
+    }
+}
+
+test "Tab reaches a control of a dialog, then Escape closes it" {
+    provide { ui.WindowHost } {
+        let s = opened(sending([.Vtt]))
+        let reached: Vec<str> = []
+        for i in 0..8u64 {
+            let _ = send(mut s, ui.engine.EV_KEY, 9, 0, T0 + i * 10u64)
+            let _ = frame(mut s, T0 + i * 10u64 + 1u64)
+            reached.push(screens.label_of(s.surface.inner.window, s.surface.inner.window.focused()))
+        }
+        assert reached.any({ c => c == "Annuler" })
+        let _ = send(mut s, ui.engine.EV_KEY, 27, 0, T0 + SEC)
+        let _ = frame(mut s, T0 + SEC + 1u64)
+        assert taken(mut s)[0u64] is .CancelDriveSend
+    }
+}
+
+test "a tap outside a dialog closes it" {
+    provide { ui.WindowHost } {
+        let s = opened(sending([.Vtt]))
+        let _ = send(mut s, ui.engine.EV_DOWN, 8 * 16, 100 * 16, T0)
+        let _ = frame(mut s, T0 + 1u64)
+        let _ = send(mut s, ui.engine.EV_UP, 8 * 16, 100 * 16, T0 + 2u64)
+        let _ = frame(mut s, T0 + 3u64)
+        assert taken(mut s)[0u64] is .CancelDriveSend
+    }
+}
+
+test "disabled actions of the bar ask nothing" {
+    provide { ui.WindowHost } {
+        let m = full()
+        m.link = .Offline
+        m.deleting = true
+        let s = opened(move m)
+        hold_on(mut s, line_a(), T0)
+        press(mut s, "Récupérer (1)", T0 + 2u64 * SEC)
+        press(mut s, "VTT + MD (0)", T0 + 3u64 * SEC)
+        press(mut s, "Supprimer partout", T0 + 4u64 * SEC)
+        press(mut s, "Libérer l'espace", T0 + 5u64 * SEC)
+        assert taken(mut s).len() == 0u64
+        let running = full()
+        running.recovering = true
+        show(mut s, move running, T0 + 6u64 * SEC)
+        assert says(s, "Récupération…")
+    }
+}
+
+test "the deletion buttons ask their plan and keep the selection" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        hold_on(mut s, line_b(), T0)
+        press(mut s, "Supprimer partout", T0 + 2u64 * SEC)
+        assert taken(mut s)[0u64] == screens.Msg.RequestDeletion { mode: .Everywhere, names: [B] }
+        assert says(s, "1 sélectionné")
+    }
+}
+
+test "Envoyer (0) stays active, and only a confirmed send closes the selection" {
+    provide { ui.WindowHost } {
+        let m = list_driven()
+        m.local.drive_send_formats = [.Vtt]
+        let s = opened(move m)
+        hold_on(mut s, line_b(), T0)
+        press(mut s, "Envoyer (0)", T0 + 2u64 * SEC)
+        assert taken(mut s)[0u64] == screens.Msg.Send { names: .Some([B]), customize: false }
+        assert says(s, "1 sélectionné")
+        hold_on(mut s, "Envoyer (0)", T0 + 3u64 * SEC)
+        assert taken(mut s)[0u64] == screens.Msg.Send { names: .Some([B]), customize: true }
+        let sent = list_driven()
+        sent.send_confirmations = 1u64
+        show(mut s, move sent, T0 + 5u64 * SEC)
+        assert says(s, "MECHEN essai")
+    }
+}
+
+fn notice_model() -> screens.Model {
+    let m = full()
+    m.notice = .Some("Déjà traité")
+    m
+}
+
+test "the notice sits above the bar and leaves after four seconds" {
+    provide { ui.WindowHost } {
+        let m = list_driven()
+        m.notice = .Some("Déjà traité")
+        let s = opened(move m)
+        assert point(s, "Déjà traité").1 < point(s, "Envoyer dans le cloud (2)").1
+        assert frame(mut s, 3u64 * SEC) & ui.ios.REQ_WANTS_FRAME != 0u32
+        assert taken(mut s).len() == 0u64
+        let _ = frame(mut s, 6u64 * SEC)
+        let sent = taken(mut s)
+        assert sent.len() == 1u64 && sent[0u64] is .NoticeShown
+        let _ = frame(mut s, 12u64 * SEC)
+        assert taken(mut s).len() == 0u64
+    }
+}
+
+test "the notice waits for the list to be back" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        press(mut s, "Réglages", T0)
+        show(mut s, notice_model(), T0 + SEC)
+        assert !says(s, "Déjà traité")
+        let _ = frame(mut s, 20u64 * SEC)
+        assert taken(mut s).len() == 0u64
+        press(mut s, "Retour", 21u64 * SEC)
+        assert says(s, "Déjà traité")
+    }
+}
+
+fn plan(blocked: bool) -> model.UnifiedDeletionPlan {
+    model.UnifiedDeletionPlan {
+        mode: .Everywhere, targets: [model.DeletionTarget { name: A, box: true, phone: false, drive_files: [] }],
+        blocked_names: if blocked { [A] } else { [] }, drive_skipped: false, box_address: .None, folder_uri: .None,
+    }
+}
+
+priv fn asking(blocked: bool, deleting: bool) -> screens.Model {
+    let m = full()
+    m.deletion_request = .Some(plan(blocked))
+    m.deleting = deleting
+    m
+}
+
+test "the deletion dialog says its plan; Supprimer closes the selection, Annuler keeps it" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        hold_on(mut s, line_a(), T0)
+        show(mut s, asking(false, false), T0 + 2u64 * SEC)
+        assert says(s, "Supprimer partout ?") && says(s, "1 enregistrement sera effacé : 1 du boîtier.")
+        press(mut s, "Annuler", T0 + 3u64 * SEC)
+        assert taken(mut s)[0u64] is .CancelDeletion
+        assert !s.shown.list.checked.is_empty()
+        escape(mut s, T0 + 4u64 * SEC)
+        assert taken(mut s)[0u64] is .CancelDeletion
+        press(mut s, "Supprimer", T0 + 5u64 * SEC)
+        assert taken(mut s)[0u64] is .ConfirmDeletion
+        assert s.shown.list.checked.is_empty()
+    }
+}
+
+test "a blocked or running deletion cannot be confirmed, a running one cannot be left" {
+    provide { ui.WindowHost } {
+        let s = opened(asking(true, false))
+        press(mut s, "Supprimer", T0)
+        assert taken(mut s).len() == 0u64
+        show(mut s, asking(false, true), T0 + SEC)
+        press(mut s, "Supprimer", T0 + 2u64 * SEC)
+        press(mut s, "Annuler", T0 + 3u64 * SEC)
+        escape(mut s, T0 + 4u64 * SEC)
+        assert taken(mut s).len() == 0u64
+    }
+}
+
+fn sending(formats: Vec<model.FileKind>) -> screens.Model {
+    let m = list_driven()
+    m.drive_send_request = .Some(model.DriveSendRequest { names: .None, formats: formats.clone(), customize_formats: true })
+    m
+}
+
+test "the send dialog shows account, folder, count and missing documents" {
+    provide { ui.WindowHost } {
+        let s = opened(sending([.Vtt]))
+        for text in ["Envoyer sur Drive", "Compte : essai@example.org", "Dossier : à résoudre avant l'envoi",
+            "0 enregistrement(s)", "Documents manquants : 2 VTT."] {
+            assert says(s, text)
+        }
+        // Nothing to send: Envoyer is off.
+        press(mut s, "Envoyer", T0)
+        assert taken(mut s).len() == 0u64
+        press(mut s, "MP3", T0 + SEC)
+        assert says(s, "2 enregistrement(s)")
+        press(mut s, "MD", T0 + 2u64 * SEC)
+        assert says(s, "Documents manquants : 2 VTT, 2 MD.")
+        press(mut s, "Envoyer", T0 + 3u64 * SEC)
+        assert taken(mut s)[0u64] == screens.Msg.ConfirmDriveSend { formats: [.Mp3, .Vtt, .Md], names: [B, C] }
+    }
+}
+
+test "the send dialog stands over any page, is cancelled by back, and forgets its choice" {
+    provide { ui.WindowHost } {
+        let s = opened(list_driven())
+        press(mut s, "Réglages", T0)
+        show(mut s, sending([.Mp3]), T0 + SEC)
+        assert says(s, "Envoyer sur Drive")
+        press(mut s, "MP3", T0 + 2u64 * SEC)
+        assert says(s, "0 enregistrement(s)")
+        escape(mut s, T0 + 3u64 * SEC)
+        assert taken(mut s)[0u64] is .CancelDriveSend && s.shown.nav.depth() == 2u64
+        show(mut s, list_driven(), T0 + 4u64 * SEC)
+        show(mut s, sending([.Mp3]), T0 + 5u64 * SEC)
+        // The dialog fades in again.
+        let _ = frame(mut s, T0 + 6u64 * SEC)
+        assert says(s, "2 enregistrement(s)")
+    }
+}
+
+fn searching(search: screens.BoxSearch) -> screens.Model { screens.Model { dark: false, search: .Some(search.clone()) } }
+
+test "the search sheet counts down, then offers to search again" {
+    provide { ui.WindowHost } {
+        let s = opened(searching(screens.BoxSearch { seconds_left: 12u64 }))
+        for text in ["Recherche du boîtier", "Recherche en cours · 12 s",
+            "Ton boîtier n'apparaît pas ? Vérifie qu'il est allumé et que DOWAY est fermée.", "Annuler"] {
+            assert says(s, text)
+        }
+        assert !says(s, "Relancer")
+        show(mut s, searching(screens.BoxSearch { phase: .Done }), 4u64 * SEC)
+        press(mut s, "Relancer", 5u64 * SEC)
+        assert taken(mut s)[0u64] is .SearchAgain
+        press(mut s, "Annuler", 6u64 * SEC)
+        assert taken(mut s)[0u64] is .CancelSearch
+        escape(mut s, 7u64 * SEC)
+        assert taken(mut s)[0u64] is .CancelSearch
+    }
+}
+
+test "the sheet lists the boxes found, or says what holds one" {
+    provide { ui.WindowHost } {
+        let found = screens.FoundBox { name: "MECHEN essai", address: "AA:BB:CC:00:11:22" }
+        let s = opened(searching(screens.BoxSearch { boxes: [found], phase: .Done }))
+        assert says(s, "AA:BB:CC:00:11:22")
+        press(mut s, "Associer", T0)
+        assert taken(mut s)[0u64] == screens.Msg.Associate { name: "MECHEN essai", address: "AA:BB:CC:00:11:22" }
+        show(mut s, searching(screens.BoxSearch { phase: .Unavailable }), 3u64 * SEC)
+        assert says(s, "Bluetooth indisponible ou désactivé") && says(s, "Relancer")
+        show(mut s, searching(screens.BoxSearch { phase: .Done, busy_name: .Some("MECHEN essai") }), 4u64 * SEC)
+        assert says(s, "MECHEN essai est déjà connecté au téléphone par une autre app, sans doute DOWAY. Force l'arrêt de DOWAY dans les réglages Android, puis relance la recherche.")
+    }
+}
+
+test "a screen reader hears whether a line of a selection is checked" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        hold_on(mut s, line_a(), T0)
+        let (a, b) = (nodes_of(s, line_a())[0u64], nodes_of(s, line_b())[0u64])
+        assert (a.flags & ui.CHECKED) != 0u8 && (b.flags & ui.CHECKED) == 0u8
+    }
+}
+
+test "turned on its side, the bar of a selection shows every button without a drag, over a line of the list" {
+    provide { ui.WindowHost } {
+        for (w, h) in [(891i32, 411i32), (640i32, 360i32)] {
+            let s = opened(full())
+            hold_on(mut s, line_a(), T0)
+            sized(mut s, w, h, T0 + 2u64 * SEC)
+            settle(mut s, T0 + 3u64 * SEC)
+            for name in ["Supprimer partout", "Libérer l'espace"] {
+                let b = nodes_of(s, name)
+                assert ("$w $name", b.len() == 1u64 && b[0u64].h >= TOUCH && b[0u64].y + b[0u64].h <= h.to_f32()) == ("$w $name", true)
+            }
+            let line = nodes_of(s, line_a())
+            assert ("$w", line.len() == 1u64 && line[0u64].h >= TOUCH) == ("$w", true)
+        }
+    }
+}

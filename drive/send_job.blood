@@ -1,0 +1,236 @@
+/// Puts into a Drive folder the phone files it lacks.
+namespace drive
+
+@derive(std.Json, Eq)
+pub enum SendResult {
+    Sent { name: str, file_name: str, receipt: Option<model.DriveReceipt> }
+    AlreadyThere { name: str, file_name: str }
+    Failed { name: str, file_name: str, reason: str }
+}
+
+/// `results` follows the order of the files handled.
+@derive(std.Json, Eq)
+pub enum SendOutcome {
+    Done { results: Vec<SendResult> }
+    /// Only the files handled before the stop are counted.
+    Stopped { reason: str, results: Vec<SendResult> }
+}
+
+@derive(std.Json, Eq)
+pub struct SendOrder {
+    pub folder: DriveFolder
+    pub phone_folder: str
+    pub recordings: Vec<model.Recording>
+    pub formats: Vec<model.FileKind>
+    pub destination: model.DriveDestination
+    pub receipts: Vec<model.DriveReceipt>
+    pub explicit_selection: bool = false
+    /// Private directory of the copies.
+    pub cache_dir: str
+}
+
+priv struct Item {
+    name: str
+    kind: model.FileKind
+    file: model.PhoneFile
+}
+
+priv struct Prepared {
+    item: Item
+    snapshot: Option<Snapshot> = .None
+    action: model.DriveWriteAction = .Conflict
+    error: Option<model.Failed> = .None
+}
+
+/// Every copy and decision is made before the first upload. `on_result` is given each file before
+/// the next one; `before_update` removes the proof of a file about to be replaced.
+pub fn send_job(
+    order: SendOrder,
+    on_progress: (str, model.Progress) -> (),
+    on_result: SendResult -> Result<(), model.Failed>,
+    before_update: (model.DriveDestination, str) -> Result<(), model.Failed>,
+) -> SendOutcome needs { net.Http, Tokens, model.Folder, model.Log, model.Ids, std.sys.Fs } fails { model.Failed } {
+    if model.is_blank(order.destination.account) || order.destination.folder_id != order.folder.id {
+        fail model.Failed { why: .Other, message: "Compte ou dossier Drive incohérent" }
+    }
+    let listing = try { list_entries(order.folder.id)? } catch {
+        failure => {
+            if failure.why == .Cancelled { fail failure.clone() }
+            let reason = if needs_renewal(failure) {
+                RENEW_MESSAGE.clone()
+            } else {
+                "Dossier Drive inaccessible : ${failure.message}"
+            }
+            return stop(reason, [])
+        }
+    }
+    let prepared: Vec<Prepared> = []
+    defer discard_all(prepared)
+    for item in items_of(order) {
+        prepared.push(prepare_item(order, item, listing)?)
+    }
+    let total: i32 = 0
+    let present: i32 = 0
+    for entry in prepared {
+        if entry.action == .Create || entry.action == .Update { total += 1 }
+        if entry.error.is_none() && entry.action == .Skip { present += 1 }
+    }
+    if !order.explicit_selection && present > 0 { model.Log.add(.Drive, already_there(present, order.folder)) }
+    let results: Vec<SendResult> = []
+    let index: i32 = 0
+    for entry in prepared {
+        let item = entry.item
+        let result = if entry.error is .Some(e) {
+            failed(item, e.message, logged(e))
+        } else if entry.action == .Conflict {
+            failed(item, "Plusieurs fichiers portent ce nom dans Drive", "Plusieurs fichiers portent ce nom dans Drive")
+        } else if entry.action == .Skip {
+            if order.explicit_selection {
+                model.Log.add(.Drive, "${item.file.file_name} déjà dans ${order.folder.name}, non envoyé")
+            }
+            SendResult.AlreadyThere { name: item.name.clone(), file_name: item.file.file_name.clone() }
+        } else {
+            if entry.action == .Update && before_update(order.destination, item.file.file_name) is .Err(e) {
+                if e.why == .Cancelled { fail e.clone() }
+                return stop("Impossible d'invalider le reçu Drive : ${e.message}", results.clone())
+            }
+            index += 1
+            let existing = if entry.action == .Update { existing_id(listing, item.file.file_name) } else { Option<str>.None }
+            try { send_one(order, item, entry.snapshot, existing, index, total, on_progress)? } catch {
+                e => {
+                    if e.why == .Cancelled { fail e.clone() }
+                    if needs_renewal(e) { return stop(RENEW_MESSAGE.clone(), results.clone()) }
+                    failed(item, e.message, logged(e))
+                }
+            }
+        }
+        if on_result(result) is .Err(e) {
+            if e.why == .Cancelled { fail e.clone() }
+            return stop("Impossible d'enregistrer le résultat de l'envoi : ${e.message}", results.clone())
+        }
+        results.push(move result)
+    }
+    SendOutcome.Done { results: results.clone() }
+}
+
+priv fn items_of(order: SendOrder) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for recording in order.recordings {
+        for kind in [model.FileKind.Mp3, model.FileKind.Vtt, model.FileKind.Md] {
+            if !order.formats.contains(kind) { continue }
+            if recording.phone_files.get(kind) is .Some(file) {
+                out.push(Item { name: recording.name.clone(), kind, file: file.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// A failure of one file stays with it.
+priv fn prepare_item(order: SendOrder, item: Item, listing: [model.DriveFile]) -> Prepared
+needs { model.Folder, model.Ids, std.sys.Fs } fails { model.Failed } {
+    let copy = Item { name: item.name.clone(), kind: item.kind, file: item.file.clone() }
+    let snapshot: Option<Snapshot> = .None
+    if item.kind != .Mp3 {
+        try { snapshot = .Some(capture_snapshot(order.phone_folder, item.file.file_name, order.cache_dir)?) } catch {
+            e => {
+                if e.why == .Cancelled { fail e.clone() }
+                return Prepared { item: move copy, error: .Some(e.clone()) }
+            }
+        }
+    }
+    let sha: Option<str> = if snapshot is .Some(s) { .Some(s.sha256.clone()) } else { .None }
+    let action = records.drive_action(item.file.file_name, item.kind, sha, order.destination, listing, order.receipts.view_of())
+    Prepared { item: move copy, snapshot: move snapshot, action }
+}
+
+priv fn discard_all(prepared: [Prepared]) needs { std.sys.Fs } {
+    for entry in prepared {
+        if entry.snapshot is .Some(s) { s.discard() }
+    }
+}
+
+priv fn existing_id(listing: [model.DriveFile], name: str) -> Option<str> {
+    for entry in listing {
+        if entry.name == name { return .Some(entry.id.clone()) }
+    }
+    .None
+}
+
+priv fn send_one(
+    order: SendOrder,
+    item: Item,
+    snapshot: Option<Snapshot>,
+    existing: Option<str>,
+    index: i32,
+    total: i32,
+    on_progress: (str, model.Progress) -> (),
+) -> SendResult needs { net.Http, Tokens, model.Folder, model.Log } fails { model.Failed } {
+    let file_name = item.file.file_name
+    let length = if snapshot is .Some(s) { s.size } else { item.file.size }
+    let content = match snapshot {
+        .Some(s) => net.Source.Private { path: s.path.clone(), prefix: [], suffix: [], length: .Some(length) }
+        .None => net.Source.File {
+            folder: order.phone_folder.clone(),
+            name: file_name.clone(),
+            prefix: [],
+            suffix: [],
+            length: .Some(length),
+        }
+    }
+    on_progress(item.name, sending(index, total, 0))
+    let shown: i32 = 0
+    let stored = store_file(order.folder.id, file_name, item.kind.mime(), length, content, existing, { sent =>
+        let percent: i32 = if length <= 0 { 0 } else { std.num.min(sent * 100 / length, 100).to_i32() }
+        if percent != shown {
+            shown = percent
+            on_progress(item.name, sending(index, total, percent))
+        }
+    })?
+    if stored.size != length {
+        let reason = "taille Drive ${stored.size} au lieu de $length"
+        return failed(item, reason, reason)
+    }
+    on_progress(item.name, sending(index, total, 100))
+    model.Log.add(.Drive, "$file_name déposé dans ${order.folder.name}")
+    let receipt: Option<model.DriveReceipt> = match snapshot {
+        .Some(s) => .Some(model.DriveReceipt {
+            destination: order.destination.clone(),
+            file_name: file_name.clone(),
+            drive_file_id: stored.id.clone(),
+            sha256: s.sha256.clone(),
+        })
+        .None => .None
+    }
+    SendResult.Sent { name: item.name.clone(), file_name: file_name.clone(), receipt }
+}
+
+priv fn sending(index: i32, total: i32, percent: i32) -> model.Progress {
+    model.Progress { kind: .Send, index, total, percent }
+}
+
+priv fn already_there(count: i32, folder: DriveFolder) -> str {
+    if count == 1 {
+        "1 fichier déjà dans ${folder.name}, non envoyé"
+    } else {
+        "$count fichiers déjà dans ${folder.name}, non envoyés"
+    }
+}
+
+/// The journal of a phone folder failure adds the technical cause.
+priv fn logged(e: model.Failed) -> str {
+    if e.why == .Phone && !e.detail.is_empty() { e.detail.clone() } else { e.message.clone() }
+}
+
+priv fn failed(item: Item, reason: str, line: str) -> SendResult needs { model.Log } {
+    model.Log.error(.Drive, "${item.file.file_name} : $line")
+    SendResult.Failed { name: item.name.clone(), file_name: item.file.file_name.clone(), reason: reason.clone() }
+}
+
+priv fn stop(reason: str, move results: Vec<SendResult>) -> SendOutcome needs { model.Log } {
+    model.Log.error(.Drive, reason)
+    SendOutcome.Stopped { reason: reason.clone(), results }
+}
+
+/// A 401 that reaches here was already tried with a fresh token.
+priv fn needs_renewal(e: model.Failed) -> bool { e.why == (model.Why.Drive { code: 401 }) }

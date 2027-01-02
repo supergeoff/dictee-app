@@ -1,0 +1,189 @@
+namespace app
+
+shareable service LifeSeen {
+    fn note(line: str);
+    fn lines() -> Vec<str>;
+    fn hold_submit();
+    fn submitting() -> bool;
+    /// Marks the submission begun and says whether to keep waiting.
+    fn submit_waits() -> bool;
+}
+
+struct LifeShelf { lines: Vec<str> = [], hold: bool = false, submitting: bool = false }
+
+layer LifeSeen.Memory: LifeSeen {
+    let shelf: std.sync.Shared<std.sync.Mutex<LifeShelf>> = std.sync.Shared.new_mutex<LifeShelf>(LifeShelf {})
+    fn note(line: str) { std.sync.Shared.with_mutex(shelf, { mut s => s.lines.push(line.clone()) }) }
+    fn lines() -> Vec<str> { std.sync.Shared.with_mutex(shelf, { mut s => s.lines.clone() }) }
+    fn hold_submit() { std.sync.Shared.with_mutex(shelf, { mut s => s.hold = true }) }
+    fn submitting() -> bool { std.sync.Shared.with_mutex(shelf, { mut s => s.submitting }) }
+
+    fn submit_waits() -> bool {
+        std.sync.Shared.with_mutex(shelf, { mut s =>
+            s.submitting = true
+            s.hold
+        })
+    }
+}
+
+layer LifeSchedule: work.Schedule needs { LifeSeen } {
+    fn enqueue(local_id: str) fails { model.Failed } { LifeSeen.note("enqueue") }
+    fn cancel(local_id: str) fails { model.Failed } { LifeSeen.note("cancel $local_id") }
+}
+
+layer LifeTold: work.Told {
+    fn files_promoted(folder_uri: str) fails { model.Failed } {}
+    fn result(notice: model.ProcessingResultNotice) {}
+    fn launch() {}
+}
+
+priv fn life_refused() -> model.Failed { model.Failed { why: .Network, message: "refus" } }
+
+layer LifeStt: work.Stt needs { LifeSeen, std.tasks.Tasks } {
+    fn submit(task: model.TranscriptionTask) -> work.SubmitResult fails { model.Failed } {
+        while LifeSeen.submit_waits() {
+            std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) catch {
+                _ => fail model.Failed { why: .Cancelled, message: "arrêt" }
+            }
+        }
+        fail life_refused()
+    }
+    fn get(task: model.TranscriptionTask) -> work.ServerTask fails { model.Failed } { fail life_refused() }
+    fn cancel(task: model.TranscriptionTask) -> work.ServerTask fails { model.Failed } { fail life_refused() }
+    fn r#test(settings: model.TranscriptionSettings) fails { model.Failed } {}
+}
+
+layer LifeLlm: work.Llm {
+    fn complete(context: model.SynthesisContext, vtt: [u8]) -> Vec<u8> fails { model.Failed } { fail life_refused() }
+    fn subject(context: model.SynthesisContext, vtt: [u8]) -> Option<str> fails { model.Failed } { .None }
+    fn r#test(settings: model.SynthesisSettings, secret: str) fails { model.Failed } {}
+}
+
+priv fn life_queue(dir: str) -> work.Coordinator needs { state.Disk, state.Alerts, model.Bell, model.Keys, model.FolderFake, std.sys.Fs }
+fails { model.Failed } {
+    model.FolderFake.put("f", "Note-20260101120000.mp3", std.bytes.of_str("audio"))
+    let key = model.Keys.save(.Transcription, "cle")?
+    let repo = state.Repo.open()
+    let _ = repo.update({ mut s =>
+        s.phone_tree_uri = .Some("f")
+        s.transcription_settings = model.TranscriptionSettings { base_url: "https://stt.invalid/v1", credential_ref: .Some(key.clone()) }
+    })
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let safety = state.RecoverySafety.new(repo.share())
+    work.Coordinator.new(repo, safety, dir)
+}
+
+test "a run for a task that is not there is tried again twelve times, then its job is removed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, state.Disk.Memory, model.Bell.Memory, model.Keys.Memory,
+        model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, LifeSeen.Memory, LifeStt,
+        LifeLlm, LifeSchedule, LifeTold } {
+        let c = life_queue("/tmp/blood-life-queue-1")?
+        defer c.release()
+        let runs = app.JobRuns.new()
+        defer runs.release()
+        assert run_periodic(c, "parti", 11, runs.watch(1))
+        assert LifeSeen.lines() == []
+        assert !run_periodic(c, "parti", 12, runs.watch(2))
+        assert LifeSeen.lines() == ["cancel parti"]
+    }
+}
+
+test "a stopped job cancels its run and the task stays on disk" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, state.Disk.Memory, model.Bell.Memory,
+        model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory,
+        LifeSeen.Memory, LifeStt, LifeLlm, LifeSchedule, LifeTold } {
+        let c = life_queue("/tmp/blood-life-queue-2")?
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        LifeSeen.hold_submit()
+        let runs = app.JobRuns.new()
+        defer runs.release()
+        let stop = runs.watch(1)
+        let list = stop.list()
+        let number = stop.number()
+        scope {
+            // What `runs.stop` does, from another task.
+            let stopper = fork {
+                while !LifeSeen.submitting() { let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) }
+                std.sync.Shared.with_mutex(list, { mut v => v.push(number) })
+            }
+            assert run_periodic(c, id, 0, move stop)
+            std.tasks.Task.join_ok(move stopper)
+        }
+        std.sync.Shared.release_mutex(move list)
+        assert state.DiskFake.stored().transcription_tasks.len() == 1
+        assert !LifeSeen.lines().contains("cancel $id")
+    }
+}
+
+test "a job that names no task is refused; a stopped or ended run says nothing more" {
+    let runs = app.JobRuns.new()
+    defer runs.release()
+    assert runs.add(1, "  ", droid.NULL, droid.NULL).is_none()
+    let first = runs.add(1, "a", droid.NULL, droid.NULL) ?? 0
+    let second = runs.add(2, "b", droid.NULL, droid.NULL) ?? 0
+    assert runs.waiting() == [(first, "a"), (second, "b")]
+    let stop = runs.watch(first)
+    assert runs.waiting() == [(second, "b")]
+    assert !stop.asked()
+    assert runs.stop(1).len() == 1
+    assert stop.asked()
+    assert runs.end(first).is_none()
+    assert runs.end(second).is_some()
+    assert runs.end(second).is_none()
+    stop.release()
+}
+
+test "the service says one line for each progress, else that it prepares" {
+    assert service_text(.None, .None, .None, []) == "Préparation…"
+    let recovery = model.Progress { kind: .Recovery, index: 1, total: 2, percent: 40 }
+    let send = model.Progress { kind: .Send, index: 1, total: 2, percent: model.UNKNOWN_PERCENT }
+    let transcription = model.Progress { kind: .Transcription, index: 2, total: 3, percent: 5 }
+    assert service_text(.Some(recovery), .Some(send), .Some(transcription), [])
+        == "Récupération 1/2 · 40 %\nEnvoi 1/2\nTranscription 2/3 · 5 %"
+    let task = model.TranscriptionTask {
+        local_id: "id", recording_name: "a", mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "f", mp3_sha256: "h",
+        server_address: "u", encrypted_key_ref: "k", language: "fr", model: "m", phase: .Synthesizing,
+    }
+    assert service_text(.None, .None, .Some(transcription), [task]) == "Synthèse 2/3 · 5 %"
+}
+
+test "a launch follows in the foreground or during a recovery only" {
+    assert may_follow(true, false) && may_follow(false, true) && !may_follow(false, false)
+}
+
+test "a task keeps the same job number, and attempts count the retries in a row" {
+    assert job_number("3f2a") == job_number("3f2a") && job_number("3f2a") != job_number("3f2b")
+    assert job_number("3f2a") >= 0
+    assert next_attempts(3, true) == 4 && next_attempts(3, false) == 0
+}
+
+test "the search sheet closes with the last activity" {
+    provide { std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory } {
+        let core = app.Core.new(state.Repo.open(), app.LiveCell.new())
+        defer core.release()
+        core.live.with({ mut v =>
+            v.search = .Some(screens.BoxSearch {})
+            v.searching = true
+        })
+        close_search(core)
+        assert core.live.with({ mut v => v.search.is_none() && !v.searching })
+    }
+    }
+}
+
+test "a work asks for the notifications once per process, a search without Bluetooth asks first" {
+    provide { std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, Phone.Memory } {
+        let core = app.Core.new(state.Repo.open(), app.LiveCell.new())
+        defer core.release()
+        start_work(core)
+        start_work(core)
+        assert PhoneFake.asked() == [.NotificationPermission]
+        PhoneFake.without_bluetooth()
+        assert open_search(core).is_empty()
+        assert PhoneFake.asked() == [.NotificationPermission, .BluetoothPermission]
+    }
+    }
+}

@@ -1,0 +1,50 @@
+/// Filter by place, swipe and Drive counter.
+namespace records
+
+/// Drive files of this recording, the MP3 of version 0.1.5 included.
+pub fn drive_files_of(name: str, drive: Option<model.DriveListing>) -> Vec<model.DriveFile> {
+    let out: Vec<model.DriveFile> = []
+    let .Some(listing) = drive else { return out }
+    for entry in listing.entries {
+        let same = if parse_file_name(entry.name) is .Some(p) {
+            p.name == name
+        } else {
+            false
+        }
+        if same || legacy_mp3(entry.name) is .Some(n) && n == name { out.push(entry.clone()) }
+    }
+    out
+}
+
+pub fn filter_matches(filter: model.LocationFilter, r: model.Recording, drive: Option<model.DriveListing>) -> bool {
+    match filter {
+        .All => true
+        .Box => r.on_box
+        .Phone => !r.phone_files.is_empty()
+        .Drive => !drive_files_of(r.name, drive).is_empty()
+    }
+}
+
+/// Recordings that can go to the enabled Drive formats.
+pub fn cloud_send_count(
+    recordings: [model.Recording],
+    drive: Option<model.DriveListing>,
+    local: model.LocalState,
+    hashes: Map<str, str>,
+) -> u64 {
+    if !local.drive_enabled { return 0 }
+    to_send_current(recordings, drive, local, hashes).len()
+}
+
+/// Busy does nothing; an MP3 only on the box is recovered; a missing VTT or MD is made.
+pub fn swipe_processing(r: model.Recording, busy: bool, has_vtt: bool, has_md: bool) -> SwipeProcessing {
+    if busy {
+        .Busy
+    } else if r.phone_files.mp3.is_none() && r.on_box {
+        .Recover
+    } else if !has_vtt || !has_md {
+        .Transcribe
+    } else {
+        .Done
+    }
+}

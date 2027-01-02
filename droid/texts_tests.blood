@@ -1,0 +1,14 @@
+namespace droid
+
+test "the folder of the phone and the keys fail with their exact words" {
+    let out = "Dossier du téléphone inaccessible. Choisis-le de nouveau dans Réglages."
+    assert inaccessible("java.io.IOException", .None).message == out
+    assert not_found("a.mp3").message == out
+    assert cannot_delete("a.mp3").message == "Le dossier du téléphone ne permet pas de supprimer « a.mp3 ». Supprime-le à la main."
+    assert unreadable().message == "Clé de transcription inaccessible. Vérifie les réglages."
+    assert KEY_UNREADABLE == "Clé de transcription inaccessible. Vérifie les réglages."
+}
+
+test "the position is read every 250 ms while playing" {
+    assert PLAYBACK_POLL_MS == 250
+}

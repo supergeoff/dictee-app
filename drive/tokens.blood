@@ -1,0 +1,9 @@
+namespace drive
+
+/// Access tokens of Google.
+pub shareable service Tokens {
+    /// A token, from the cache when there is one.
+    fn token() -> str fails { model.Failed };
+    /// Removes this token from the cache.
+    fn clear(token: str) fails { model.Failed };
+}

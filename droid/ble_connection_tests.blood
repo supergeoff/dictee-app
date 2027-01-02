@@ -1,0 +1,214 @@
+namespace droid.ble
+
+priv struct Saved { readings: Vec<box.BoxReading> = [], refuses: bool = false, fails: bool = false }
+
+priv shareable service StoreFake {
+    fn readings() -> u64;
+    fn refuse_all();
+    fn break_all();
+}
+
+priv layer ReadingStore.Memory: ReadingStore, StoreFake {
+    let saved: std.sync.Shared<std.sync.Mutex<Saved>> = std.sync.Shared.new_mutex<Saved>(Saved {})
+
+    fn save(reading: box.BoxReading) -> bool fails { model.Failed } {
+        let answer = std.sync.Shared.with_mutex(saved, { mut s =>
+            s.readings.push(box.BoxReading { address: reading.address.clone(), status: reading.status })
+            (s.fails, s.refuses)
+        })
+        if answer.0 { fail model.Failed { why: .Phone, message: "disque plein" } }
+        !answer.1
+    }
+    fn readings() -> u64 { std.sync.Shared.with_mutex(saved, { mut s => s.readings.len() }) }
+    fn refuse_all() { std.sync.Shared.with_mutex(saved, { mut s => s.refuses = true }) }
+    fn break_all() { std.sync.Shared.with_mutex(saved, { mut s => s.fails = true }) }
+}
+
+priv fn count(call: str) -> u64 needs { RadioFake } {
+    let n: u64 = 0
+    for c in RadioFake.calls() {
+        if c == call { n += 1 }
+    }
+    n
+}
+
+priv fn logged_part(part: str) -> u64 needs { model.LogFake } {
+    let n: u64 = 0
+    for line in model.LogFake.lines() {
+        if line.contains(part) { n += 1 }
+    }
+    n
+}
+
+/// The message of the failure of a `hold`, else an empty text after its job ended well.
+priv fn job(c: BoxConnection, address: str) -> str
+needs { Radio, ReadingStore, model.Log, model.Now, model.Bell } {
+    try {
+        let hold = c.hold(address)?
+        c.done(move hold, .None)
+        ""
+    } catch { model.Failed { message, .. } => message.clone() }
+}
+
+test "the link opens once, shakes hands, publishes the state and is reused" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        let publisher = box.Publisher.new()
+        let c = BoxConnection.new(publisher.share())
+        assert c.status() == .Offline
+        assert job(c, ADDRESS) == ""
+        assert c.status() == .Connected
+        assert StoreFake.readings() == 1
+        assert publisher.publication() is .Some(p) && p.reading.address == ADDRESS && p.reading.status.battery_percent == 80
+        assert model.BellFake.rings() >= 2
+        assert job(c, ADDRESS) == ""
+        assert count("connect") == 1
+        // Another box closes the first link.
+        assert job(c, "11:22:33:44:55:66") == ""
+        assert count("connect") == 2
+        assert count("close") == 1
+        try { c.close()? } catch { model.Failed { .. } => assert false }
+        assert c.status() == .Offline
+        assert count("close") == 2
+        assert publisher.publication() == .None
+        c.release()
+        publisher.release()
+    }
+}
+
+test "a failed job is journaled, closes the link and frees the gate" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        let c = BoxConnection.new(box.Publisher.new())
+        RadioFake.refuse("discover")
+        assert job(c, ADDRESS) == "découverte des services impossible"
+        assert logged_part("erreur : découverte des services impossible") == 1
+        assert c.status() == .Offline
+        assert count("close") == 1
+        c.release()
+    }
+}
+
+test "a failure of the block closes the link, a cancellation is not journaled" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        let c = BoxConnection.new(box.Publisher.new())
+        RadioFake.close_fails("boum")
+        try {
+            let hold = c.hold(ADDRESS)?
+            c.done(move hold, .Some(model.Failed { why: .Cancelled, message: "stop" }))
+        } catch { model.Failed { .. } => assert false }
+        assert logged_part("erreur : stop") == 0
+        assert logged_part("erreur : fermeture de la liaison : boum") == 1
+        assert c.status() == .Offline
+        assert job(c, ADDRESS) == ""
+        assert count("connect") == 2
+        c.release()
+    }
+}
+
+test "a refused or failed save is journaled in FS and keeps the link" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        StoreFake.refuse_all()
+        let c = BoxConnection.new(box.Publisher.new())
+        assert job(c, ADDRESS) == ""
+        assert logged_part("enregistrement de l'état du boîtier : lecture du boîtier non publiée") == 1
+        assert c.status() == .Connected
+        c.release()
+    }
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        StoreFake.break_all()
+        let c = BoxConnection.new(box.Publisher.new())
+        assert job(c, ADDRESS) == ""
+        assert logged_part("enregistrement de l'état du boîtier : disque plein") == 1
+        assert count("close") == 0
+        c.release()
+    }
+}
+
+test "a cut during the handshake fails the opening" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        // The box answers the clock, then leaves.
+        RadioFake.on(box.CMD_TIME, [frame_reply(box.CMD_TIME, [0]), drop_link(19)])
+        let c = BoxConnection.new(box.Publisher.new())
+        assert job(c, ADDRESS) == "liaison Bluetooth coupée"
+        assert c.status() == .Offline
+        c.release()
+    }
+}
+
+test "an idle cut drops the status at once, the publication too, and the next job reconnects" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        let publisher = box.Publisher.new()
+        let c = BoxConnection.new(publisher.share())
+        assert job(c, ADDRESS) == ""
+        RadioFake.later(drop_link(8))
+        c.notice()
+        assert c.status() == .Offline
+        assert publisher.publication() == .None
+        assert logged_part("liaison Bluetooth coupée (statut 8)") == 1
+        assert job(c, ADDRESS) == ""
+        assert count("connect") == 2
+        assert c.status() == .Connected
+        c.release()
+        publisher.release()
+    }
+}
+
+test "the listing and a setting go through the shared link; a write is published with its generation" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        RadioFake.on(box.CMD_BEFORE_LIST, [frame_reply(box.CMD_BEFORE_LIST, [0])])
+        RadioFake.on(box.CMD_LIST, [frame_reply(box.CMD_LIST, [2])])
+        RadioFake.on(box.CMD_NOISE_REDUCTION, [frame_reply(box.CMD_NOISE_REDUCTION, [1])])
+        let publisher = box.Publisher.new()
+        let c = BoxConnection.new(publisher.share())
+        try {
+            let (result, publication) = c.write_setting(ADDRESS, .Noise(.Moyen))?
+            assert !result.accepted && publication.reading.status.noise == 5
+            assert publisher.publication() == .Some(publication.clone())
+        } catch { model.Failed { .. } => assert false }
+        let shared = c.share()
+        let listed: u64 = try { shared.list(ADDRESS)?.len() } catch { model.Failed { .. } => 99 }
+        assert listed == 0
+        shared.release()
+        assert count("connect") == 1
+        c.release()
+        publisher.release()
+    }
+}
+
+test "a failed write publishes nothing" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        let publisher = box.Publisher.new()
+        let c = BoxConnection.new(publisher.share())
+        let message: str = try { let _ = c.write_setting(ADDRESS, .Backlight(true))?; "" } catch { model.Failed { message, .. } => message.clone() }
+        assert message == "pas de réponse à 0x1a"
+        assert StoreFake.readings() == 1
+        assert publisher.publication() == .None
+        c.release()
+        publisher.release()
+    }
+}
+
+test "a cut that arrives while a job no longer listens is journaled before the link is closed" {
+    provide { model.Log.Memory, model.Now.Memory, model.Bell.Memory, Radio.Memory, ReadingStore.Memory } {
+        answering()
+        let c = BoxConnection.new(box.Publisher.new())
+        try {
+            let hold = c.hold(ADDRESS)?
+            RadioFake.later(drop_link(8))
+            // The engine is told while the job still holds the gate.
+            c.notice()
+            c.done(move hold, .Some(model.Failed { why: .Other, message: "disque plein" }))
+        } catch { model.Failed { .. } => assert false }
+        assert logged_part("liaison Bluetooth coupée (statut 8)") == 1
+        assert c.status() == .Offline
+        c.release()
+    }
+}

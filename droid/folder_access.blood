@@ -1,0 +1,82 @@
+/// The choice of the folder of the phone and the right to use it.
+namespace droid
+
+const INTENT: str = "android/content/Intent"
+const RESULT_OK: i32 = -1
+
+/// Opens the system picker on the Downloads folder.
+pub fn pick_folder(activity: Obj, request: i32) needs { Java } fails { Thrown } {
+    let start = Java.static_call("android/provider/DocumentsContract.buildDocumentUri(Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri;",
+        [.Text { s: "com.android.externalstorage.documents" }, .Text { s: "primary:Download" }])?.as_obj()
+    let intent = Java.make("$INTENT(Ljava/lang/String;)", [.Text { s: "android.intent.action.OPEN_DOCUMENT_TREE" }])?
+    let _ = obj(intent, "$INTENT.putExtra(Ljava/lang/String;Landroid/os/Parcelable;)L$INTENT;",
+        [.Text { s: "android.provider.extra.INITIAL_URI" }, .Obj { o: start }])?
+    unit(activity, "android/app/Activity.startActivityForResult(L$INTENT;I)V", [.Obj { o: intent }, .Int { v: request }])?
+}
+
+/// The address of the folder chosen, from the answer of the picker.
+pub fn picked_folder(result: i32, data: Obj) -> Option<str> needs { Java } fails { Thrown } {
+    if result != RESULT_OK || data.is_null() { return .None }
+    let uri = obj(data, "$INTENT.getData()Landroid/net/Uri;", [])?
+    if uri.is_null() { return .None }
+    text(uri, "java/lang/Object.toString()Ljava/lang/String;", [])?
+}
+
+/// Keeps the right to read and write the folder after a restart.
+pub fn keep_folder(folder: str) needs { Java } fails { model.Failed } {
+    Java.enter()
+    defer Java.leave()
+    try {
+        unit(resolver()?, "android/content/ContentResolver.takePersistableUriPermission(Landroid/net/Uri;I)V",
+            [.Obj { o: parse_uri(folder)? }, .Int { v: 3 }])?
+    } catch { e => {
+        logged(e)
+        fail model.Failed { why: .Phone, message: PHONE_INACCESSIBLE.clone(), detail: PHONE_INACCESSIBLE.clone() }
+    } }
+}
+
+/// Gives the right back. A refusal is ignored.
+pub fn release_folder(folder: str) needs { Java } {
+    scoped() { try {
+        unit(resolver()?, "android/content/ContentResolver.releasePersistableUriPermission(Landroid/net/Uri;I)V",
+            [.Obj { o: parse_uri(folder)? }, .Int { v: 3 }])?
+    } catch { e => logged(e) } }
+}
+
+/// Whether the right is kept and the system still answers for the folder.
+pub fn has_folder_access(folder: str) -> bool needs { Java } {
+    scoped() { try { kept_right(folder)? && root_answers(folder)? } catch { e => {
+        let _ = e
+        false
+    } } }
+}
+
+priv fn kept_right(folder: str) -> bool needs { Java } fails { Thrown } {
+    let list = obj(resolver()?, "android/content/ContentResolver.getPersistedUriPermissions()Ljava/util/List;", [])?
+    let wanted = parse_uri(folder)?
+    let all = obj(list, "java/util/List.toArray()[Ljava/lang/Object;", [])?
+    for one in Java.items(all) {
+        let uri = obj(one, "android/content/UriPermission.getUri()Landroid/net/Uri;", [])?
+        if !bool(uri, "java/lang/Object.equals(Ljava/lang/Object;)Z", [.Obj { o: wanted }])? { continue }
+        if bool(one, "android/content/UriPermission.isReadPermission()Z", [])?
+            && bool(one, "android/content/UriPermission.isWritePermission()Z", [])? { return true }
+    }
+    false
+}
+
+priv fn root_answers(folder: str) -> bool needs { Java } fails { Thrown } {
+    let rows = query(root_uri(folder)?, ["document_id"])?
+    if rows.is_null() { return false }
+    defer close_quietly(rows)
+    next(rows, "moveToFirst")?
+}
+
+/// The path shown for a folder; the address itself when it cannot be read.
+pub fn display_path(folder: str) -> str needs { Java } {
+    scoped() { try {
+        path_of_id(tree_id(parse_uri(folder)?)?)
+    } catch { e => {
+        let _ = e
+        folder.clone()
+    } } }
+}

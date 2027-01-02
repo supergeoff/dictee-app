@@ -1,0 +1,119 @@
+namespace screens
+
+test "only the top page pushes and pops, never twice and never the root" {
+    let nav = screens.Stack.new()
+    assert !nav.pop(0u64)
+    assert nav.push(0u64, .Settings)
+    // The second tap of the same page comes from the page under it.
+    assert !nav.push(0u64, .Settings)
+    let settings = nav.top().visit
+    assert !nav.push(settings, .Settings)
+    assert nav.push(settings, .Journal)
+    assert !nav.pop(settings)
+    assert nav.pop(nav.top().visit)
+    assert nav.top().visit == settings
+}
+
+test "a page pushed again is a new visit, so its state starts over" {
+    let nav = screens.Stack.new()
+    assert nav.push(0u64, .Detail, "un.mp3")
+    let first = nav.top().visit
+    assert nav.pop(first)
+    assert nav.push(0u64, .Detail, "un.mp3")
+    assert nav.top().visit != first && nav.top().name == "un.mp3"
+}
+
+test "the pages keep the titles of the settings routes" {
+    assert screens.page_title(.Settings) == "Réglages"
+    assert screens.page_title(.BoxSettings) == "Boîtier"
+    assert screens.page_title(.StorageSettings) == "Stockage et Google Drive"
+    assert screens.page_title(.TranscriptionSettings) == "Transcription"
+    assert screens.page_title(.SynthesisSettings) == "Synthèse"
+}
+
+test "the theme follows the choice, the system one following the phone" {
+    assert !screens.resolve_dark(.Light, true)
+    assert screens.resolve_dark(.Dark, false)
+    assert screens.resolve_dark(.System, true) && !screens.resolve_dark(.System, false)
+}
+
+test "the palettes are those of the design tokens" {
+    let light = screens.theme(false)
+    let dark = screens.theme(true)
+    assert light.background == 0xFFFFFFFFu32 && light.primary == 0xFF0B0B0Bu32 && light.overlay == 0x800B0B0Bu32
+    assert dark.background == 0xFF0B0B0Bu32 && dark.border == 0x1FFFFFFFu32 && dark.success_surface == 0x294CC38Au32
+}
+
+test "the type scale, its faces and the sizes of the controls" {
+    let k = screens.Kit.new(false)
+    let title = k.font(screens.TITLE_MODAL)
+    assert title.face == 16u8
+    assert k.font(screens.MONO).face == screens.MONO_FACE && k.font(screens.BODY).face == 0u8
+    assert screens.RADIUS == 10.0 && screens.RADIUS_CARD == 16.0 && screens.BUTTON_HEIGHT == 44.0
+    assert screens.TOUCH == 48.0 && screens.DISABLED_ALPHA == 0.4 && screens.INACTIVE_ALPHA == 0.55
+}
+
+test "an overline is uppercased the French way" {
+    assert screens.upper_fr("réglages généraux · été") == "RÉGLAGES GÉNÉRAUX · ÉTÉ"
+}
+
+test "the bar fills to the bounded percentage and runs when unknown" {
+    let (from, to) = screens.bar_span(150, 200.0, 0.0)
+    assert from == 0.0 && to == 200.0
+    let (_, half) = screens.bar_span(50, 200.0, 0.0)
+    assert half == 100.0
+    let (a, b) = screens.bar_span(model.UNKNOWN_PERCENT, 200.0, 0.5)
+    assert a > 0.0 && b > a
+}
+
+test "a password shows dots and an empty field its placeholder" {
+    let fields = screens.Fields {}
+    fields.put(screens.FieldSetup { name: "Clé", value: "clé", keyboard: .Password })
+    assert fields.list[0u64].editor.display() == "•••" && fields.value("Clé") == "clé"
+}
+
+test "the buttons take the colors of their kind" {
+    let t = screens.theme(false)
+    let (bg, pressed, ink) = screens.button_colors(t, .Danger)
+    assert bg == t.destructive_surface && pressed == t.destructive_pressed && ink == t.destructive
+}
+
+fn event(kind: ui.DragKind, dx: f32, dy: f32) -> ui.DragEvent {
+    ui.DragEvent { kind, x: dx, y: dy, start_x: 0.0, start_y: 0.0, dx, dy, rect: ui.Rect.new(0.0, 0.0, 300.0, 60.0) }
+}
+
+fn touched() -> screens.Touch {
+    screens.Touch { key: 7u64, tap: .Back, long: .Some(.Nothing),
+        swipe: .Some(screens.Swipe { right: .Ask { msg: .Search }, left: .Ask { msg: .Retry } }) }
+}
+
+fn dragged(dx: f32, dy: f32) -> Option<screens.Act> {
+    let g = screens.Gesture {}
+    let _ = g.drag(touched(), event(.Start, 0.0, 0.0), 0u64)
+    let _ = g.drag(touched(), event(.Move, dx, dy), 1_000_000_000u64)
+    g.drag(touched(), event(.End, dx, dy), 2_000_000_000u64)
+}
+
+test "a still touch is a tap, a short swipe goes back" {
+    assert dragged(0.0, 0.0) is .Some(.Back)
+    assert dragged(40.0, 0.0) is .None && dragged(-40.0, 0.0) is .None
+    assert dragged(0.0, 30.0) is .None
+}
+
+test "a press held still asks for its long action once, and its release is no tap" {
+    let g = screens.Gesture {}
+    let _ = g.drag(touched(), event(.Start, 0.0, 0.0), 0u64)
+    assert g.tick(screens.LONG_PRESS_NS - 1u64) is .None
+    assert g.tick(screens.LONG_PRESS_NS) is .Some(.Nothing)
+    assert g.tick(screens.LONG_PRESS_NS * 2u64) is .None
+    assert g.drag(touched(), event(.End, 0.0, 0.0), screens.LONG_PRESS_NS * 2u64) is .None
+}
+
+test "the row follows the finger only for its own key, and a cancel lets go" {
+    let g = screens.Gesture {}
+    let _ = g.drag(touched(), event(.Start, 0.0, 0.0), 0u64)
+    let _ = g.drag(touched(), event(.Move, 25.0, 0.0), 1_000_000_000u64)
+    assert g.offset(7u64, 1_000_000_000u64) == 25.0 - SLOP && g.offset(8u64, 1_000_000_000u64) == 0.0
+    assert g.drag(touched(), event(.Cancel, 25.0, 0.0), 2u64) is .None
+    assert g.offset(7u64, screens.RETURN_NS + 2u64) == 0.0
+}

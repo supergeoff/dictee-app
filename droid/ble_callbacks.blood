@@ -1,0 +1,101 @@
+/// What the classes `Gatt` and `Scan` do with a callback of Android, on a Binder thread: they put it in the
+/// channel of their link or of their search. The `id` of the object is the handle of that mailbox, so that a late
+/// callback of a closed link finds nothing.
+namespace droid.ble
+
+priv const DEVICE: str = "android/bluetooth/BluetoothDevice"
+priv const RECORD: str = "android/bluetooth/le/ScanRecord"
+priv const CHARACTERISTIC: str = "android/bluetooth/BluetoothGattCharacteristic"
+
+pub linear struct LinkMail {
+    pub sink: std.sync.Sink<GattEvent>
+    pub watch: Watch
+}
+
+pub linear struct ScanMail { pub sink: std.sync.Sink<Heard> }
+
+priv fn deliver(id: u64, move event: GattEvent) {
+    loop {
+        match move std.hot.try_box_claim<LinkMail>(id) {
+            .Claimed { value } => {
+                if event is .Connection { state, .. } && state == 0 { value.watch.report() }
+                let _ = value.sink.send(move event)
+                std.hot.box_put<LinkMail>(id, move value)
+                return
+            }
+            .Busy => { continue }
+            .Invalid => { return }
+        }
+    }
+}
+
+priv fn mail_of(me: droid.Obj, class: str) -> u64 needs { droid.Java } { droid.id_of(me, class).to_u64() }
+
+pub fn gatt_connection_heard(me: droid.Obj, status: i32, state: i32) needs { droid.Java } {
+    deliver(mail_of(me, "Gatt"), .Connection { status, state })
+}
+
+pub fn gatt_mtu_heard(me: droid.Obj, mtu: i32, status: i32) needs { droid.Java } {
+    deliver(mail_of(me, "Gatt"), .Mtu { mtu, status })
+}
+
+pub fn gatt_services_heard(me: droid.Obj, status: i32) needs { droid.Java } {
+    deliver(mail_of(me, "Gatt"), .Services { status })
+}
+
+pub fn gatt_written_heard(me: droid.Obj, status: i32) needs { droid.Java } {
+    deliver(mail_of(me, "Gatt"), .Written { status })
+}
+
+/// The bytes are copied at once: Android may use them again.
+pub fn gatt_changed_heard(me: droid.Obj, characteristic: droid.Obj, value: droid.Obj) needs { droid.Java } {
+    try { changed(me, characteristic, value)? } catch { e => droid.logged(e) }
+}
+
+/// The callback without the bytes: Android 13 and later call it too, and are not listened to.
+pub fn gatt_changed_before_33_heard(me: droid.Obj, characteristic: droid.Obj) needs { droid.Java } {
+    try {
+        if droid.Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() >= 33 { return }
+        let value = droid.obj(characteristic, "$CHARACTERISTIC.getValue()[B", [])?
+        if !value.is_null() { changed(me, characteristic, value)? }
+    } catch { e => droid.logged(e) }
+}
+
+priv fn changed(me: droid.Obj, characteristic: droid.Obj, value: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let uuid = droid.obj(characteristic, "$CHARACTERISTIC.getUuid()Ljava/util/UUID;", [])?
+    let name = droid.text(uuid, "java/util/UUID.toString()Ljava/lang/String;", [])? ?? ""
+    deliver(mail_of(me, "Gatt"), .Changed { uuid: move name, value: droid.Java.bytes(value) })
+}
+
+pub fn scan_heard(me: droid.Obj, result: droid.Obj) needs { droid.Java } {
+    let heard = try { read_result(result)? } catch { e => droid.died(e) }
+    let id = mail_of(me, "Scan")
+    loop {
+        match move std.hot.try_box_claim<ScanMail>(id) {
+            .Claimed { value } => {
+                let _ = value.sink.send(move heard)
+                std.hot.box_put<ScanMail>(id, move value)
+                return
+            }
+            .Busy => { continue }
+            .Invalid => { return }
+        }
+    }
+}
+
+priv fn read_result(result: droid.Obj) -> Heard needs { droid.Java } fails { droid.Thrown } {
+    let device = droid.obj(result, "android/bluetooth/le/ScanResult.getDevice()L$DEVICE;", [])?
+    let address = droid.text(device, "$DEVICE.getAddress()Ljava/lang/String;", [])? ?? ""
+    let record = droid.obj(result, "android/bluetooth/le/ScanResult.getScanRecord()L$RECORD;", [])?
+    let name: Option<str> = .None
+    let maker = false
+    if !record.is_null() {
+        name = droid.text(record, "$RECORD.getDeviceName()Ljava/lang/String;", [])?
+        for company in MAKER_IDS {
+            let data = droid.obj(record, "$RECORD.getManufacturerSpecificData(I)[B", [.Int { v: company }])?
+            maker = maker || !data.is_null()
+        }
+    }
+    if name.is_none() { name = droid.text(device, "$DEVICE.getName()Ljava/lang/String;", [])? }
+    Heard { address: move address, name, maker }
+}

@@ -1,0 +1,59 @@
+namespace model
+
+/// Bytes to write into the phone folder: in memory, or a file of the private directory.
+@derive(std.Json, Eq)
+pub enum Content {
+    Bytes { bytes: Vec<u8> }
+    Private { path: str }
+}
+
+/// The folder of the phone, designated by its address. Handles stand for open reads and prepared writes.
+pub shareable service Folder {
+    fn list(folder: str) -> Vec<PhoneFile> fails { Failed };
+    fn open(folder: str, name: str) -> u64 fails { Failed };
+    /// At most `max` bytes, empty at the end.
+    fn read(handle: u64, max: u64) -> Vec<u8> fails { Failed };
+    fn close(handle: u64);
+    fn write(folder: str, name: str, content: Content) fails { Failed };
+    /// Copies to a provisional file.
+    fn prepare(folder: str, name: str, content: Content) -> u64 fails { Failed };
+    /// Puts the prepared file in place. Without `replace`, an existing file is a failure.
+    fn promote(handle: u64, replace: bool) fails { Failed };
+    fn abandon(handle: u64);
+    fn delete(folder: str, name: str) fails { Failed };
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum KeyKind { Transcription, Synthesis }
+
+/// Encrypted keys. A reference is what `state.json` keeps.
+pub shareable service Keys {
+    fn save(kind: KeyKind, secret: str) -> str fails { Failed };
+    fn read(kind: KeyKind, key_ref: str) -> str fails { Failed };
+    fn remove(kind: KeyKind, key_ref: str) fails { Failed };
+}
+
+/// The journal. A line that cannot be written is lost, without a failure.
+pub shareable service Log {
+    fn add(source: Source, message: str);
+    /// Adds the message after `erreur : `.
+    fn error(source: Source, message: str);
+}
+
+pub shareable service Now {
+    /// Wall clock.
+    fn ms() -> i64;
+    /// For durations only.
+    fn nanos() -> u64;
+    /// Date and time of the phone at this instant.
+    fn local(ms: i64) -> DateTime;
+}
+
+pub shareable service Ids {
+    fn uuid() -> str;
+}
+
+/// Something shown has changed.
+pub shareable service Bell {
+    fn ring();
+}

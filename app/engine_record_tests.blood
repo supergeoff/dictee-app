@@ -1,0 +1,47 @@
+namespace app
+
+priv const ER_NAME: str = "20300102030405"
+
+priv fn er_model(local: model.LocalState, vtt_hash: str) -> screens.Model {
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("Note-$ER_NAME.md", "d1")
+    hashes.insert("Note-$ER_NAME.vtt", vtt_hash.clone())
+    let phone = app.PhoneSnapshot {
+        ok: true, document_hashes: move hashes, folder_uri: .Some("folder"),
+        files: [model.PhoneFile { file_name: "Note-$ER_NAME.md", size: 3 }, model.PhoneFile { file_name: "Note-$ER_NAME.vtt", size: 9 }],
+    }
+    built_from(app.Sources { local: local.clone(), phone }).model
+}
+
+test "the open page is read again when its MD gets a provenance, or its VTT another content" {
+    let local = model.LocalState { phone_tree_uri: .Some("folder") }
+    let before = record_keys(er_model(local, "v1"), .Some(ER_NAME.clone()), false).documents
+    assert before is .Some(_)
+    assert record_keys(er_model(local, "v1"), .Some(ER_NAME.clone()), false).documents == before
+    assert record_keys(er_model(local, "v2"), .Some(ER_NAME.clone()), false).documents != before
+    local.synthesis_provenance = [model.SynthesisProvenance {
+        folder_uri: "folder", md_name: "Note-$ER_NAME.md", model: "m", vtt_sha256: "v1", md_sha256: "d1",
+    }]
+    assert record_keys(er_model(local, "v1"), .Some(ER_NAME.clone()), false).documents != before
+}
+
+test "what a view asks before it knows the engine is kept" {
+    let asked: Vec<screens.Msg> = [.Retry, .SetTheme { theme: .Dark }]
+    act(0, mut asked)
+    assert asked == [.Retry, .SetTheme { theme: .Dark }]
+}
+
+test "the open page is read again when a reading of the box starts or ends, or a task moves" {
+    let local = model.LocalState { phone_tree_uri: .Some("folder") }
+    let shown = er_model(local, "v1")
+    let before = record_keys(shown, .Some(ER_NAME.clone()), false).documents
+    shown.refreshing = true
+    assert record_keys(shown, .Some(ER_NAME.clone()), false).documents != before
+    shown.refreshing = false
+    assert record_keys(shown, .Some(ER_NAME.clone()), false).documents == before
+    shown.local.transcription_tasks = [model.TranscriptionTask {
+        local_id: "1", recording_name: "autre", mp3_name: "", vtt_name: "", folder_uri: "folder", mp3_sha256: "", server_address: "",
+        encrypted_key_ref: "", language: "", model: "", phase: .Pending,
+    }]
+    assert record_keys(shown, .Some(ER_NAME.clone()), false).documents != before
+}

@@ -1,0 +1,117 @@
+/// The `.Live` side of the flows: Android, Google, the radio of the search and the periodic job.
+namespace app
+
+/// For an exception in what runs in the engine: its reason goes to the journal, and the engine goes on.
+fn noted(e: droid.Thrown) needs { model.Log } { model.Log.error(.App, e.reason()) }
+
+pub layer Ids.Live: model.Ids needs { std.sys.Random, std.sys.Clock, model.Log } {
+    fn uuid() -> str {
+        try { std.Uuid.v4()?.text() } catch { e => {
+            model.Log.error(.App, "identifiant : erreur ${e.code}")
+            // Unique all the same.
+            "${std.sys.Clock.wall().ns}"
+        } }
+    }
+}
+
+priv fn cache_path() -> str needs { droid.Java } fails { droid.Thrown } {
+    let dir = droid.obj(droid.Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+    droid.text(dir, "java/io/File.getAbsolutePath()Ljava/lang/String;", [])? ?? ""
+}
+
+priv fn bluetooth_allowed() -> bool needs { droid.Java } fails { droid.Thrown } {
+    droid.granted("android.permission.BLUETOOTH_SCAN")? && droid.granted("android.permission.BLUETOOTH_CONNECT")?
+}
+
+/// Android from any thread; what needs the activity is posted to the engine.
+pub layer app.Phone.Live(handle: u64): app.Phone needs { droid.Java, model.Log } {
+    fn has_bluetooth() -> bool {
+        droid.scoped() { try { bluetooth_allowed()? } catch { e => { noted(e); false } } }
+    }
+    fn ask(request: app.Request) { post(handle, .Chore { work: .Ask { request } }) }
+    fn start_work() {
+        droid.scoped() { try { droid.start_foreground_service("top/supergeoff/dictee/WorkService")? } catch {
+            e => model.Log.error(.App, "service de premier plan refusé : ${e.reason()}")
+        } }
+    }
+    fn needs_notification_permission() -> bool {
+        droid.scoped() { try {
+            droid.Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() >= 33
+                && !droid.granted("android.permission.POST_NOTIFICATIONS")?
+        } catch { e => { noted(e); false } } }
+    }
+    fn has_access(folder: str) -> bool { droid.has_folder_access(folder) }
+    fn keep_folder(folder: str) fails { model.Failed } { droid.keep_folder(folder)? }
+    fn release_folder(folder: str) { droid.release_folder(folder) }
+    fn cache_dir() -> str {
+        droid.Java.enter()
+        defer droid.Java.leave()
+        // Nothing can be made under this one: the job fails.
+        try { cache_path()? } catch { e => { noted(e); "/dev/null" } }
+    }
+}
+
+/// The clipboard and the share sheet want the main thread and an activity.
+pub layer app.Screenless.Live(handle: u64): app.Screenless {
+    fn copy(text: str) { post(handle, .Chore { work: .CopyText { text: text.clone() } }) }
+    fn share(date: str, body: str) fails { model.Failed } { post(handle, .Chore { work: .ShareText { date: date.clone(), body: body.clone() } }) }
+    fn share_failed(reason: str) { post(handle, .ShareFailed { reason: reason.clone() }) }
+}
+
+pub layer app.Google.Live(handle: u64, client: droid.Obj): app.Google needs { droid.Java } {
+    fn token(account: Option<str>) -> str fails { model.Failed } {
+        provide { droid.Tokens.Live(client, account.clone()) } { drive.Tokens.token()? }
+    }
+    fn clear(account: Option<str>, token: str) fails { model.Failed } {
+        provide { droid.Tokens.Live(client, account.clone()) } { drive.Tokens.clear(token)? }
+    }
+    fn authorize_or_ask() -> bool fails { model.Failed } {
+        match move droid.check_consent(client)? {
+            .Granted => true
+            .NeedsUser { pending } => {
+                post(handle, .Chore { work: .Consent { pending } })
+                false
+            }
+        }
+    }
+    fn open_picker() -> bool fails { model.Failed } {
+        let .Some(pending) = droid.picker_intent(client)? else { return false }
+        post(handle, .Chore { work: .Picker { pending } })
+        true
+    }
+    fn revoke(account: str) fails { model.Failed } { droid.revoke_access(client, account)? }
+}
+
+pub layer app.Scanner.Live: app.Scanner needs { droid.ble.Radio, model.Now } {
+    let search: std.sync.Mutex<Option<droid.ble.BoxSearch>> = std.sync.Mutex.new(Option<droid.ble.BoxSearch>.None)
+
+    fn start() -> bool {
+        let made = droid.ble.BoxSearch.start()
+        let started = made.is_some()
+        std.sync.Mutex.with(search, { mut s => s = made })
+        started
+    }
+    fn next(timeout_ms: i64) -> Option<screens.FoundBox> fails { model.Failed } {
+        let taken = std.sync.Mutex.with(search, { mut s => std.mem.replace(mut s, .None) })
+        let .Some(running) = move taken else { return .None }
+        let running = move running
+        let heard = try running.next(timeout_ms)
+        std.sync.Mutex.with(search, { mut s => s = .Some(move running) })
+        match heard {
+            .Ok(found) => if found is .Some(one) { .Some(screens.FoundBox { name: one.name.clone(), address: one.address.clone() }) }
+                else { .None }
+            .Err(e) => fail e.clone()
+        }
+    }
+    fn stop() {
+        std.sync.Mutex.with(search, { mut s => if s is .Some(running) { running.stop() } })
+    }
+    fn connected() -> Vec<str> { [b.name.clone() for b in droid.ble.connected_boxes()] }
+}
+
+/// What the queue tells the engine goes through its events.
+pub layer work.Told.Live(handle: u64): work.Told {
+    fn files_promoted(folder_uri: str) fails { model.Failed } { post(handle, .Then { job: .Core { job: .Promoted { folder: folder_uri.clone() } } }) }
+    fn result(notice: model.ProcessingResultNotice) { post(handle, .Notice { notice: notice.clone() }) }
+    fn launch() { post(handle, .Then { job: .Flow { job: .Follow } }) }
+}

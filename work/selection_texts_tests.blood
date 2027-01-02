@@ -1,0 +1,59 @@
+namespace work
+
+test "each received or refused request is journalled in these words" {
+    let all: Vec<model.Recording> = []
+    all.push(listed_as("20261111090000", true, false, false))
+    all.push(listed_as("20261111100000", true, true, false))
+    all.push(listed_as("20261111110000", false, true, false))
+    let none: Vec<str> = []
+    let lines: Vec<str> = []
+    for e in request_journal_events(all.view_of(), .None, Map.new(), none.view_of(), .Missing)? {
+        lines.push("${e.source.name()} ${e.name ?? ""} : ${e.message}")
+    }
+    assert lines == [
+        "STT Note-20261111090000 : demande reçue (fichiers manquants)",
+        "LLM Note-20261111100000 : demande reçue (fichiers manquants)",
+        "LLM Note-20261111110000 : demande écartée, MP3 absent sur le téléphone",
+    ]
+    let errors: Map<str, model.StepErrors> = Map.new()
+    errors.insert("20261111090000", model.StepErrors { recover: .Some("x") })
+    let busy: Vec<str> = ["20261111100000"]
+    let refused: Vec<str> = []
+    for e in request_journal_events(all.view_of(), .Some(["20261111090000", "20261111100000"]), errors, busy.view_of(), .Missing)? {
+        refused.push(e.message.clone())
+    }
+    assert refused == ["demande écartée, récupération en échec", "demande écartée, tâche déjà active"]
+    let redo = request_journal_events(all.view_of(), .Some(["20261111090000"]), Map.new(), none.view_of(), .RedoMd)?
+    assert redo[0].message == "demande écartée, VTT absent"
+    let both = request_journal_events(all.view_of(), .Some(["20261111100000"]), Map.new(), none.view_of(), .RedoVttAndMd)?
+    assert both[0].message == "demande reçue (VTT et MD à refaire)"
+}
+
+test "a lone MD without settings is toasted and journalled in these words" {
+    assert UNCONFIGURED_SYNTHESIS_TOAST == "Réglages de synthèse à compléter. Ouvre Réglages, rubrique Synthèse."
+    let all: Vec<model.Recording> = []
+    all.push(listed_as("20261111100000", true, true, false))
+    all.push(listed_as("20261111090000", true, false, false))
+    let none: Vec<str> = []
+    assert unconfigured_synthesis_lines(all.view_of(), .None, Map.new(), none.view_of(), .Missing)?
+        == ["Note-20261111100000 : réglages de synthèse à compléter"]
+    assert unconfigured_synthesis_lines(all.view_of(), .None, Map.new(), none.view_of(), .RedoVttAndMd)?.is_empty()
+}
+
+test "the two messages of an unreadable transcription key are these" {
+    assert KEY_SUSPENSION == "Clé inaccessible. Vérifie les réglages de transcription."
+    assert KEY_UNREADABLE_MESSAGE == "Clé de transcription inaccessible. Vérifie les réglages."
+}
+
+test "the settings refuse a long glossary and a lost synthesis key in these words" {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory } {
+        let repo = state.Repo.open()
+        defer repo.release()
+        let saving = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move saving)
+        let long = try save_transcription_settings(repo, saving, model.TranscriptionSettings { glossary: "x".repeat(20_001) }, .None)
+        if long is .Err(e) { assert e.message == "Glossaire hors limites" } else { assert false }
+        let none = try synthesis_test_key(repo, "")
+        if none is .Err(e) { assert e.message == "Clé de synthèse inaccessible ou invalide." } else { assert false }
+    }
+}

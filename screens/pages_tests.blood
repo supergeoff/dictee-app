@@ -1,0 +1,144 @@
+/// Every page at the normal size of the text and at twice that size, and the faults of the lightened screens.
+namespace screens
+
+/// The names among `names` that the page does not show within a window of `width`, or "".
+priv fn outside(s: screens.Screen, width: f32, names: [str]) -> str {
+    for name in names {
+        let found = nodes_of(s, name)
+        if found.is_empty() || found[0u64].x < 0.0 || found[0u64].x + found[0u64].w > width + 0.5 { return name.clone() }
+    }
+    ""
+}
+
+/// The page at both sizes of the text.
+priv fn fits(mut s: screens.Screen, names: [str]) -> str needs { ui.WindowHost } {
+    sized(mut s, 400, 6000, 20u64 * SEC)
+    let plain = outside(s, 400.0, names)
+    if plain != "" { return "1 : $plain" }
+    enlarged(mut s, 2.0, 30u64 * SEC)
+    let large = outside(s, 400.0, names)
+    if large == "" { "" } else { "2 : $large" }
+}
+
+test "the welcome page fits at both sizes of the text" {
+    provide { ui.WindowHost } {
+        assert fits(mut tall(screens.Model { dark: false }), ["Réglages", "Rechercher le boîtier"]) == ""
+    }
+}
+
+test "the list fits at both sizes of the text" {
+    provide { ui.WindowHost } {
+        assert fits(mut tall(full()), ["Réglages", "Tout", "Boîtier", "Téléphone", "Drive"]) == ""
+    }
+}
+
+test "the page of a recording fits at both sizes of the text" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), spoken())
+        assert outside(s, 400.0, ["Transcription", "Synthèse"]) == ""
+        enlarged(mut s, 2.0, 30u64 * SEC)
+        assert outside(s, 400.0, ["Transcription", "Synthèse"]) == ""
+    }
+}
+
+test "the settings fit at both sizes of the text" {
+    provide { ui.WindowHost } {
+        assert fits(mut tall(screens.Model { dark: false }), ["Réglages"]) == ""
+        assert fits(mut on_page(screens.Model { dark: false }, ["Réglages"]), ["Boîtier", "Transcription", "Synthèse", "Journal"]) == ""
+    }
+}
+
+test "the pages of the transcription and of the synthesis fit at both sizes of the text" {
+    provide { ui.WindowHost } {
+        assert fits(mut on_page(configured(), ["Transcription"]), ["Enregistrer"]) == ""
+        assert fits(mut on_page(configured(), ["Synthèse"]), ["Enregistrer", "Tester"]) == ""
+        assert fits(mut on_page(configured(), ["Synthèse", "Prompt et format"]), ["Enregistrer le prompt", "Rétablir le prompt par défaut"]) == ""
+    }
+}
+
+test "the folders of Drive and the journal fit at both sizes of the text" {
+    provide { ui.WindowHost } {
+        assert fits(mut on_page(drive_on(), ["Stockage et Google Drive", "Réunions"]), ["Nouveau dossier"]) == ""
+        assert fits(mut on_page(two_lines(), ["Journal"]), ["Vider le journal", "Tout"]) == ""
+    }
+}
+
+/// Bug 1: a long name of the device pushed the button of the settings off a narrow window.
+test "the button of the settings keeps 48 dp whatever the name of the device" {
+    provide { ui.WindowHost } {
+        let m = full()
+        m.local.device_name = .Some("MECHEN essai au nom beaucoup trop long pour la barre")
+        let s = screens.Screen.new()
+        started(mut s, 320, 800)
+        s.show(move m)
+        enlarged(mut s, 2.0, SEC)
+        let n = nodes_of(s, "Réglages")[0u64]
+        assert n.w >= TOUCH && n.h >= TOUCH && n.x >= 0.0 && n.x + n.w <= 320.5
+    }
+}
+
+/// Bug 2: the text of a button went on one line, past its edges.
+test "the text of a button goes on to a second line" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Synthèse", "Prompt et format"])
+        sized(mut s, 320, 6000, 20u64 * SEC)
+        enlarged(mut s, 2.0, 30u64 * SEC)
+        let n = nodes_of(s, "Rétablir le prompt par défaut")[0u64]
+        assert n.h > TOUCH && n.x >= 0.0 && n.x + n.w <= 320.5
+    }
+}
+
+/// Bug 3: over the keyboard of a short window, the dialog of a new folder was cut.
+test "a dialog higher than what the keyboard leaves scrolls" {
+    provide { ui.WindowHost } {
+        let s = on_page(drive_on(), ["Stockage et Google Drive", "Réunions"])
+        click(mut s, "Nouveau dossier", 20u64 * SEC)
+        sized(mut s, 400, 420, 30u64 * SEC)
+        edges_told(mut s, 230.0, 31u64 * SEC)
+        let _ = frame(mut s, 32u64 * SEC)
+        let title = nodes_of(s, "Nom du dossier")[0u64]
+        assert s.surface.inner.window.scroll_range(200.0, title.y + 4.0) is .Some(r) && r.most > 0.0
+    }
+}
+
+/// Bug 4: the keyboard hid the button that saves the prompt, and nothing scrolled to it.
+test "the button that saves the prompt is reached over the open keyboard" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Synthèse", "Prompt et format"])
+        sized(mut s, 400, 800, 20u64 * SEC)
+        edges_told(mut s, 330.0, 21u64 * SEC)
+        let _ = frame(mut s, 22u64 * SEC)
+        wheel(mut s, 300, 2000, 23u64 * SEC)
+        let n = nodes_of(s, "Enregistrer le prompt")[0u64]
+        assert n.y >= STATUS_BAR && n.y + n.h <= 800.0 - 330.0 + 0.5
+    }
+}
+
+/// Bug 5: controls smaller than what a finger needs.
+test "what is touched is 48 dp high at least" {
+    provide { ui.WindowHost } {
+        let list = opened(full())
+        for name in ["Réglages", "Tout", "Boîtier", "Téléphone", "Drive"] {
+            assert ("$name", nodes_of(list, name)[0u64].h >= TOUCH) == ("$name", true)
+        }
+        assert nodes_of(list, "MECHEN essai")[0u64].h >= TOUCH
+        let settings = on_page(configured(), [])
+        for name in ["Clair", "Sombre", "Système"] { assert nodes_of(settings, name)[0u64].h >= TOUCH }
+        let sheet = open_sheet(sheet_model(), ready_view())
+        for name in ["Lecture", "Position de lecture"] { for n in nodes_of(sheet, name) { assert n.h == 48.0 } }
+        let glossary = on_page(configured(), ["Transcription"])
+        assert nodes_of(glossary, "Retirer Alpha")[0u64].h >= TOUCH
+        let voices = speakers_open()
+        for name in ["Écouter un extrait de Speaker 1", "Effacer le nom de Speaker 1"] {
+            let n = nodes_of(voices, name)[0u64]
+            assert ("$name", n.w >= TOUCH && n.h >= TOUCH) == ("$name", true)
+        }
+    }
+}
+
+test "a screen reader hears which filter is chosen" {
+    provide { ui.WindowHost } {
+        let s = opened(full())
+        assert (nodes_of(s, "Tout")[0u64].flags & ui.CHECKED) != 0u8 && (nodes_of(s, "Drive")[0u64].flags & ui.CHECKED) == 0u8
+    }
+}

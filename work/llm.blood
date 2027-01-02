@@ -1,0 +1,134 @@
+/// The synthesis client. It never retries and writes nothing to the journal.
+namespace work
+
+priv const TEST_REQUEST: str = "Réponds brièvement pour confirmer la connexion."
+
+/// What a subject is asked about: the texts of the VTT segments joined by line feeds. An unreadable
+/// VTT is a failure.
+pub shareable service SubjectText {
+    fn of(vtt: [u8]) -> str fails { model.Failed };
+}
+
+/// `total_ms` bounds a whole exchange: 7 200 000 in the application (60 000 at most for a subject).
+pub layer Llm.Live(total_ms: i64): Llm needs { net.Http, model.Keys, SubjectText } {
+    fn complete(context: model.SynthesisContext, vtt: [u8]) -> Vec<u8> fails { model.Failed } {
+        let prompt = context.system_prompt ?? ""
+        if model.is_blank(prompt) || model.is_blank(context.vtt_sha256 ?? "") { fail llm_failure(.Permanent) }
+        let .Ok(content) = try std.bytes.to_str(vtt) else { fail llm_failure(.Permanent) }
+        llm_check(context.base_url, context.model, prompt)?
+        let key = llm_key(context.credential_ref)?
+        llm_request(context.base_url, context.model, prompt, content, key, total_ms)?
+    }
+
+    fn subject(context: model.SynthesisContext, vtt: [u8]) -> Option<str> fails { model.Failed } {
+        let .Ok(text) = try SubjectText.of(vtt) else { fail llm_failure(.Transient) }
+        llm_check(context.base_url, context.model, records.SUBJECT_INSTRUCTION)?
+        let key = llm_key(context.credential_ref)?
+        let user = model.take_chars(text, 12_000)
+        let limit = std.num.min(total_ms, 60_000)
+        let answer = llm_request(context.base_url, context.model, records.SUBJECT_INSTRUCTION, user, key, limit)?
+        records.clean_subject(std.bytes.to_str(answer.view_of()) ?? "")
+    }
+
+    fn r#test(settings: model.SynthesisSettings, secret: str) fails { model.Failed } {
+        llm_check(settings.base_url, settings.model, settings.prompt)?
+        if !key_ok(secret) { fail llm_failure(.Credential) }
+        let _ = llm_request(settings.base_url, settings.model, settings.prompt, TEST_REQUEST, secret, total_ms)?
+    }
+}
+
+priv fn llm_message(kind: model.SynthesisFailureKind) -> str {
+    match kind {
+        .Transient => "La connexion au service de synthèse a échoué ou a expiré."
+        .Permanent => "La requête de synthèse a été refusée ou sa configuration est invalide."
+        .InvalidResponse => "La réponse du service de synthèse est invalide ou incomplète."
+        .Credential => "Clé de synthèse inaccessible ou invalide."
+    }
+}
+
+priv fn llm_failure(kind: model.SynthesisFailureKind) -> model.Failed {
+    model.Failed { why: .Synthesis { kind }, message: llm_message(kind) }
+}
+
+priv fn llm_check(base: str, name: str, prompt: str) fails { model.Failed } {
+    if !server_base_ok(base) || model.is_blank(name) || model.is_blank(prompt) { fail llm_failure(.Permanent) }
+}
+
+priv fn llm_key(key_ref: str) -> str needs { model.Keys } fails { model.Failed } {
+    if model.is_blank(key_ref) { fail llm_failure(.Credential) }
+    let .Ok(key) = try model.Keys.read(.Synthesis, key_ref) else { fail llm_failure(.Credential) }
+    if !key_ok(key) { fail llm_failure(.Credential) }
+    key
+}
+
+@derive(std.Json)
+priv struct Said { role: str, content: Option<str>, @std.Json(omit_empty) refusal: Option<std.json.Value> = .None, @std.Json(omit_empty) tool_calls: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+priv struct Chat { model: str, messages: Vec<Said> }
+
+@derive(std.Json)
+priv struct Choice { finish_reason: Option<str>, message: Said }
+
+@derive(std.Json)
+priv struct Answer { choices: Vec<Choice> }
+
+@derive(std.Json)
+priv struct Refused { error: RefusedCode }
+
+@derive(std.Json)
+priv struct RefusedCode { code: str }
+
+priv fn read_body<T: std.Json>(body: [u8]) -> Option<T> {
+    let .Ok(text) = try std.bytes.to_str(body) else { return .None }
+    // Some servers start their answer with a byte order mark.
+    let json: str = if text.starts_with("\u{FEFF}") { text[3..].clone() } else { text }
+    (try std.json.decode<T>(json)).ok()
+}
+
+priv fn context_too_long(body: [u8]) -> bool {
+    if read_body<Refused>(body) is .Some(r) { r.error.code == "context_length_exceeded" } else { false }
+}
+
+priv fn chat_body(name: str, system: str, user: str) -> Vec<u8> {
+    let messages: Vec<Said> = [Said { role: "system", content: .Some(system.clone()) }, Said { role: "user", content: .Some(user.clone()) }]
+    std.bytes.of_str(std.json.encode(Chat { model: name.clone(), messages }))
+}
+
+priv fn llm_request(base: str, name: str, system: str, user: str, key: str, limit_ms: i64) -> Vec<u8>
+needs { net.Http } fails { model.Failed } {
+    let request = net.Request {
+        method: "POST",
+        url: "$base/chat/completions",
+        headers: [bearer(key), net.Header { name: "Content-Type", value: "application/json" }],
+        connect_ms: std.num.min(30_000, limit_ms),
+        idle_ms: limit_ms,
+        total_ms: .Some(limit_ms),
+        error_body: .Busy,
+    }
+    let body = net.Source.Bytes { bytes: chat_body(name, system, user) }
+    let response = try { net.Http.send(request, body, { _ => () })? } catch {
+        net.Trouble.Cancelled => fail model.Failed { why: .Cancelled, message: llm_message(.Transient) }
+        net.Trouble.NotSent { .. } => fail llm_failure(.Transient)
+        net.Trouble.NoResponse { .. } => fail llm_failure(.Transient)
+    }
+    if response.code < 200 || response.code > 299 {
+        let busy = response.code == 429 || (response.code >= 500 && response.code <= 599)
+        if busy && !context_too_long(response.body.view_of()) { fail llm_failure(.Transient) }
+        fail llm_failure(.Permanent)
+    }
+    if length_differs(response) { fail llm_failure(.InvalidResponse) }
+    let .Some(content) = chat_content(response.body.view_of()) else { fail llm_failure(.InvalidResponse) }
+    std.bytes.of_str(content)
+}
+
+/// The text of the first choice, when it is a complete and unrefused assistant answer.
+priv fn chat_content(body: [u8]) -> Option<str> {
+    let .Some(answer) = read_body<Answer>(body) else { return .None }
+    if answer.choices.is_empty() { return .None }
+    let choice = answer.choices[0]
+    let said = choice.message
+    if (choice.finish_reason ?? "stop") != "stop" || said.role != "assistant" || said.refusal.is_some() || said.tool_calls.is_some() { return .None }
+    let content = said.content ?? ""
+    if model.is_blank(content) { .None } else { .Some(content.clone()) }
+}

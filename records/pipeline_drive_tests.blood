@@ -1,0 +1,120 @@
+namespace records
+
+test "the first reason and the badge follow their order" {
+    let two = pl_enabled(pl_none())
+    two.local.errors.insert(PL_NAME.clone(), model.StepErrors { recover: .Some("boîtier"), send: .Some("drive") })
+    assert pl_reason(two) == "boîtier"
+    let error = pl_recovering(pl_mp3())
+    error.local.drive_enabled = true
+    error.local.errors.insert(PL_NAME.clone(), model.StepErrors { send: .Some("erreur") })
+    assert pl_run(error).badge == "Erreur"
+    let recovering = pl_recovering(pl_none())
+    recovering.busy.recovering_percent = 7
+    assert pl_run(recovering).badge == "Récupération 7 %"
+    let sending = pl_enabled(pl_mp3())
+    sending.busy.sending = .Some(PL_NAME.clone())
+    assert pl_run(sending).badge == "Envoi…"
+    let queued = pl_with_tasks(pl_mp3(), [pl_task(PL_OLDER, .Tracking), pl_task(PL_NAME, .Tracking)])
+    assert pl_run(queued).badge == "En attente"
+    assert pl_run(pl_with_tasks(pl_mp3(), [pl_task(PL_NAME, .Tracking)])).badge == "Transcription…"
+    assert pl_run(pl_with_tasks(pl_all(), [pl_synth(.Calling, false)])).badge == "Synthèse…"
+    assert pl_run(pl_input(pl_mp3())).badge == "MP3"
+    assert pl_run(pl_input(pl_vtt())).badge == "VTT"
+    assert pl_run(pl_input(pl_all())).badge == "MD"
+    assert pl_run(pl_input(pl_none())).badge == "Sur le boîtier"
+    assert pl_run(pl_input(pl_recording([], false))).badge == "Absent"
+}
+
+test "a remote copy needs a receipt for this destination and identity" {
+    let entries = [pl_copy("Call-$PL_NAME.mp3", "mp3"), pl_copy("Call-$PL_NAME.vtt", "vtt"), pl_copy("Call-$PL_NAME.md", "md")]
+    let listing = pl_listing(entries.clone())
+    let r = merge_recordings([], [], .Some(listing.clone()), Map.new(), model.Busy {}, { _, _ => () })[0].clone()
+    let base = pl_enabled(r)
+    base.drive = .Some(listing)
+    base.local.drive_account = .Some("account")
+    base.local.chosen_folder_id = .Some("folder")
+    let absent = ["Absent", "Absent", "Absent"]
+    let variants: [Vec<model.DriveReceipt>; 4] = [
+        [], pl_receipts(entries, "other", "", "hash"), pl_receipts(entries, "folder", "other", "hash"),
+        pl_receipts(entries, "folder", "", ""),
+    ]
+    for proof in variants {
+        let i = base.clone()
+        i.local.drive_receipts = proof.clone()
+        let p = pl_run(i)
+        for n in 0..3 {
+            assert p.steps[n].status == .Todo && p.steps[n].label == "Absent"
+            assert p.steps[n].reason == .Some("Copie distante non vérifiée.")
+        }
+        assert p.button.is_none()
+    }
+    let verified = base.clone()
+    verified.local.drive_receipts = pl_receipts(entries, "folder", "", "hash")
+    assert pl_labels(verified) == ["Sur Drive", "Sur Drive", "Sur Drive"]
+    let nowhere = verified.clone()
+    nowhere.local.chosen_folder_id = .None
+    assert pl_labels(nowhere) == absent
+    let twice = verified.clone()
+    let more: Vec<model.DriveFile> = [e.clone() for e in entries]
+    more.push(pl_copy("Note-$PL_NAME.vtt", "duplicate"))
+    twice.drive = .Some(pl_listing(more))
+    assert pl_step(twice, .Vtt).label == "Absent"
+    let old = [pl_copy("$PL_NAME.mp3", "legacy")]
+    let legacy = base.clone()
+    legacy.local.drive_receipts = pl_receipts(old, "folder", "", "hash")
+    legacy.drive = .Some(pl_listing(old.clone()))
+    assert pl_step(legacy, .Phone).label == "Sur Drive"
+    let empty = base.clone()
+    empty.drive = .Some(pl_listing([]))
+    assert pl_labels(empty) == absent
+    let local = base.clone()
+    local.recording = pl_recording([.Mp3], false)
+    assert pl_labels(local) == ["Fait", "Absent", "Absent"]
+    assert pl_action(local) == .Some(.CreateVttAndMd)
+    let proven = verified.clone()
+    proven.recording = pl_recording([.Mp3], false)
+    assert pl_action(proven) == .Some(.CreateVttAndMd)
+    let boxed = base.clone()
+    boxed.recording = pl_none()
+    assert pl_action(boxed) == .Some(.Recover)
+}
+
+priv fn pl_sent(mp3: [str]) -> model.PipelineInput {
+    let documents = [pl_copy("Note-$PL_NAME.vtt", "vtt"), pl_copy("Note-$PL_NAME.md", "md")]
+    let entries: Vec<model.DriveFile> = [e.clone() for e in documents]
+    for name in mp3 { entries.push(pl_copy(name, name)) }
+    let i = pl_enabled(pl_all())
+    i.drive = .Some(pl_listing(entries))
+    i.local.drive_account = .Some("account")
+    i.local.chosen_folder_id = .Some("folder")
+    i.local.drive_receipts = pl_receipts(documents, "folder", "", "hash")
+    i.local.drive_send_formats = [.Mp3, .Vtt, .Md]
+    i.document_hashes.insert("Note-$PL_NAME.vtt", "hash")
+    i.document_hashes.insert("Note-$PL_NAME.md", "hash")
+    i
+}
+
+test "completion, counter and presentation agree" {
+    for remote in ["Note-$PL_NAME.mp3", "Call-$PL_NAME.mp3", "$PL_NAME.mp3"] {
+        let done = pl_sent([remote.clone()])
+        assert pl_step(done, .Drive).status == .Done
+        assert pl_run(done).badge == "Sur Drive"
+        assert cloud_send_count([done.recording.clone()], done.drive, done.local, done.document_hashes) == 0
+    }
+    let conflict = pl_sent(["Note-$PL_NAME.mp3", "Call-$PL_NAME.mp3"])
+    assert cloud_send_count([conflict.recording.clone()], conflict.drive, conflict.local, conflict.document_hashes) == 1
+    assert pl_action(conflict) == .Some(.Send)
+    assert pl_run(conflict).badge == "MD"
+    let changed = pl_sent(["Note-$PL_NAME.mp3"])
+    changed.document_hashes.insert("Note-$PL_NAME.vtt", "other")
+    assert pl_run(changed).badge == "MD"
+    let unknown = pl_sent(["Note-$PL_NAME.mp3"])
+    unknown.document_hashes = Map.new()
+    assert pl_step(unknown, .Drive).status == .Todo
+    let unproven = pl_sent(["Note-$PL_NAME.mp3"])
+    unproven.local.drive_receipts = []
+    assert pl_step(unproven, .Drive).status == .Todo
+    let stale = pl_sent(["Note-$PL_NAME.mp3"])
+    stale.provenance = .Stale
+    assert pl_run(stale).badge != "Sur Drive"
+}

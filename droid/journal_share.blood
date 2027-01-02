@@ -1,0 +1,49 @@
+/// Export of the journal: a file of `cacheDir/export/`, offered to other apps through `FileShare`.
+namespace droid
+
+priv const AUTHORITY: str = "top.supergeoff.dictee.files"
+
+pub fn export_name(date: str) -> str { "dictee-journal-$date.txt" }
+
+/// Writes the text and opens the share sheet. `date` is `AAAA-MM-JJ`. On failure the screen says
+/// « Export impossible » and the journal gets « export du journal : » and `detail`.
+pub fn share_journal(activity: Obj, date: str, body: str) needs { Java } fails { model.Failed } {
+    Java.enter()
+    defer Java.leave()
+    try { share_file(activity, export_name(date), body)? } catch {
+        e => fail model.Failed { why: .Other, message: "Export impossible", detail: e.reason() }
+    }
+}
+
+priv fn share_file(activity: Obj, name: str, body: str) needs { Java } fails { Thrown } {
+    let cache = obj(Java.app(), "android/content/Context.getCacheDir()Ljava/io/File;", [])?
+    let folder = Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: cache }, .Text { s: "export" }])?
+    let _ = bool(folder, "java/io/File.mkdirs()Z", [])?
+    let file = Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: folder }, .Text { s: name.clone() }])?
+    let path = text(file, "java/io/File.getPath()Ljava/lang/String;", [])? ?? ""
+    let out = Java.make("java/io/FileOutputStream(Ljava/lang/String;)", [.Text { s: path }])?
+    let written: Option<Thrown> = try {
+        unit(out, "java/io/OutputStream.write([B)V", [.Bytes { b: std.bytes.of_str(body) }])?
+        .None
+    } catch { e => .Some(e.clone()) }
+    if move written is .Some(e) {
+        try { unit(out, "java/io/OutputStream.close()V", [])? } catch { late => logged(late) }
+        fail e
+    }
+    unit(out, "java/io/OutputStream.close()V", [])?
+    let uri = Java.static_call("android/net/Uri.parse(Ljava/lang/String;)Landroid/net/Uri;",
+        [.Text { s: "content://$AUTHORITY/export/$name" }])?.as_obj()
+
+    let send = Java.make("$INTENT(Ljava/lang/String;)", [.Text { s: "android.intent.action.SEND" }])?
+    let _ = obj(send, "$INTENT.setType(Ljava/lang/String;)L$INTENT;", [.Text { s: "text/plain" }])?
+    let _ = obj(send, "$INTENT.putExtra(Ljava/lang/String;Landroid/os/Parcelable;)L$INTENT;",
+        [.Text { s: "android.intent.extra.STREAM" }, .Obj { o: uri }])?
+    let clip = Java.static_call("android/content/ClipData.newRawUri(Ljava/lang/CharSequence;Landroid/net/Uri;)Landroid/content/ClipData;",
+        [.Obj { o: NULL }, .Obj { o: uri }])?.as_obj()
+    unit(send, "$INTENT.setClipData(Landroid/content/ClipData;)V", [.Obj { o: clip }])?
+    // FLAG_GRANT_READ_URI_PERMISSION.
+    let _ = obj(send, "$INTENT.addFlags(I)L$INTENT;", [.Int { v: 1 }])?
+    let chooser = Java.static_call("$INTENT.createChooser(L$INTENT;Ljava/lang/CharSequence;)L$INTENT;",
+        [.Obj { o: send }, .Obj { o: NULL }])?.as_obj()
+    unit(activity, "android/app/Activity.startActivity(L$INTENT;)V", [.Obj { o: chooser }])?
+}

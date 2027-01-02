@@ -1,0 +1,305 @@
+/// The real `Http`: one connection per request, the body sent and read by blocks.
+namespace net
+
+/// `cert_dirs` are tried in order for the root certificates. Android blocks clear http: with
+/// `cleartext` false, an http address is refused before any connection.
+/// `removed` is the directory where Android notes the certificates that the user turned off.
+pub layer Http.Live(move cert_dirs: Vec<str>, cleartext: bool, move removed: str): Http
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls, Paths, model.Folder, std.tasks.Tasks } {
+    fn send(request: Request, body: Source, sent: i64 -> ()) -> Response fails { Trouble } {
+        scope {
+            let setup = Setup { cert_dirs: cert_dirs.clone(), removed: removed.clone(), connect_ms: request.connect_ms, end: .None }
+            exchange(std.tasks.scope_token(), setup, cleartext, request, body, sent)?
+        }
+    }
+}
+
+/// Android's directories of root certificates, the newest first.
+pub fn android_cert_dirs() -> Vec<str> { ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] }
+
+/// Where Android notes the certificates that this user turned off: `Environment.getUserConfigDirectory`.
+pub fn removed_certs_dir(user: i32) -> str { "/data/misc/user/$user/cacerts-removed" }
+
+priv fn exchange(tok: std.tasks.CancelToken, setup: Setup, cleartext: bool, request: Request, body: Source, sent: i64 -> ()) -> Response
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls, Paths, model.Folder, std.tasks.Tasks } fails { Trouble } {
+    let target = parse_url(request.url)?
+    check_headers(request)?
+    check_length(body)?
+    if !target.secure && !cleartext {
+        fail Trouble.NotSent { detail: "Adresse http refusée : utilise https (${target.host})." }
+    }
+    let end: Option<u64> = match request.total_ms {
+        .Some(total) => .Some(now_ms() + total.to_u64())
+        .None => .None
+    }
+    let ready = setup.clone()
+    ready.end = end
+    let hop = request.clone()
+    let at = target
+    let followed: u64 = 0
+    loop {
+        let response = one_hop(tok, ready, hop, at, body, sent)?
+        if !request.follow_redirects { return move response }
+        let .Some((url, next)) = redirect(hop, at, response) else { return move response }
+        followed += 1
+        if followed > MAX_FOLLOW_UPS { fail broken("Trop de redirections.") }
+        if !same_origin(at, next) { hop.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, "Authorization") }) }
+        hop.url = url.clone()
+        at = next
+    }
+}
+
+priv fn one_hop(tok: std.tasks.CancelToken, setup: Setup, request: Request, target: Target, body: Source, sent: i64 -> ()) -> Response
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls, Paths, model.Folder, std.tasks.Tasks } fails { Trouble } {
+    let end = setup.end
+    let pipe = open_pipe(tok, setup, target)?
+    let asked_gzip = header(request.headers.view_of(), "Accept-Encoding") is .None
+    let chunked = length_of(body) is .None && !(body is .None)
+    let head = request_head(request, target, body, asked_gzip)
+    let written = send_request(tok, move pipe, head, body, chunked, request.idle_ms, end, sent)?
+    read_response(tok, move written, request.idle_ms, end, asked_gzip, request.error_body)?
+}
+
+/// A control character, the tab apart, could add a header of its own. The value, which may be a key, is never shown.
+priv fn check_headers(request: Request) fails { Trouble } {
+    for h in request.headers {
+        let bad = false
+        for i in 0u64..h.name.len() {
+            let c = h.name.byte(i)
+            if c <= 0x20 || c >= 0x7F { bad = true }
+        }
+        for i in 0u64..h.value.len() {
+            let c = h.value.byte(i)
+            if c < 0x20 && c != '\t' || c == 0x7F { bad = true }
+        }
+        if bad { fail Trouble.NotSent { detail: "En-tête HTTP invalide : ${h.name.trim()}" } }
+    }
+}
+
+/// A negative length is refused before anything leaves.
+priv fn check_length(body: Source) fails { Trouble } {
+    let length: Option<i64> = match body {
+        .File { length, .. } => length
+        .Private { length, .. } => length
+        _ => .None
+    }
+    if length is .Some(n) && n < 0 { fail Trouble.NotSent { detail: "Taille du fichier à envoyer invalide." } }
+}
+
+/// The length of the whole body, when known.
+priv fn length_of(body: Source) -> Option<u64> {
+    match body {
+        .None => .None
+        .Bytes { bytes } => .Some(bytes.len())
+        .File { prefix, suffix, length, .. } => framed_length(prefix.len() + suffix.len(), length)
+        .Private { prefix, suffix, length, .. } => framed_length(prefix.len() + suffix.len(), length)
+    }
+}
+
+priv fn framed_length(around: u64, length: Option<i64>) -> Option<u64> {
+    match length {
+        .Some(n) => .Some(around + n.to_u64())
+        .None => .None
+    }
+}
+
+priv const USER_AGENT: str = "Dalvik/2.1.0"
+
+priv fn request_head(request: Request, target: Target, body: Source, gzip: bool) -> str {
+    let head = "${request.method} ${target.path} HTTP/1.1\r\n"
+    for h in request.headers { head.push("${h.name}: ${h.value}\r\n") }
+    // A type is named for any body that may be sent, an empty one included.
+    let sends = request.method == "POST" || request.method == "PUT" || request.method == "PATCH"
+    if sends && header(request.headers.view_of(), "Content-Type") is .None {
+        head.push("Content-Type: application/x-www-form-urlencoded\r\n")
+    }
+    head.push("User-Agent: $USER_AGENT\r\nHost: ${target.authority}\r\nConnection: close\r\n")
+    if gzip { head.push("Accept-Encoding: gzip\r\n") }
+    match length_of(body) {
+        .Some(n) => head.push("Content-Length: $n\r\n")
+        .None => if !(body is .None) {
+            head.push("Transfer-Encoding: chunked\r\n")
+        } else if request.method == "POST" || request.method == "PUT" {
+            head.push("Content-Length: 0\r\n")
+        }
+    }
+    head.push("\r\n")
+    head
+}
+
+/// Writes all of `tx`, closing the connection on a failure, or when nothing goes for `idle_ms`.
+priv fn write_all(tok: std.tasks.CancelToken, move pipe: Pipe, tx: std.bytes.Bytes, idle_ms: i64, end: Option<u64>) -> Pipe
+needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Trouble } {
+    let at: u64 = 0
+    let micros: u64 = 100
+    let flushed = true
+    let quiet_since = now_ms()
+    let open = move pipe
+    loop {
+        if at >= tx.len() && flushed { break }
+        if (try guard(tok, end, true)) is .Err(stop) {
+            close_pipe(move open)
+            fail stop
+        }
+        if now_ms() - quiet_since >= idle_ms.to_u64() {
+            close_pipe(move open)
+            fail broken(TIMEOUT)
+        }
+        let (next, step, done) = pipe_write(move open, tx, at)
+        open = move next
+        flushed = done
+        match step {
+            .Moved { n } => {
+                at += n
+                micros = 100
+                if n > 0 { quiet_since = now_ms() }
+                if n == 0 && !done { pause(mut micros) }
+            }
+            .Blocked => pause(mut micros)
+            .Ended => {
+                close_pipe(move open)
+                fail broken("Connexion coupée par le serveur.")
+            }
+            .Broken { detail } => {
+                close_pipe(move open)
+                fail broken(detail)
+            }
+        }
+    }
+    move open
+}
+
+/// One piece of the body, in its own chunk when the length is unknown.
+priv fn write_piece(tok: std.tasks.CancelToken, move pipe: Pipe, piece: [u8], chunked: bool, idle_ms: i64, end: Option<u64>) -> Pipe
+needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Trouble } {
+    if piece.len() == 0 { return move pipe }
+    let tx = std.bytes.Bytes.new()
+    if chunked { tx.push_str("${std.text.fmt_hex_u64(piece.len(), 1)}\r\n") }
+    tx.push_bytes(piece)
+    if chunked { tx.push_str("\r\n") }
+    write_all(tok, move pipe, tx, idle_ms, end)?
+}
+
+priv fn send_request(tok: std.tasks.CancelToken, move pipe: Pipe,
+    head: str,
+    body: Source,
+    chunked: bool,
+    idle_ms: i64,
+    end: Option<u64>,
+    sent: i64 -> (),
+) -> Pipe needs { std.sys.Net, std.sys.Fs, std.sys.Clock, tls.Tls, model.Folder, std.tasks.Tasks } fails { Trouble } {
+    let open = write_piece(tok, move pipe, std.bytes.of_str(head).view_of(), false, idle_ms, end)?
+    match body {
+        .None => return move open
+        .Bytes { bytes } => open = write_piece(tok, move open, bytes.view_of(), false, idle_ms, end)?
+        .File { folder, name, prefix, suffix, length } => {
+            open = write_piece(tok, move open, prefix.view_of(), chunked, idle_ms, end)?
+            open = send_phone_file(tok, move open, folder, name, length, chunked, idle_ms, end, sent)?
+            open = write_piece(tok, move open, suffix.view_of(), chunked, idle_ms, end)?
+        }
+        .Private { path, prefix, suffix, length } => {
+            open = write_piece(tok, move open, prefix.view_of(), chunked, idle_ms, end)?
+            open = send_private_file(tok, move open, path, length, chunked, idle_ms, end, sent)?
+            open = write_piece(tok, move open, suffix.view_of(), chunked, idle_ms, end)?
+        }
+    }
+    if chunked {
+        let last = std.bytes.Bytes.new()
+        last.push_str("0\r\n\r\n")
+        open = write_all(tok, move open, last, idle_ms, end)?
+    }
+    move open
+}
+
+priv fn send_phone_file(tok: std.tasks.CancelToken, move pipe: Pipe, folder: str, name: str, length: Option<i64>, chunked: bool, idle_ms: i64, end: Option<u64>, sent: i64 -> ()) -> Pipe
+needs { std.sys.Net, std.sys.Clock, tls.Tls, model.Folder, std.tasks.Tasks } fails { Trouble } {
+    let handle = match (try model.Folder.open(folder, name)) {
+        .Ok(handle) => handle
+        .Err(e) => {
+            close_pipe(move pipe)
+            fail broken(e.message)
+        }
+    }
+    defer model.Folder.close(handle)
+    send_blocks(tok, move pipe, { =>
+        match move try model.Folder.read(handle, BLOCK_BYTES) {
+            .Ok(block) => Result.Ok(move block)
+            .Err(e) => Result.Err(e.message.clone())
+        }
+    }, length, chunked, idle_ms, end, sent)?
+}
+
+priv const UNREADABLE_FILE: str = "Fichier à envoyer illisible."
+
+priv fn send_private_file(tok: std.tasks.CancelToken, move pipe: Pipe, path: str, length: Option<i64>, chunked: bool, idle_ms: i64, end: Option<u64>, sent: i64 -> ()) -> Pipe
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Trouble } {
+    let fd = match move try std.sys.Fs.open(path, .Read) {
+        .Ok(fd) => move fd
+        .Err(_) => {
+            close_pipe(move pipe)
+            fail broken(UNREADABLE_FILE)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    send_blocks(tok, move pipe, { =>
+        let block = std.bytes.Bytes.new()
+        let n = match (try std.sys.Fs.read_at(fd, at, BLOCK_BYTES, mut block)) {
+            .Ok(n) => n
+            .Err(_) => return Result.Err(UNREADABLE_FILE)
+        }
+        at += n
+        Result.Ok(block.view_of().to_vec())
+    }, length, chunked, idle_ms, end, sent)?
+}
+
+priv const CHANGED_FILE: str = "Le fichier a changé pendant l'envoi."
+
+/// Sends what `read` gives until it is empty. A file longer or shorter than `length` fails, and the block that
+/// would complete the body is only written once the end of the file is seen: the server never gets a whole,
+/// truncated body.
+priv fn send_blocks(
+    tok: std.tasks.CancelToken,
+    move pipe: Pipe,
+    read: () -> Result<Vec<u8>, str>,
+    length: Option<i64>,
+    chunked: bool,
+    idle_ms: i64,
+    end: Option<u64>,
+    sent: i64 -> (),
+) -> Pipe needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { Trouble } {
+    let open = move pipe
+    let total: u64 = 0
+    let last: Vec<u8> = []
+    let limit: Option<u64> = if length is .Some(n) { .Some(n.to_u64()) } else { .None }
+    loop {
+        let block = match move read() {
+            .Ok(b) => b
+            .Err(detail) => {
+                close_pipe(move open)
+                fail broken(detail)
+            }
+        }
+        if block.is_empty() { break }
+        if limit is .Some(expected) && block.len() > expected - total {
+            close_pipe(move open)
+            fail broken(CHANGED_FILE)
+        }
+        total += block.len()
+        if limit == .Some(total) {
+            last = move block
+            continue
+        }
+        open = write_piece(tok, move open, block.view_of(), chunked, idle_ms, end)?
+        sent(total.to_i64())
+    }
+    if limit is .Some(expected) && total < expected {
+        close_pipe(move open)
+        fail broken(CHANGED_FILE)
+    }
+    if !last.is_empty() {
+        open = write_piece(tok, move open, last.view_of(), chunked, idle_ms, end)?
+        sent(total.to_i64())
+    }
+    move open
+}

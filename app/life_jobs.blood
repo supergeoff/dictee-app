@@ -1,0 +1,92 @@
+/// The runs of the periodic job that Android waits for, on the engine thread.
+namespace app
+
+struct JobRun {
+    /// Numbers the runs of this process: a stopped run that ends late finds nothing.
+    number: u64
+    id: i32
+    local_id: str
+    job: droid.Obj
+    params: droid.Obj
+}
+
+pub linear struct JobRuns {
+    priv count: u64
+    priv open: Vec<JobRun>
+    /// The numbers of the runs that Android stopped, read by their tasks.
+    priv stopped: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+    /// The runs given to a task.
+    priv given: Set<u64>
+}
+
+/// What the task of one run watches.
+pub linear struct JobStop {
+    priv stopped: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+    priv number: u64
+}
+
+pub fn JobStop.share(s: app.JobStop) -> app.JobStop { app.JobStop { stopped: s.stopped.share(), number: s.number } }
+
+pub fn JobStop.asked(s: app.JobStop) -> bool { stopped_in(s.stopped, s.number) }
+
+pub fn JobStop.number(s: app.JobStop) -> u64 { s.number }
+
+/// The list itself, which a fork can hold.
+pub fn JobStop.list(s: app.JobStop) -> std.sync.Shared<std.sync.Mutex<Vec<u64>>> { s.stopped.share() }
+
+pub fn stopped_in(list: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, number: u64) -> bool {
+    std.sync.Shared.with_mutex(list, { mut v => v.contains(number) })
+}
+
+pub fn JobStop.release(move s: app.JobStop) {
+    let app.JobStop { stopped, .. } = s
+    std.sync.Shared.release_mutex(move stopped)
+}
+
+pub fn JobRuns.new() -> app.JobRuns {
+    app.JobRuns { count: 0, open: [], stopped: std.sync.Shared.new_mutex<Vec<u64>>([]), given: Set.new() }
+}
+
+pub fn JobRuns.release(move r: app.JobRuns) {
+    let app.JobRuns { stopped, .. } = r
+    std.sync.Shared.release_mutex(move stopped)
+}
+
+/// Keeps a new run; `.None` when it names no task, and can never succeed.
+pub fn JobRuns.add(mut r: app.JobRuns, id: i32, local_id: str, job: droid.Obj, params: droid.Obj) -> Option<u64> {
+    if model.is_blank(local_id) { return .None }
+    r.count += 1
+    r.open.push(JobRun { number: r.count, id, local_id: local_id.clone(), job, params })
+    .Some(r.count)
+}
+
+/// The runs that no task has yet: those that came before the state was read.
+pub fn JobRuns.waiting(r: app.JobRuns) -> Vec<(u64, str)> {
+    [(run.number, run.local_id.clone()) for run in r.open if !r.given.contains(run.number)]
+}
+
+/// The signal of the task that takes this run.
+pub fn JobRuns.watch(mut r: app.JobRuns, number: u64) -> app.JobStop {
+    let _ = r.given.insert(number)
+    app.JobStop { stopped: r.stopped.share(), number }
+}
+
+/// The run is over: what `jobFinished` needs, unless Android stopped it meanwhile.
+pub fn JobRuns.end(mut r: app.JobRuns, number: u64) -> Option<(droid.Obj, droid.Obj)> {
+    let found: Option<(droid.Obj, droid.Obj)> = .None
+    for run in r.open { if run.number == number { found = .Some((run.job, run.params)) } }
+    r.open.retain({ run => run.number != number })
+    let _ = r.given.remove(number)
+    found
+}
+
+/// Android stops the job `id`: its tasks are told, and nothing is to be said of them.
+pub fn JobRuns.stop(mut r: app.JobRuns, id: i32) -> Vec<(droid.Obj, droid.Obj)> {
+    let gone: Vec<u64> = [run.number for run in r.open if run.id == id]
+    let held: Vec<(droid.Obj, droid.Obj)> = []
+    for number in gone {
+        std.sync.Shared.with_mutex(r.stopped, { mut v => v.push(number) })
+        if r.end(number) is .Some(refs) { held.push(refs) }
+    }
+    held
+}

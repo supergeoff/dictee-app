@@ -1,0 +1,100 @@
+/// The private file that holds a synthesis until it is in the phone folder. `dir` is `<filesDir>/synthesis`.
+namespace work
+
+priv fn inaccessible(message: str) -> model.Failed { model.Failed { why: .Phone, message: message.clone() } }
+
+priv fn id_ok(local_id: str) -> bool {
+    if local_id.is_empty() || local_id.len() > 128 { return false }
+    for i in 0..local_id.len() {
+        let b = local_id.byte(i)
+        let ok = b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn staged_path(dir: str, local_id: str) -> str fails { model.Failed } {
+    if !id_ok(local_id) { fail model.Failed { why: .Other, message: "Identifiant de tâche invalide" } }
+    "$dir/synthesis-$local_id.md"
+}
+
+/// Removes the temporary files of this task only: the dot separates a safe id from its suffix.
+priv fn clear_temporaries(dir: str, local_id: str) needs { std.sys.Fs } fails { model.Failed } {
+    try {
+        if !std.sys.Fs.exists(dir)? { return }
+        let prefix = "synthesis-$local_id."
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name.starts_with(prefix) && entry.name.ends_with(".tmp") {
+                try { std.sys.Fs.remove("$dir/${entry.name}")? } catch {
+                    std.sys.IoError { .. } => fail inaccessible("Suppression de la synthèse privée temporaire impossible")
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail inaccessible("Stockage privé inaccessible")
+        _ => ?
+    }
+}
+
+/// Writes, syncs, then renames over the previous stage. Returns the fingerprint.
+pub fn stage_synthesis(dir: str, local_id: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { model.Failed } {
+    let target = staged_path(dir, local_id)?
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail inaccessible("Stockage privé inaccessible")
+    }
+    clear_temporaries(dir, local_id)?
+    let temporary = "$dir/synthesis-$local_id.stage.tmp"
+    try {
+        std.sys.Fs.write_durable(temporary, bytes, std.os.SyncMode.Stable)?
+        std.sys.Fs.rename(temporary, target)?
+    } catch {
+        std.sys.IoError { .. } => {
+            // Best effort: the failed write is what gets reported,
+            // and the next operation on this task clears what is left.
+            let _left_behind = try std.sys.Fs.remove(temporary)
+            fail inaccessible("Stockage privé inaccessible")
+        }
+    }
+    model.sha256_hex(bytes)
+}
+
+priv fn read_staged(path: str) -> Vec<u8> needs { std.sys.Fs } fails { model.Failed } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail inaccessible("Synthèse privée inaccessible")
+    }
+}
+
+priv fn exists_at(path: str) -> bool needs { std.sys.Fs } fails { model.Failed } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail inaccessible("Synthèse privée inaccessible")
+    }
+}
+
+/// A stage published before `state.json` was written stays recoverable.
+pub fn staged_synthesis_sha256(dir: str, local_id: str) -> Option<str> needs { std.sys.Fs } fails { model.Failed } {
+    let target = staged_path(dir, local_id)?
+    clear_temporaries(dir, local_id)?
+    if !exists_at(target)? { return .None }
+    let bytes = read_staged(target)?
+    .Some(model.sha256_hex(bytes.view_of()))
+}
+
+/// The staged bytes, only when they still have the expected fingerprint.
+pub fn staged_synthesis(dir: str, local_id: str, expected_sha256: str) -> Vec<u8> needs { std.sys.Fs } fails { model.Failed } {
+    let target = staged_path(dir, local_id)?
+    clear_temporaries(dir, local_id)?
+    let damaged = inaccessible("Synthèse privée absente ou corrompue")
+    if !exists_at(target)? { fail damaged }
+    let .Ok(bytes) = try read_staged(target) else { fail damaged }
+    if model.sha256_hex(bytes.view_of()) != expected_sha256 { fail damaged }
+    bytes
+}
+
+pub fn discard_synthesis(dir: str, local_id: str) needs { std.sys.Fs } fails { model.Failed } {
+    let target = staged_path(dir, local_id)?
+    clear_temporaries(dir, local_id)?
+    if !exists_at(target)? { return }
+    try { std.sys.Fs.remove(target)? } catch {
+        std.sys.IoError { .. } => fail inaccessible("Suppression de la synthèse privée impossible")
+    }
+}

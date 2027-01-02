@@ -1,0 +1,103 @@
+/// A cancellation that arrives between the preparation of the VTT and its promotion.
+namespace work
+
+/// The folder of the test, over which the task is cancelled as soon as a file is prepared.
+priv layer Folder.Cancelling(repo: std.sync.Shared<std.sync.Mutex<state.Repo>>): model.Folder
+needs { model.Folder, state.Disk, state.Alerts, model.Bell } {
+    fn list(folder: str) -> Vec<model.PhoneFile> fails { model.Failed } { model.Folder.list(folder)? }
+    fn open(folder: str, name: str) -> u64 fails { model.Failed } { model.Folder.open(folder, name)? }
+    fn read(handle: u64, max: u64) -> Vec<u8> fails { model.Failed } { model.Folder.read(handle, max)? }
+    fn close(handle: u64) { model.Folder.close(handle) }
+    fn write(folder: str, name: str, content: model.Content) fails { model.Failed } { model.Folder.write(folder, name, content)? }
+    fn prepare(folder: str, name: str, content: model.Content) -> u64 fails { model.Failed } {
+        let handle = model.Folder.prepare(folder, name, content)?
+        std.sync.Shared.with_mutex(repo, { mut r => let _ = r.update({ mut s =>
+            for t in mut s.transcription_tasks { t.phase = .CancelRequested }
+        }) })
+        handle
+    }
+    fn promote(handle: u64, replace: bool) fails { model.Failed } { model.Folder.promote(handle, replace)? }
+    fn abandon(handle: u64) { model.Folder.abandon(handle) }
+    fn delete(folder: str, name: str) fails { model.Failed } { model.Folder.delete(folder, name)? }
+}
+
+test "a task cancelled after the preparation is not promoted, and the prepared file is dropped" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        model.FolderFake.put("f", "Note-20261111090000.mp3", std.bytes.of_str("audio"))
+        let key = model.Keys.save(.Transcription, "t")?
+        let repo = state.Repo.open()
+        let _ = repo.update({ mut s =>
+            s.phone_tree_uri = .Some("f")
+            s.transcription_settings = model.TranscriptionSettings { base_url: "https://stt.invalid/v1", credential_ref: .Some(key.clone()) }
+        })
+        let safety = state.RecoverySafety.new(repo.share())
+        let c = Coordinator.new(repo, safety, "/tmp/blood-work-promotion")
+        defer c.release()
+        let id = c.start(.None, .Missing, false)?[0].clone()
+        c.repo.update_durably({ mut s =>
+            for t in mut s.transcription_tasks {
+                t.phase = .Saving
+                t.server_id = .Some("srv-1")
+            }
+        })?
+        Script.say("get", "completed")
+        let seen = std.sync.Shared.new_mutex<state.Repo>(c.repo.share())
+        provide { Folder.Cancelling(seen) } {
+            let got = try c.run_bounded(id)
+            assert got is .Ok(_)
+        }
+        // The refusal itself is not shown: the task is no longer saving, so nothing is suspended.
+        let task = state.DiskFake.stored().transcription_tasks[0].clone()
+        assert task.phase == .CancelRequested && !task.suspended
+        assert model.FolderFake.content("f", "Note-20261111090000.vtt").is_none()
+        assert model.FolderFake.calls().any({ x => x.starts_with("abandon ") })
+        assert !model.FolderFake.calls().any({ x => x.starts_with("promote ") })
+        std.sync.Shared.release_mutex_with(move seen) { move r => r.release() }
+    }
+    }
+    }
+}
+
+test "one task works at a time, another is taken up later; a cancellation needs no turn" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { state.Disk.Memory, model.Bell.Memory, model.Keys.Memory, model.Folder.Memory, model.Log.Memory, model.Now.Memory, model.Ids.Memory, Script.Fake } {
+    provide { Stt.Scripted, Llm.Scripted, Schedule.Scripted, Told.Scripted } {
+        model.FolderFake.put("f", "Note-20261112090000.mp3", std.bytes.of_str("autre"))
+        let c = configured_queue("/tmp/blood-work-queue-slot")?
+        defer c.release()
+        let ids = c.start(.None, .Missing, false)?
+        assert ids.len() == 2
+        Script.say("submit", "direct")
+        let _ = c.run_bounded(ids[0])?
+        Script.say("complete", "slow")
+        let handles = std.sync.Shared.new_mutex<Option<Coordinator>>(.None)
+        drop_queue(std.sync.Shared.with_mutex(handles, { mut held => std.mem.replace(mut held, .Some(c.share())) }))
+        scope {
+            let wanted = ids[0].clone()
+            let worker = fork {
+                let inbox = handles.share()
+                match std.sync.Shared.with_mutex(inbox, { mut held => std.mem.replace(mut held, .None) }) {
+                    .Some(queue) => {
+                        let _ = try queue.run_bounded(wanted)
+                        queue.release()
+                    }
+                    .None => ()
+                }
+                std.sync.Shared.release_mutex_with(move inbox) { move left => drop_queue(left) }
+                true
+            }
+            assert Script.await_reached()
+            // Neither the task that works nor another one gets a second turn.
+            let same = try c.run_bounded(ids[0])
+            let other = try c.run_bounded(ids[1])
+            let stopped = try c.persist_cancel(ids[0])
+            assert std.tasks.Task.join_ok(move worker)
+            assert same is .Ok(.Resume) && other is .Ok(.Resume) && stopped is .Ok(_)
+        }
+        std.sync.Shared.release_mutex_with(move handles) { move left => drop_queue(left) }
+    }
+    }
+    }
+}

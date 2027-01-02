@@ -1,0 +1,13 @@
+namespace box
+
+test "each frame sent and received is written in hexadecimal" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        LinkFake.on(CMD_FILE, [raw_reply(device_frame(CMD_FILE, [2]))])
+        std.sys.Fs.make_dir_all("/d")?
+        let _ = download("20260101120000", 10, "/d", { _, _ => () })?
+        let written = LinkFake.written()
+        let lines = model.LogFake.lines()
+        assert lines.contains("BLE TX ${model.hex(written[0])}")
+        assert lines.contains("BLE RX ${model.hex(device_frame(CMD_FILE, [2]))}")
+    }
+}

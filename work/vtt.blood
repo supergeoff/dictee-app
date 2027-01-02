@@ -1,0 +1,170 @@
+/// Reading of a WebVTT for display; the file of the phone keeps the received bytes.
+namespace work
+
+priv fn vtt_failed(message: str) -> model.Failed { model.Failed { why: .Vtt, message: message.clone() } }
+
+priv struct Stamps {
+    start: str
+    end: str
+}
+
+/// The end of a run of `\d`, any decimal digit, and its count in code points.
+@derive(Copy)
+priv struct Run {
+    end: u64
+    count: u64
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digits(s: str, from: u64) -> Run {
+    let at = from
+    while at < s.len() && is_digit(s.byte(at)) { at += 1 }
+    Run { end: at, count: at - from }
+}
+
+priv fn has_byte(s: str, at: u64, b: u8) -> bool { at < s.len() && s.byte(at) == b }
+
+/// End of `(\d+:)?\d\d:\d\d.\ddd` starting at `from`.
+priv fn stamp_end(s: str, from: u64) -> Option<u64> {
+    let first = digits(s, from)
+    if first.count == 0 || !has_byte(s, first.end, ':') { return .None }
+    let second = digits(s, first.end + 1)
+    let has_hours = has_byte(s, second.end, ':')
+    let minutes = if has_hours { second.count } else { first.count }
+    let seconds = if has_hours { digits(s, second.end + 1) } else { second }
+    if minutes != 2 || seconds.count != 2 || !has_byte(s, seconds.end, '.') { return .None }
+    let millis = digits(s, seconds.end + 1)
+    if millis.count != 3 { return .None }
+    .Some(millis.end)
+}
+
+priv fn blanks_end(s: str, from: u64) -> u64 {
+    let at = from
+    while has_byte(s, at, ' ') || has_byte(s, at, '\t') { at += 1 }
+    at
+}
+
+priv fn timing(line: str) -> Option<Stamps> {
+    let .Some(start_end) = stamp_end(line, 0) else { return .None }
+    let arrow = blanks_end(line, start_end)
+    if arrow == start_end || !line[arrow..line.len()].starts_with("-->") { return .None }
+    let second = blanks_end(line, arrow + 3)
+    if second == arrow + 3 { return .None }
+    let .Some(end) = stamp_end(line, second) else { return .None }
+    if end < line.len() {
+        if blanks_end(line, end) == end { return .None }
+        // `.` of the pattern stops at the line terminators.
+        for stop in ["\r", "\n", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            if line[end..line.len()].contains(stop) { return .None }
+        }
+    }
+    .Some(Stamps { start: line[0..start_end].clone(), end: line[second..end].clone() })
+}
+
+priv fn number(s: str) -> i64 fails { model.Failed } {
+    let refused = model.Failed { why: .Other, message: "For input string: \"$s\"" }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { fail refused }
+    }
+    std.num.parse_i64(s) catch {
+        _ => fail refused
+    }
+}
+
+/// Huge hours wrap, as 64-bit arithmetic does.
+@overflow(wrap)
+priv fn millis(stamp: str) -> i64 fails { model.Failed } {
+    let parts = stamp.split(":")
+    let last = parts[parts.len() - 1].split(".")
+    let minutes = number(parts[parts.len() - 2])?
+    let hours = if parts.len() == 3 { number(parts[0])? } else { 0 }
+    if minutes > 59 || number(last[0])? > 59 { fail vtt_failed("Horodatage invalide.") }
+    ((hours * 60 + minutes) * 60 + number(last[0])?) * 1000 + number(last[1])?
+}
+
+/// Start of a timing line, `.None` when the line is not one.
+pub fn vtt_start_ms(line: str) -> Option<i64> fails { model.Failed } {
+    let .Some(stamps) = timing(line) else { return .None }
+    .Some(millis(stamps.start)?)
+}
+
+/// `NOTE`, `STYLE` and `REGION` blocks are not cues.
+priv fn is_comment_block(first: str) -> bool {
+    first == "STYLE" || first == "REGION"
+        || first.starts_with("NOTE") && (first.len() == 4 || first.byte(4) == ' ' || first.byte(4) == '\t')
+}
+
+/// The name of a `<v …>` tag opening the payload; it may run over several lines.
+priv fn speaker_of(payload: str) -> Option<str> {
+    let .Some(tag) = voice_of(payload) else { return .None }
+    let name = model.trim(tag.name)
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// Removes from each `<` to the next `>`.
+priv fn without_tags(payload: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = payload.find_from("<", at) catch { std.NotFound { .. } => payload.len() }
+        if open == payload.len() { break }
+        let close = payload.find_from(">", open) catch { std.NotFound { .. } => payload.len() }
+        if close == payload.len() { break }
+        out.push(payload[at..open])
+        at = close + 1
+    }
+    out.push(payload[at..payload.len()])
+    out
+}
+
+priv fn decode_entities(text: str) -> str {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&lrm;", "\u{200E}").replace("&rlm;", "\u{200F}")
+        .replace("&nbsp;", "\u{A0}").replace("&amp;", "&")
+}
+
+priv fn cue(block: Vec<str>) -> Option<model.VttCue> fails { model.Failed } {
+    if is_comment_block(block[0]) { return .None }
+    let at: u64 = 2
+    for i in 0..std.num.min(block.len(), 2) {
+        if block[i].contains("-->") {
+            at = i
+            break
+        }
+    }
+    if at == 2 { fail vtt_failed("Segment sans horodatage.") }
+    let .Some(stamps) = timing(block[at]) else { fail vtt_failed("Horodatage invalide.") }
+    let start_ms = millis(stamps.start)?
+    let end_ms = millis(stamps.end)?
+    if end_ms < start_ms { fail vtt_failed("Horodatage de fin avant le début.") }
+    let lines: Vec<str> = []
+    for i in at + 1..block.len() { lines.push(block[i].clone()) }
+    let payload = std.text.join(lines, "\n")
+    .Some(model.VttCue { start_ms, end_ms, text: decode_entities(without_tags(payload)), speaker: speaker_of(payload) })
+}
+
+/// A valid file without any cue gives an empty list.
+pub fn parse_vtt(bytes: [u8]) -> Vec<model.VttCue> fails { model.Failed } {
+    let decoded = std.text.from_utf8_slice(bytes) catch {
+        _ => fail vtt_failed("Le VTT n'est pas de l'UTF-8 valide.")
+    }
+    let body = if decoded.starts_with("\u{FEFF}") { decoded[3..decoded.len()].clone() } else { decoded }
+    let lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let header: str = if lines.is_empty() { "" } else { lines[0] }
+    if !header.starts_with("WEBVTT") || header.len() > 6 && header.byte(6) != ' ' && header.byte(6) != '\t' {
+        fail vtt_failed("En-tête WEBVTT absent.")
+    }
+    let cues: Vec<model.VttCue> = []
+    let block: Vec<str> = []
+    for i in 1..=lines.len() {
+        if i < lines.len() && !lines[i].is_empty() {
+            block.push(lines[i].clone())
+            continue
+        }
+        if !block.is_empty() {
+            if cue(block)? is .Some(c) { cues.push(c) }
+            block.clear()
+        }
+    }
+    cues
+}

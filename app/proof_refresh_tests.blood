@@ -1,0 +1,228 @@
+/// Proofs of the readings, the permissions and the deletion requests.
+namespace app
+
+test "disconnecting revokes, then forgets the account, turns Drive off and keeps folders and receipts" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(pr_error(model.StepErrors { send: .Some("x") }))
+        local.known_folders = [pr_known("A", "Archives")]
+        local.chosen_folder_id = .Some("A")
+        let core = ck_core(local)
+        core.live.with({ mut v => v.drive = .Some(pr_listing()) })
+        pr_ok(try disconnect_google(core))
+        let after = core.repo.get()
+        assert fl_count("revoke") == 1
+        assert after.drive_account.is_none() && !after.drive_enabled && after.errors.is_empty()
+        assert after.chosen_folder_id == .Some("A") && after.known_folders.len() == 1
+        assert core.live.with({ mut v => v.drive.is_none() })
+        // Without any address nothing is revoked, and it is said.
+        FlScript.say("email", "none")
+        pr_ok(try disconnect_google(core))
+        assert fl_count("revoke") == 1
+        assert pr_log().contains("DRIVE Compte Google inconnu, accès non révoqué")
+        core.release()
+    }
+}
+
+test "the account address is read once, kept only while Drive is on, its failure written once" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        pr_ok(try remember_account(core))
+        assert core.repo.get().drive_account.is_none()
+        let _ = core.repo.update({ mut s => s.drive_enabled = true })
+        FlScript.say("email", "fail")
+        FlScript.say("email", "none")
+        pr_ok(try remember_account(core))
+        pr_ok(try remember_account(core))
+        let log = pr_log()
+        assert log.contains("adresse du compte Google : coupé") && !log.contains("absente de la réponse de Drive")
+        pr_ok(try remember_account(core))
+        assert core.repo.get().drive_account == .Some("someone@example.invalid")
+        let asked = fl_count("email")
+        pr_ok(try remember_account(core))
+        assert fl_count("email") == asked
+        core.release()
+    }
+}
+
+test "a kept choice and the automatic processing are written" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = fl_state()
+        local.speaker_names = [model.SpeakerName { name: "Alix", last_used_at: 1 }]
+        let core = ck_core(local)
+        set_auto_process(core, true)
+        assert state.DiskFake.stored().auto_process_after_recovery
+        rename_speaker_name(core, "Alix", "  ")
+        assert core.repo.get().speaker_names[0].name == "Alix"
+        rename_speaker_name(core, "Alix", "Camille")
+        assert core.repo.get().speaker_names[0].name == "Camille"
+        remove_speaker_name(core, "Camille")
+        assert state.DiskFake.stored().speaker_names.is_empty()
+        core.release()
+    }
+}
+
+priv fn drop_seen(move cell: std.sync.Shared<std.sync.Mutex<app.Volatile>>, move seen: std.sync.Shared<std.sync.Mutex<Vec<(bool, bool)>>>) {
+    std.sync.Shared.release_mutex(move cell)
+    std.sync.Shared.release_mutex(move seen)
+}
+
+/// At each ring, whether the synthesis and the transcript are there.
+priv layer SeenReading(move cell: std.sync.Shared<std.sync.Mutex<app.Volatile>>, move seen: std.sync.Shared<std.sync.Mutex<Vec<(bool, bool)>>>): model.Bell {
+    defer drop_seen(move cell, move seen)
+
+    fn ring() {
+        let now = std.sync.Shared.with_mutex(cell, { mut v => (v.document is .Read { .. }, v.transcript is .Read { .. }) })
+        std.sync.Shared.with_mutex(seen, { mut s => s.push(now) })
+    }
+}
+
+test "a transcript is read without touching the file, and fails without a folder" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        model.FolderFake.put("folder", "Call-$FL_NAME.md", std.bytes.of_str("# Titre\n"))
+        show_recording(core, .Some(FL_NAME.clone()))
+        read_record(core, FL_NAME, .Some("Call-$FL_NAME.md"), .Some("Call-$FL_NAME.vtt"))
+        let (document, transcript) = core.live.with({ mut v => (v.document.clone(), v.transcript.clone()) })
+        assert document is .Read { document } && document.markdown == "# Titre\n" && document.status == .Unknown && document.model.is_none()
+        assert transcript is .Read { cues, speakers, first_cue_ms } && cues.len() == 1 && speakers.len() == 1 && first_cue_ms.len() == 1
+        assert model.FolderFake.content("folder", "Call-$FL_NAME.vtt") == .Some(std.bytes.of_str(FL_VTT))
+        // Read again: the synthesis goes until the answer, the transcript stays.
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<(bool, bool)>>> = std.sync.Shared.new_mutex<Vec<(bool, bool)>>([])
+        provide { SeenReading(core.live.lock(), seen.share()) } {
+            read_record(core, FL_NAME, .Some("Call-$FL_NAME.md"), .Some("Call-$FL_NAME.vtt"))
+        }
+        assert std.sync.Shared.with_mutex(seen, { mut s => s.clone() }) == [(false, true), (true, true)]
+        std.sync.Shared.release_mutex(move seen)
+        let _ = core.repo.update({ mut s => s.phone_tree_uri = .None })
+        show_recording(core, .Some(FL_NAME.clone()))
+        read_record(core, FL_NAME, .None, .Some("Call-$FL_NAME.vtt"))
+        assert core.live.with({ mut v => v.transcript == .Unreadable })
+        core.release()
+    }
+}
+
+test "a consumed message is gone" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        say(core, "bonjour")
+        assert ck_live(core).message == .Some("bonjour")
+        core.live.consume_message()
+        assert ck_live(core).message.is_none()
+        core.release()
+    }
+}
+
+test "an unreadable folder keeps the last list without hashes and writes why" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str(FL_VTT))
+        pr_ok(try read_phone(core))
+        let files = core.live.with({ mut v => v.phone.files.len() })
+        assert files == 2 && core.live.with({ mut v => v.phone.document_hashes.len() }) == 1
+        PhoneFake.lose_access()
+        pr_ok(try read_phone(core))
+        let phone = core.live.with({ mut v => v.phone.clone() })
+        assert !phone.ok && phone.files.len() == files && phone.document_hashes.is_empty()
+        assert pr_log().contains("FS erreur : Dossier du téléphone inaccessible. Choisis-le de nouveau dans Réglages.")
+        let _ = core.repo.update({ mut s => s.phone_tree_uri = .None })
+        pr_ok(try read_phone(core))
+        assert core.live.with({ mut v => v.phone.files.is_empty() })
+        core.release()
+    }
+}
+
+test "Drive is listed only when on, chosen and granted; a failure keeps the last list" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        core.live.with({ mut v => v.drive = .Some(pr_listing()) })
+        pr_ok(try read_drive(core))
+        assert core.live.with({ mut v => v.drive.is_none() }) && fl_count("cloud") == 0
+        let _ = core.repo.update({ mut s =>
+            s.drive_enabled = true
+            s.chosen_folder_id = .Some("F1")
+        })
+        FlScript.say("cloud", "no")
+        pr_ok(try read_drive(core))
+        assert core.live.with({ mut v => v.drive.is_none() }) && fl_count("list F1") == 0 && fl_count("authorize") == 0
+        assert pr_log().contains("DRIVE Accord Google à donner, liste du dossier Drive non lue")
+        CloudFake.drive_files([model.DriveFile { id: "a", name: "a.vtt", size: 1 }])
+        pr_ok(try read_drive(core))
+        assert core.live.with({ mut v => v.drive is .Some(d) && d.entries.len() == 1 })
+        FlScript.say("list F1", "fail")
+        pr_ok(try read_drive(core))
+        assert core.live.with({ mut v => v.drive is .Some(d) && d.entries.len() == 1 })
+        assert pr_log().contains("DRIVE erreur : lecture du dossier Drive : coupé")
+        core.release()
+    }
+}
+
+test "an unknown flag is written once per name, with its byte" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = fl_state()
+        local.box_list = [model.Entry { name: FL_NAME.clone(), size: 600, flag: 9 }]
+        let core = ck_core(local)
+        let _ = current_model(core)
+        let _ = current_model(core)
+        let log = pr_log()
+        assert log.contains("BLE $FL_NAME : indicateur 09 inconnu, type Note retenu")
+        assert log.split("indicateur 09").len() == 2
+        core.release()
+    }
+}
+
+test "the first work asks for the notifications, once per process" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        start_work(core)
+        start_work(core)
+        assert PhoneFake.asked() == [.NotificationPermission]
+        core.release()
+    }
+}
+
+test "coming to the foreground reads the folder, Drive and the box; leaving closes the link but during a recovery" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(pr_drive(fl_state()))
+        let _ = core.repo.update({ mut s => s.chosen_folder_id = .Some("F1") })
+        assert on_foreground(core) == [.Reconcile, .RefreshInForeground]
+        for job in on_foreground(core) { run_core_job(core, job) }
+        assert core.live.with({ mut v => v.phone.ok }) && fl_count("list F1") == 1 && BoxFake.box_calls().contains("list")
+        let leave = on_background(core)
+        core.live.with({ mut v => v.live.recovering = true })
+        run_core_job(core, leave)
+        assert !BoxFake.box_calls().contains("close")
+        core.live.with({ mut v => v.live.recovering = false })
+        run_core_job(core, leave)
+        assert BoxFake.box_calls().contains("close")
+        core.release()
+    }
+}
+
+test "a closed search sheet reads the list of the box again, and a box out of reach is said" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        let _ = ask_screen(core, .Search)
+        BoxFake.out_of_range(true)
+        for job in ask_screen(core, .CancelSearch) { if job is .Core { job } { run_core_job(core, job) } }
+        assert BoxFake.box_calls().contains("list")
+        assert ck_live(core).message == .Some("Boîtier hors de portée.")
+        core.release()
+    }
+}
+
+test "a deletion with no target says so, one running too, and the box asks for Bluetooth first" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        request_deletion(core, .FreeSpace, ["inconnu"])
+        assert ck_live(core).notice == .Some("Rien à supprimer.") && ck_live(core).deletion_request.is_none()
+        core.live.with({ mut v => v.live.deleting = true })
+        request_deletion(core, .FreeSpace, [FL_NAME.clone()])
+        assert ck_live(core).notice == .Some("Suppression en cours.")
+        core.live.with({ mut v => v.live.deleting = false })
+        PhoneFake.without_bluetooth()
+        request_deletion(core, .Everywhere, [FL_NAME.clone()])
+        assert PhoneFake.asked() == [.BluetoothPermission] && ck_live(core).deletion_request.is_none()
+        core.release()
+    }
+}

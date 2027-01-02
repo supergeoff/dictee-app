@@ -1,0 +1,80 @@
+/// The open connection, plain or TLS, on a non-blocking socket.
+namespace net
+
+priv enum Pipe {
+    Plain { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+}
+
+priv enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Broken { detail: str }
+}
+
+priv fn close_pipe(move pipe: Pipe) needs { std.sys.Net, tls.Tls } {
+    match move pipe {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Secure { stream } => stream.close()
+    }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
+
+/// One write of `tx[from..]`. `flushed` is false while ciphertext waits in the TLS buffer.
+priv fn pipe_write(move pipe: Pipe, tx: std.bytes.Bytes, from: u64) -> (Pipe, Step, bool) needs { std.sys.Net, tls.Tls } {
+    match move pipe {
+        .Plain { fd } => {
+            let step = try { Step.Moved { n: std.sys.Net.send_from(fd, tx, from)? } } catch {
+                e => if would_block(e) { Step.Blocked } else { Step.Broken { detail: interrupted(e) } }
+            }
+            (Pipe.Plain { fd }, step, true)
+        }
+        .Secure { stream } => {
+            let (next, step) = if from < tx.len() {
+                let (moved, flow) = stream.write(tx.view_of()[from..])
+                (moved, step_of(flow))
+            } else {
+                let step: Step = match stream.flush() {
+                    .Done => .Moved { n: 0 }
+                    .Pending => .Blocked
+                    .Failed { error } => .Broken { detail: tls_message(error, "") }
+                }
+                (move stream, step)
+            }
+            let flushed = !next.wants_write()
+            (Pipe.Secure { stream: move next }, step, flushed)
+        }
+    }
+}
+
+/// A peer that leaves without its `close_notify` ends the stream.
+priv fn step_of(flow: tls.io.Flow) -> Step {
+    match flow {
+        .Moved { n } => .Moved { n }
+        .Blocked => .Blocked
+        .Ended => .Ended
+        .Failed { error: .Truncated { .. } } => .Ended
+        .Failed { error } => .Broken { detail: tls_message(error, "") }
+    }
+}
+
+/// Appends what arrived to `into`.
+priv fn pipe_read(move pipe: Pipe, mut into: std.bytes.Bytes) -> (Pipe, Step) needs { std.sys.Net, tls.Tls } {
+    match move pipe {
+        .Plain { fd } => {
+            let step = try {
+                let n = std.sys.Net.recv_upto(fd, mut into, BLOCK_BYTES)?
+                if n == 0 { Step.Ended } else { Step.Moved { n } }
+            } catch {
+                e => if would_block(e) { Step.Blocked } else { Step.Broken { detail: interrupted(e) } }
+            }
+            (Pipe.Plain { fd }, step)
+        }
+        .Secure { stream } => {
+            let (next, flow) = stream.read(mut into)
+            (Pipe.Secure { stream: move next }, step_of(flow))
+        }
+    }
+}

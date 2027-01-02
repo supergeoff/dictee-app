@@ -1,0 +1,78 @@
+/// Saving the transcription settings and reading the key of a task.
+namespace work
+
+pub const KEY_UNREADABLE_MESSAGE: str = "Clé de transcription inaccessible. Vérifie les réglages."
+pub const KEY_SUSPENSION: str = "Clé inaccessible. Vérifie les réglages de transcription."
+
+priv fn credential_failure() -> model.Failed { model.Failed { why: .Key, message: KEY_UNREADABLE_MESSAGE } }
+
+priv fn address_failure() -> model.Failed { model.Failed { why: .Address, message: state.INVALID_ADDRESS_MESSAGE } }
+
+/// `saving` is the one lock of the settings. A non empty secret gets a new reference; an empty one keeps the
+/// old, and an old reference is never removed here.
+pub fn save_transcription_settings(
+    repo: state.Repo,
+    saving: std.sync.Shared<std.sync.Mutex<u64>>,
+    settings: model.TranscriptionSettings,
+    new_secret: Option<str>,
+) needs { state.Disk, model.Bell, model.Keys } fails { model.Failed } {
+    std.sync.Shared.with_mutex(saving, { mut _n =>
+        if !state.is_valid_transcription_base_url(settings.base_url) { fail address_failure() }
+        if glossary_validation_error(settings.glossary).is_some() { fail model.Failed { why: .Other, message: "Glossaire hors limites" } }
+        try {
+            let new_ref: Option<str> = .None
+            if new_secret is .Some(secret) && !secret.is_empty() {
+                let saved = model.Keys.save(.Transcription, secret)?
+                new_ref = .Some(saved)
+            }
+            let _ = repo.update_durably({ mut s =>
+                let next = settings.clone()
+                next.credential_ref = if new_ref is .Some(r) { .Some(r.clone()) } else { s.transcription_settings.credential_ref }
+                s.transcription_settings = next
+                s.transcription_address_needs_review = s.transcription_address_needs_review && settings.base_url == "/v1"
+            })?
+        } catch {
+            model.Failed { why, .. } if why != .Cancelled => fail credential_failure()
+            _ => ?
+        }
+    })
+}
+
+priv fn read_task_key(
+    repo: state.Repo,
+    local_id: str,
+    on_transition: (model.TranscriptionTask, model.TranscriptionTask) -> (),
+) -> Option<str> needs { state.Disk, model.Bell, model.Keys } fails { model.Failed } {
+    let .Some(task) = task_of(repo.get(), local_id) else { return .None }
+    if task.server_address.is_empty() { return .None }
+    let read = try model.Keys.read(.Transcription, task.encrypted_key_ref)
+    match read {
+        .Ok(key) => return .Some(key)
+        .Err(e) => if e.why == .Cancelled { fail e }
+    }
+    try {
+        let previous: Option<model.TranscriptionTask> = .None
+        let next: Option<model.TranscriptionTask> = .None
+        let _ = repo.update_durably({ mut s =>
+            for t in mut s.transcription_tasks {
+                if t.local_id != local_id || t.encrypted_key_ref != task.encrypted_key_ref || t.phase.is_terminal() { continue }
+                previous = .Some(t.clone())
+                t.suspended = true
+                t.suspension_reason = .Some(KEY_SUSPENSION)
+                next = .Some(t.clone())
+            }
+        })?
+        if previous is .Some(p) && next is .Some(n) { on_transition(p, n) }
+    } catch {
+        model.Failed { why, .. } if why != .Cancelled => fail credential_failure()
+        _ => ?
+    }
+    .None
+}
+
+priv fn task_of(s: model.LocalState, local_id: str) -> Option<model.TranscriptionTask> {
+    for t in s.transcription_tasks {
+        if t.local_id == local_id { return .Some(t.clone()) }
+    }
+    .None
+}

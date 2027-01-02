@@ -1,0 +1,166 @@
+/// The service that Android refuses to an app in the background.
+namespace robo
+
+priv const REFUSAL: str = "android/app/ForegroundServiceStartNotAllowedException"
+
+@export("Java_top_supergeoff_fake_Refusing_startForegroundService")
+pub fn service_refused(env: u64, _this: u64, _intent: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { droid.Java.raise(REFUSAL, "démarrage interdit en arrière-plan")? } catch { e => droid.died<()>(e) }
+        }
+    } }
+    0
+}
+
+priv fn broken() needs { droid.Java } {
+    try { droid.Java.raise("java/lang/SecurityException", "appel refusé")? } catch { e => droid.died<()>(e) }
+}
+
+@export("Java_top_supergeoff_fake_Broken_checkSelfPermission")
+pub fn broken_permission(env: u64, _this: u64, _name: u64) -> i32 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { broken() }
+    } }
+    0
+}
+
+@export("Java_top_supergeoff_fake_Broken_getCacheDir")
+pub fn broken_cache(env: u64, _this: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { broken() }
+    } }
+    0
+}
+
+@export("Java_top_supergeoff_fake_Broken_getSharedPreferences")
+pub fn broken_preferences(env: u64, _this: u64, _name: u64, _mode: i32) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { broken() }
+    } }
+    0
+}
+
+/// From now on the calls of the application go through this context, `Refusing` or `Broken`.
+fn go_through(name: str) needs { droid.Java } fails { droid.Thrown } {
+    let refusing = droid.Java.make("top/supergeoff/fake/$name()", [])?
+    let wrapper = droid.Java.class("android/content/ContextWrapper")?
+    let set = "org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V"
+    let base = droid.obj(droid.Java.app(), "android/content/ContextWrapper.getBaseContext()Landroid/content/Context;", [])?
+    let _ = droid.Java.static_call(set, [.Obj { o: wrapper }, .Obj { o: refusing }, .Text { s: "mBase" }, .Obj { o: base }])?
+    let _ = droid.Java.static_call(set, [.Obj { o: wrapper }, .Obj { o: droid.Java.app() }, .Text { s: "mBase" }, .Obj { o: refusing }])?
+}
+
+/// The messages of the journal on disk, after their source.
+priv fn journal_now() -> Vec<str> needs { state.Journal, droid.Java } {
+    let lines: Vec<model.JournalLine> = try { state.Journal.lines()? } catch { e => {
+        droid.log_error(e.message)
+        []
+    } }
+    [{ let source = if l.source == .App { "App" } else { "" }; "$source ${l.message}" } for l in lines]
+}
+
+/// The journal says why, and the unfinished task is followed all the same.
+@export("Java_top_supergeoff_dictee_RoboRefused_workGoesOn")
+pub fn refused_service(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } {
+        let journal = std.path.join(droid.files_dir(), "journal")
+        provide { app.Ring(first), app.PhoneClock, state.Journal.Live(journal) } { try {
+            until("premier moteur") { => !app.shown(first).version.is_empty() }
+            let task = model.TranscriptionTask {
+                local_id: "tache", recording_name: "20260101120000", mp3_name: "a.mp3", vtt_name: "a.vtt",
+                folder_uri: "content://essai.invalid/tree/a", mp3_sha256: "h", server_address: "https://stt.invalid/v1",
+                encrypted_key_ref: "k", language: "fr", model: "m", phase: .Pending,
+            }
+            let json = state.encode_state(model.LocalState { transcription_tasks: [task] }) catch { e => {
+                droid.log_error(e.message)
+                ""
+            } }
+            std.sys.Fs.write(std.path.join(droid.files_dir(), "state.json"), std.bytes.of_str(json)) catch { _ => { assert false } }
+            go_through("Refusing")?
+            app.create(app.context(first), droid.Java.app())?
+            let _ = component("Activity", "MainActivity", "setup")?
+            // Nobody can read the key of this task: it is the follower that stops it, after the refusal.
+            let kept = std.path.join(droid.files_dir(), "state.json")
+            until("tâche suivie") { =>
+                let now: Option<str> = try std.sys.Fs.read_text(kept)
+                (now ?? "").contains("Clé inaccessible.")
+            }
+            assert journal_now().contains("App erreur : service de premier plan refusé : démarrage interdit en arrière-plan")
+            assert next_service()? == ""
+            passed("RoboRefused.workGoesOn")?
+        } catch { e => droid.died(e) } }
+        }
+    } }
+}
+
+/// What fails in the engine goes to the journal, and the application goes on.
+@export("Java_top_supergeoff_dictee_RoboRefused_engineGoesOn")
+pub fn refused_calls(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Host } {
+        provide { app.Ring(engine), app.PhoneClock, state.Journal.Live(std.path.join(droid.files_dir(), "journal")) } { try {
+            settle()
+            go_through("Broken")?
+            // The attempts, read then written, on a task of the engine.
+            assert run_of("parti")?
+            provide { app.Phone.Live(engine) } {
+                assert !app.Phone.has_bluetooth() && !app.Phone.needs_notification_permission()
+                assert app.Phone.cache_dir() == "/dev/null"
+            }
+            let said = 0u64
+            for line in journal_now() { if line == "App erreur : appel refusé" { said += 1 } }
+            assert said == 5
+            passed("RoboRefused.engineGoesOn")?
+        } catch { e => droid.died(e) } }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_fake_Handler_uncaughtException")
+pub fn handler_heard(env: u64, _this: u64, _thread: u64, e: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try { keep("fake.uncaught", droid.Obj.from_raw(e))? } catch { t => droid.died(t) } }
+    } }
+}
+
+priv fn unread(number: str) -> droid.Thrown needs { droid.Java } {
+    try {
+        let _ = droid.Java.static_call("java/lang/Integer.parseInt(Ljava/lang/String;)I", [.Text { s: number.clone() }])?
+        droid.Thrown { class: "" }
+    } catch { e => e }
+}
+
+/// The handler of Android gets the exception itself, with its message and its stack.
+@export("Java_top_supergeoff_dictee_RoboRefused_handlerGetsTheException")
+pub fn refused_uncaught(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let handler = "Ljava/lang/Thread$$UncaughtExceptionHandler;"
+            let before = droid.Java.static_call("java/lang/Thread.getDefaultUncaughtExceptionHandler()$handler", [])?
+            let set = "java/lang/Thread.setDefaultUncaughtExceptionHandler($handler)V"
+            let _ = droid.Java.static_call(set, [.Obj { o: droid.Java.make("top/supergeoff/fake/Handler()", [])? }])?
+            // An older one of the same class does not send the last one in its place.
+            let older = unread("onze")
+            let e = unread("douze")
+            droid.uncaught(older)?
+            assert kept("fake.uncaught")?.is_null()
+            droid.uncaught(e)?
+            let _ = droid.Java.static_call(set, [.Obj { o: before.as_obj() }])?
+            let got = kept("fake.uncaught")?
+            assert !got.is_null() && droid.Java.same(got, droid.Java.last())
+            assert (droid.text(got, "java/lang/Throwable.getMessage()Ljava/lang/String;", [])? ?? "").contains("douze")
+            forget("fake.uncaught")?
+            passed("RoboRefused.handlerGetsTheException")?
+        } catch { e => droid.died(e) } }
+    } }
+}

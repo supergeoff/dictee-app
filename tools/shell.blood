@@ -1,0 +1,82 @@
+/// The programs and files of this machine.
+namespace tools
+
+/// A step that failed, already told to the user.
+@derive(Eq, Show)
+pub struct Failed { pub step: str }
+
+bundle Machine = { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+
+/// Where everything built goes. Git ignores it.
+pub const OUT: str = "build"
+pub const APK: str = "build/dictee.apk"
+pub const UNSIGNED: str = "build/dictee-unsigned.apk"
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    // A closed terminal has nobody left to tell.
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())? } catch { std.sys.IoError {} => complain("La sortie est fermée.") }
+}
+pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn output(program: str, args: Vec<str>, cwd: str = "") -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = cwd.clone()
+    std.sys.Process.run_status(c)?
+}
+
+/// Runs a program to its end. What it says is shown only when it fails, unless `show`.
+pub fn run(step: str, program: str, args: Vec<str>, cwd: str = "", show: bool = false) -> str needs { Machine } fails { Failed } {
+    let o = try { output(program, args, cwd)? } catch { std.sys.IoError {} => {
+        complain("$step : $program ne se lance pas.")
+        fail Failed { step: step.clone() }
+    } }
+    if show { say(o.stdout) }
+    if o.status != .Code(0) {
+        complain("${o.stdout}\n${o.stderr}\n$step : échec de $program.")
+        fail Failed { step: step.clone() }
+    }
+    o.stdout
+}
+
+pub fn read(step: str, path: str) -> str needs { Machine } fails { Failed } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError {} | std.Malformed {} => {
+        complain("$step : $path est illisible.")
+        fail Failed { step: step.clone() }
+    } }
+}
+
+pub fn write(step: str, path: str, bytes: [u8]) needs { Machine } fails { Failed } {
+    try { std.sys.Fs.write(path, bytes.to_vec())? } catch { std.sys.IoError {} => {
+        complain("$step : $path ne s'écrit pas.")
+        fail Failed { step: step.clone() }
+    } }
+}
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError {} => false }
+}
+
+/// A variable of the environment, empty when it is not set.
+pub fn env(name: str, otherwise: str = "") -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { otherwise.clone() } else { value }
+}
+pub fn home(rest: str) -> str needs { std.sys.Env } { "${env("HOME")}$rest" }
+/// The SDK that the environment or `local.properties` names, the one that `release` checks.
+pub fn named_sdk() -> str needs { std.sys.Env, std.sys.Fs } {
+    let named = env("ANDROID_HOME", env("ANDROID_SDK_ROOT"))
+    if !named.is_empty() { return named }
+    let text = try { std.sys.Fs.read_text("local.properties")? } catch { std.sys.IoError {} | std.Malformed {} => return "" }
+    for line in text.lines() { if line.starts_with("sdk.dir=") { return line[8..].clone() } }
+    ""
+}
+fn sdk() -> str needs { std.sys.Env, std.sys.Fs } {
+    let named = named_sdk()
+    if named.is_empty() { home("/Android/Sdk") } else { named }
+}
+pub fn build_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs } { "${sdk()}/build-tools/35.0.0/$name" }
+pub fn java(name: str) -> str needs { std.sys.Env } {
+    let jdk = env("JAVA_HOME")
+    if jdk.is_empty() { name.clone() } else { "$jdk/bin/$name" }
+}
+pub fn android_jar() -> str needs { std.sys.Env, std.sys.Fs } { "${sdk()}/platforms/android-35/android.jar" }

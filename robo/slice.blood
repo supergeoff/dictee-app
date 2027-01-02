@@ -1,0 +1,28 @@
+/// The start of the engine and the theme choice, over Robolectric.
+namespace robo
+
+priv fn stored(files: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.read_text(std.path.join(files, "state.json"))
+    found ?? ""
+}
+
+@export("Java_top_supergeoff_dictee_RoboSlice_themeIsKept")
+pub fn slice_theme(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Host } { try {
+            let _ = component("Activity", "MainActivity", "setup")?
+            until("chargement") { => app.shown(engine).initialized }
+            let version = app.shown(engine).version
+            assert !version.is_empty()
+            app.post(engine, .Act { msg: .SetTheme { theme: .Dark } })
+            until("thème sombre") { => app.shown(engine).dark }
+            let files = droid.files_dir()
+            assert stored(files).contains("DARK")
+            app.post(engine, .Act { msg: .SetTheme { theme: .System } })
+            until("thème du système") { => !app.shown(engine).dark }
+            assert stored(files).contains("SYSTEM")
+            passed("RoboSlice.themeIsKept")?
+        } catch { e => droid.died(e) } }
+    } }
+}

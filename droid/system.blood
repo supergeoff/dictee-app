@@ -1,0 +1,63 @@
+/// What the app reads of the phone and of its package, the toast and the system bars.
+namespace droid
+
+/// `Context.getFilesDir()`.
+pub fn files_dir() -> str needs { Java } {
+    scoped() { try {
+        let dir = obj(Java.app(), "android/content/Context.getFilesDir()Ljava/io/File;", [])?
+        Java.text(obj(dir, "java/io/File.getAbsolutePath()Ljava/lang/String;", [])?)
+    } catch { e => died(e) } }
+}
+
+pub fn version_name() -> str needs { Java } {
+    scoped() { try {
+        let manager = obj(Java.app(), "android/content/Context.getPackageManager()Landroid/content/pm/PackageManager;", [])?
+        let info = obj(manager, "android/content/pm/PackageManager.getPackageInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+            [.Text { s: package_name() }, .Int { v: 0 }])?
+        Java.text(Java.field(info, "android/content/pm/PackageInfo.versionName:Ljava/lang/String;")?.as_obj())
+    } catch { e => died(e) } }
+}
+
+/// `Build.VERSION.RELEASE`.
+pub fn android_release() -> str needs { Java } {
+    scoped() { try { Java.text(Java.static_field("android/os/Build$$VERSION.RELEASE:Ljava/lang/String;")?.as_obj()) } catch { e => died(e) } }
+}
+
+/// A long toast, from the main thread.
+pub fn toast(message: str) needs { Java } fails { Thrown } {
+    let shown = Java.static_call("android/widget/Toast.makeText(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;",
+        [.Obj { o: Java.app() }, .Text { s: message.clone() }, .Int { v: 1 }])?.as_obj()
+    unit(shown, "android/widget/Toast.show()V", [])?
+}
+
+/// `enableEdgeToEdge`, as `EdgeToEdgeApi30` of androidx.activity 1.10.1 does it for bars of the kind
+/// `auto`: the page goes under both bars and the cutout, and Android itself veils what is under the three buttons, not
+/// under the status bar; under a dialog, see [dim_navigation].
+pub fn edge_to_edge(activity: Obj) needs { Java } fails { Thrown } {
+    let window = obj(activity, "android/app/Activity.getWindow()Landroid/view/Window;", [])?
+    // `WindowCompat` of androidx.core 1.16.0 adds SYSTEM_UI_FLAG_LAYOUT_STABLE before Android 15.
+    if Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() < 35 {
+        let decor = obj(window, "android/view/Window.getDecorView()Landroid/view/View;", [])?
+        let flags = int(decor, "android/view/View.getSystemUiVisibility()I", [])?
+        unit(decor, "android/view/View.setSystemUiVisibility(I)V", [.Int { v: flags | 256 }])?
+    }
+    unit(window, "android/view/Window.setDecorFitsSystemWindows(Z)V", [.Bool { v: false }])?
+    unit(window, "android/view/Window.setStatusBarColor(I)V", [.Int { v: 0 }])?
+    unit(window, "android/view/Window.setNavigationBarColor(I)V", [.Int { v: 0 }])?
+    unit(window, "android/view/Window.setStatusBarContrastEnforced(Z)V", [.Bool { v: false }])?
+    unit(window, "android/view/Window.setNavigationBarContrastEnforced(Z)V", [.Bool { v: true }])?
+    let params = obj(window, "android/view/Window.getAttributes()Landroid/view/WindowManager$$LayoutParams;", [])?
+    // LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS.
+    Java.set_int(params, "android/view/WindowManager$$LayoutParams.layoutInDisplayCutoutMode:I", 3)?
+    unit(window, "android/view/Window.setAttributes(Landroid/view/WindowManager$$LayoutParams;)V", [.Obj { o: params }])?
+}
+
+/// The icons of the status and navigation bars, dark on a light theme. APPEARANCE_LIGHT_STATUS_BARS is 8,
+/// APPEARANCE_LIGHT_NAVIGATION_BARS is 16. Under a dialog, version 0.13.1 has light ones in the status bar only.
+pub fn system_bar_icons(activity: Obj, dark_theme: bool, dialog: bool) needs { Java } fails { Thrown } {
+    let window = obj(activity, "android/app/Activity.getWindow()Landroid/view/Window;", [])?
+    let controller = obj(window, "android/view/Window.getInsetsController()Landroid/view/WindowInsetsController;", [])?
+    if controller.is_null() { return }
+    unit(controller, "android/view/WindowInsetsController.setSystemBarsAppearance(II)V",
+        [.Int { v: if dark_theme { 0 } else if dialog { 16 } else { 24 } }, .Int { v: 24 }])?
+}

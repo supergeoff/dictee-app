@@ -1,0 +1,212 @@
+/// One GATT link with the box: opening, one operation at a time, notifications in order.
+namespace droid.ble
+
+priv const STATE_CONNECTED: i32 = 2
+priv const STATE_DISCONNECTED: i32 = 0
+
+priv struct Source {
+    uuid: str
+    channel: box.Channel
+    name: str
+}
+
+/// What one link knows of itself.
+pub struct Wire {
+    priv queue: Vec<box.Notification> = []
+    priv sources: Vec<Source> = []
+    priv writer: Option<u64> = .None
+    /// The GATT reported the cut: no notification after it.
+    priv cut: bool = false
+    priv closed: bool = false
+}
+
+/// The answer awaited by the operation in progress.
+@derive(Copy)
+priv enum Outcome { Pending, Status { status: i32 } }
+
+priv fn failed(message: str) -> model.Failed { model.Failed { why: .Session, message: message.clone() } }
+
+priv fn cancelled() -> model.Failed { model.Failed { why: .Cancelled, message: "" } }
+
+priv fn journal(line: str) needs { model.Log } { model.Log.add(.Ble, line) }
+
+/// Applies one callback: the outcome is set by whatever ends an operation.
+priv fn Wire.take(mut w: Wire, move event: GattEvent, awaiting_connection: bool) -> Outcome needs { model.Log } {
+    match move event {
+        .Connection { status, state } => {
+            if state == STATE_CONNECTED && status == 0 {
+                if awaiting_connection { return .Status(0) }
+            } else if state == STATE_DISCONNECTED {
+                journal("liaison Bluetooth coupée (statut $status)")
+                w.cut = true
+                return .Status(-1)
+            }
+            .Pending
+        }
+        .Mtu { mtu, status } => {
+            journal("MTU $mtu (statut $status)")
+            if awaiting_connection { .Pending } else { .Status(status) }
+        }
+        .Services { status } | .Written { status } => if awaiting_connection { .Pending } else { .Status(status) }
+        .Changed { uuid, value } => {
+            if !w.cut {
+                for s in w.sources {
+                    if s.uuid == uuid {
+                        w.queue.push(box.Notification { channel: s.channel, bytes: value.clone(), source: s.name.clone() })
+                        break
+                    }
+                }
+            }
+            .Pending
+        }
+    }
+}
+
+/// The callbacks that already ran, before a new operation starts.
+pub fn Wire.pump(mut w: Wire) needs { Radio, model.Log } {
+    while !w.closed {
+        match move Radio.wait(0) {
+            .Got { event } => { let _ = w.take(move event, false) }
+            .TimedOut | .Cancelled => { return }
+        }
+    }
+}
+
+/// Waits for a status: `None` after the delay.
+priv fn Wire.await_status(mut w: Wire, timeout_ms: i64, connecting: bool) -> Option<i32>
+needs { Radio, model.Log, model.Now } fails { model.Failed } {
+    let deadline = model.Now.nanos() + timeout_ms.to_u64() * 1_000_000
+    loop {
+        let now = model.Now.nanos()
+        if now >= deadline { return .None }
+        match move Radio.wait(((deadline - now + 999_999) / 1_000_000).to_i64()) {
+            .TimedOut => { return .None }
+            .Cancelled => { fail cancelled() }
+            .Got { event } => {
+                if w.take(move event, connecting) is .Status(status) { return .Some(status) }
+            }
+        }
+    }
+}
+
+/// The status of an operation that was started.
+priv fn Wire.finish(mut w: Wire, what: str, started: bool, timeout_ms: i64) -> i32
+needs { Radio, model.Log, model.Now } fails { model.Failed } {
+    if !started { fail failed("$what impossible") }
+    let .Some(status) = w.await_status(timeout_ms, false)? else { fail failed("$what : pas de réponse") }
+    if status == -1 { fail failed("liaison Bluetooth coupée pendant : $what") }
+    status
+}
+
+/// Connection, MTU, services and notifications. A failure leaves the closing to the caller.
+pub fn Wire.open(mut w: Wire, address: str, move watch: Watch) needs { Radio, model.Log, model.Now } fails { model.Failed } {
+    let adapter = try { Radio.adapter()? }
+    let problem: Option<str> = match move adapter {
+        .Ok(.Absent) => .Some("Bluetooth indisponible")
+        .Ok(.Off) => .Some("Bluetooth désactivé")
+        .Ok(.On) => .None
+        .Err(e) => .Some(e.message.clone())
+    }
+    if problem is .Some(message) {
+        watch.report()
+        watch.release()
+        fail failed(message)
+    }
+    journal("connexion à $address")
+    if !Radio.connect(address, move watch)? { fail failed("boîtier injoignable") }
+    if w.await_status(CONNECT_MS, true)? != .Some(0) { fail failed("boîtier injoignable") }
+
+    try {
+        w.pump()
+        let started = Radio.request_mtu(MTU)?
+        let _ = w.finish("demande de MTU", started, OPERATION_MS)?
+    } catch {
+        model.Failed { why, message, detail } => {
+            if why == .Cancelled { fail model.Failed { why, message: message.clone(), detail: detail.clone() } }
+            journal("MTU non négocié : $message")
+        }
+    }
+    w.pump()
+    let started = Radio.discover()?
+    let discovered = w.finish("découverte des services", started, DISCOVERY_MS)?
+    if discovered != 0 { fail failed("découverte des services refusée ($discovered)") }
+    w.adopt(Radio.characteristics()?)?
+}
+
+/// Notes the roles of the characteristics, then enables the notifications one by one.
+priv fn Wire.adopt(mut w: Wire, all: Vec<Characteristic>) needs { Radio, model.Log, model.Now } fails { model.Failed } {
+    let wanted: Vec<u64> = []
+    for i in 0..all.len() {
+        journal(characteristic_line(all[i]))
+        let .Some(role) = role_of(all[i].uuid) else { continue }
+        if channel_of(role) is .Some(channel) {
+            w.sources.push(Source { uuid: all[i].uuid.clone(), channel, name: source_of(role) })
+            if notifies(all[i]) { wanted.push(i) }
+        } else if w.writer.is_none() {
+            w.writer = .Some(i)
+        }
+    }
+    let commands = false
+    for s in w.sources { commands = commands || s.channel == .Command }
+    if w.writer.is_none() || !commands { fail failed("caractéristiques du boîtier introuvables") }
+    for i in wanted {
+        w.pump()
+        let answer = Radio.subscribe(i)?
+        if answer == .NoDescriptor { continue }
+        let status = w.finish("activation des notifications de ${all[i].uuid}", answer == .Started, OPERATION_MS)?
+        journal(subscribed_line(all[i], Radio.decimal(status)))
+    }
+}
+
+/// Writes one frame and waits for its callback, whose status is not read.
+pub fn Wire.send(mut w: Wire, frame: [u8]) needs { Radio, model.Log, model.Now } fails { model.Failed } {
+    if w.closed { fail failed("liaison fermée") }
+    let .Some(at) = w.writer else { fail failed("caractéristique d'écriture absente") }
+    w.pump()
+    let started = Radio.write(at, frame)?
+    let _ = w.finish("écriture d'une commande", started, OPERATION_MS)?
+}
+
+/// The next notification. Those received before a cut come before `Closed`.
+pub fn Wire.receive(mut w: Wire, timeout_ms: i64) -> box.Next
+needs { Radio, model.Log, model.Now } fails { model.Failed } {
+    let deadline = model.Now.nanos() + std.num.max(timeout_ms, 0).to_u64() * 1_000_000
+    loop {
+        w.pump()
+        if !w.queue.is_empty() {
+            if (try w.queue.remove(0)) is .Ok(first) { return .Got(box.Notification { ..first }) }
+        }
+        if w.cut || w.closed { return .Closed }
+        let now = model.Now.nanos()
+        if now >= deadline { return .TimedOut }
+        match move Radio.wait(((deadline - now + 999_999) / 1_000_000).to_i64()) {
+            .TimedOut => { return .TimedOut }
+            .Cancelled => {
+                let _ = w.shut()
+                fail cancelled()
+            }
+            .Got { event } => { let _ = w.take(move event, false) }
+        }
+    }
+}
+
+/// Closes the GATT once; the message of a failure. A cut already told is journaled first.
+pub fn Wire.shut(mut w: Wire) -> Option<str> needs { Radio, model.Log } {
+    if w.closed { return .None }
+    w.pump()
+    w.closed = true
+    Radio.close()
+}
+
+/// The link as the session of the box sees it.
+pub layer box.Link.Live(move wire: std.sync.Shared<std.sync.Mutex<Wire>>): box.Link needs { Radio, model.Log, model.Now } {
+    fn write(frame: [u8]) fails { model.Failed } {
+        std.sync.Shared.with_mutex(wire, { mut w => w.send(frame)? })
+    }
+    fn next(timeout_ms: i64) -> box.Next fails { model.Failed } {
+        std.sync.Shared.with_mutex(wire, { mut w => w.receive(timeout_ms)? })
+    }
+    fn close() {
+        let _ = std.sync.Shared.with_mutex(wire, { mut w => w.shut() })
+    }
+}

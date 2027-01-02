@@ -1,0 +1,102 @@
+namespace model
+
+/// Kind of a recording, with the name that prefixes its files.
+@derive(std.Json, Eq, Copy)
+pub enum RecordType { Note, Call }
+
+pub fn RecordType.label(t: RecordType) -> str {
+    match t {
+        .Note => "Note"
+        .Call => "Call"
+    }
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum FileKind { Mp3, Vtt, Md }
+
+pub fn FileKind.label(k: FileKind) -> str {
+    match k {
+        .Mp3 => "MP3"
+        .Vtt => "VTT"
+        .Md => "MD"
+    }
+}
+
+pub fn FileKind.ext(k: FileKind) -> str {
+    match k {
+        .Mp3 => "mp3"
+        .Vtt => "vtt"
+        .Md => "md"
+    }
+}
+
+pub fn FileKind.mime(k: FileKind) -> str {
+    match k {
+        .Mp3 => "audio/mpeg"
+        .Vtt => "text/vtt"
+        .Md => "text/markdown"
+    }
+}
+
+/// `name` is the 14-digit timestamp.
+@derive(std.Json, Eq)
+pub struct RecordFile {
+    pub r#type: RecordType
+    pub name: str
+    pub kind: FileKind
+}
+
+/// One line of the box listing.
+@derive(std.Json, Eq)
+pub struct Entry {
+    pub name: str
+    pub size: i64
+    pub flag: i32 = -1
+}
+
+@derive(std.Json, Eq)
+pub struct PhoneFile {
+    pub file_name: str
+    pub size: i64
+}
+
+/// The phone files of a recording, by kind.
+@derive(std.Json, Eq)
+pub struct PhoneFiles {
+    pub mp3: Option<PhoneFile> = .None
+    pub vtt: Option<PhoneFile> = .None
+    pub md: Option<PhoneFile> = .None
+}
+
+pub fn PhoneFiles.get(f: PhoneFiles, kind: FileKind) -> Option<PhoneFile> {
+    match kind {
+        .Mp3 => f.mp3.clone()
+        .Vtt => f.vtt.clone()
+        .Md => f.md.clone()
+    }
+}
+
+pub fn PhoneFiles.has(f: PhoneFiles, kind: FileKind) -> bool {
+    match kind {
+        .Mp3 => f.mp3.is_some()
+        .Vtt => f.vtt.is_some()
+        .Md => f.md.is_some()
+    }
+}
+
+pub fn PhoneFiles.is_empty(f: PhoneFiles) -> bool { f.mp3.is_none() && f.vtt.is_none() && f.md.is_none() }
+
+@derive(std.Json, Eq)
+pub struct DriveFile {
+    pub id: str
+    pub name: str
+    pub size: i64
+}
+
+/// Content of the Drive folder: name to size, plus the files themselves.
+@derive(std.Json, Eq)
+pub struct DriveListing {
+    pub files: Map<str, i64>
+    pub entries: Vec<DriveFile> = []
+}

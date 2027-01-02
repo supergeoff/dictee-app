@@ -1,0 +1,25 @@
+/// VTT cues and speaker names.
+namespace model
+
+@derive(std.Json, Eq)
+pub struct VttCue {
+    pub start_ms: i64
+    pub end_ms: i64
+    pub text: str
+    pub speaker: Option<str> = .None
+}
+
+/// A name of the speaker book, with the time of its last use.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SpeakerName {
+    pub name: str
+    pub last_used_at: i64
+}
+
+/// `current` is the shown name, `original` the label kept for a way back.
+@derive(std.Json, Eq)
+pub struct SpeakerLabel {
+    pub current: str
+    pub original: Option<str>
+}

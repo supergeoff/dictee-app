@@ -1,0 +1,381 @@
+/// The sheet of a recording, driven as on a phone.
+namespace screens
+
+const REC: str = "20260110081500"
+const T: u64 = 10_000_000_000u64
+
+fn sheet_model(tasks: Vec<model.TranscriptionTask> = [], drive: bool = false) -> screens.Model {
+    let m = full()
+    m.initialized = true
+    m.local.transcription_tasks = tasks.clone()
+    m.local.drive_enabled = drive
+    m
+}
+
+fn rec_task(phase: model.TranscriptionPhase, server: Option<str> = .Some("s1")) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: "t1", recording_name: REC, mp3_name: "a.mp3", vtt_name: "a.vtt", folder_uri: "content://essai",
+        mp3_sha256: "00", server_address: "https://exemple.invalid", encrypted_key_ref: "k", language: "fr",
+        model: "essai", phase, server_id: server.clone(),
+    }
+}
+
+fn rec_source(local: model.LocalState, recordings: Vec<model.Recording>) -> screens.RecordSource {
+    screens.RecordSource { name: REC, recordings: recordings.clone(), local: local.clone(), link: .Connected }
+}
+
+fn view_from(move src: screens.RecordSource) -> screens.RecordView {
+    provide { model.Now.Memory } {
+        let found = record_view(src)
+        let .Some(view) = found else { return empty_view() }
+        view.clone()
+    }
+}
+
+fn empty_view() -> screens.RecordView {
+    screens.RecordView {
+        name: REC, title: "Note · 10 janv. 08:15", duration: "12:00", presentation: card_of(.None), settings: .Synthesis,
+        can_recover: false, can_redo_vtt: true, can_redo_md: true, can_choose_formats: false,
+    }
+}
+
+fn card_of(button: Option<model.PipelineButton>) -> model.PipelinePresentation {
+    model.PipelinePresentation {
+        steps: [
+            model.PipelineStep { stage: .Phone, status: .Done, label: "Fait" },
+            model.PipelineStep { stage: .Vtt, status: .Waiting, label: "En attente", reason: .Some("Aucun appel n'est parti.") },
+            model.PipelineStep { stage: .Md, status: .Running, label: "Synthèse 1/3" },
+            model.PipelineStep { stage: .Drive, status: .Error, label: "Erreur" },
+        ],
+        reason: .Some(model.PipelineReason { stage: .Vtt, text: "Aucun appel n'est parti." }), button: button.clone(),
+        badge: "MP3", queue_rank: .None,
+    }
+}
+
+fn button_of(action: model.PipelineAction, label: str, enabled: bool = true) -> Option<model.PipelineButton> {
+    .Some(model.PipelineButton { action, label: label.clone(), enabled })
+}
+
+/// The sheet of a phone and box note with its MP3, its player ready.
+fn ready_view() -> screens.RecordView {
+    let v = empty_view()
+    v.mp3 = .Some("Note-essai.mp3")
+    v.player = .Some(screens.PlayerView { status: .Ready, duration_ms: 100_000, position_ms: 65_000 })
+    v
+}
+
+fn cue(start_ms: i64, text: str, speaker: str) -> model.VttCue {
+    model.VttCue { start_ms, end_ms: start_ms + 1000, text: text.clone(), speaker: .Some(speaker.clone()) }
+}
+
+fn spoken() -> screens.RecordView {
+    let v = ready_view()
+    v.has_vtt = true
+    let alix = model.SpeakerLabel { current: "Alix", original: .Some("Speaker 1") }
+    let other = model.SpeakerLabel { current: "Speaker 2", original: .None }
+    v.transcript = .Read {
+        cues: [cue(0, "Bonjour.", "Alix"), cue(83_000, "Au revoir.", "Speaker 2")],
+        speakers: [alix.clone(), other.clone()], first_cue_ms: [(alix.clone(), 0i64), (other.clone(), 83_000i64)],
+    }
+    v
+}
+
+/// A tall phone, so that the whole sheet is on the screen.
+fn open_sheet(move m: screens.Model, view: screens.RecordView) -> screens.Screen needs { ui.WindowHost } {
+    let s = screens.Screen.new()
+    started(mut s, 400, 1600)
+    s.show(m.clone())
+    let _ = frame(mut s, 1_000_000_000u64)
+    press(mut s, line_b(), 2_000_000_000u64)
+    m.record = .Some(view.clone())
+    show(mut s, move m, 3_000_000_000u64)
+    let _ = frame(mut s, 4_000_000_000u64)
+    let _ = taken(mut s)
+    s
+}
+
+fn asked_one(mut s: screens.Screen) -> screens.Msg {
+    let out = taken(mut s)
+    if out.len() != 1u64 { return .Connect }
+    out[0u64].clone()
+}
+
+fn settle(mut s: screens.Screen, t: u64) needs { ui.WindowHost } {
+    let _ = frame(mut s, t + SEC)
+    let _ = frame(mut s, t + SEC + SEC)
+}
+
+test "opening a sheet tells the engine which recording, and leaving it too" {
+    provide { ui.WindowHost } {
+        let s = opened(sheet_model())
+        press(mut s, line_b(), T)
+        assert s.asked.len() == 1u64 && s.asked[0u64] is .ShowRecording { name: .Some(_) }
+        let _ = taken(mut s)
+        press(mut s, "Retour", T + SEC)
+        assert s.asked.len() == 1u64 && s.asked[0u64] is .ShowRecording { name: .None }
+    }
+}
+
+test "a recording that leaves the list closes its sheet" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), ready_view())
+        assert says(s, "Plus d'actions")
+        let m = sheet_model()
+        m.recordings = [rec(REC, true, mp3(REC))]
+        m.recordings.clear()
+        show(mut s, move m, T)
+        settle(mut s, T)
+        assert !says(s, "Plus d'actions")
+    }
+}
+
+test "the header gives the title, the duration and the badge; a subject takes the title" {
+    let local_ = local()
+    let plain_ = view_from(rec_source(local_, three()))
+    assert plain_.title.starts_with("Note · ") && !plain_.duration.contains("Note")
+    let subject_of: str = REC
+    local_.recording_subjects.insert(move subject_of, "Devis du toit")
+    let named = view_from(rec_source(local_, three()))
+    assert named.title == "Devis du toit" && named.duration.starts_with(plain_.title) && named.duration.ends_with(plain_.duration)
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), named)
+        assert says(s, "Devis du toit") && says(s, named.duration) && says(s, named.presentation.badge)
+        assert says(s, "Retour") && says(s, "Plus d'actions")
+    }
+}
+
+test "the menu holds five choices and grays what cannot run" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.can_redo_md = false
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Plus d'actions", T)
+        settle(mut s, T)
+        for item in ["Supprimer partout", "Libérer l'espace", "Refaire le VTT et le MD", "Refaire le MD", "Récupérer à nouveau"] {
+            assert says(s, item)
+        }
+        press(mut s, "Refaire le MD", T + 3u64 * SEC)
+        press(mut s, "Récupérer à nouveau", T + 4u64 * SEC)
+        assert taken(mut s).is_empty()
+        press(mut s, "Refaire le VTT et le MD", T + 5u64 * SEC)
+        assert asked_one(mut s) is .Redo { request: .RedoVttAndMd, .. }
+        settle(mut s, T + 6u64 * SEC)
+        assert !says(s, "Refaire le MD")
+        press(mut s, "Plus d'actions", T + 9u64 * SEC)
+        settle(mut s, T + 9u64 * SEC)
+        press(mut s, "Libérer l'espace", T + 12u64 * SEC)
+        assert asked_one(mut s) is .RequestDeletion { mode: .FreeSpace, .. }
+    }
+}
+
+test "the menu recovers again while the box has the recording" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.can_recover = true
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Plus d'actions", T)
+        settle(mut s, T)
+        press(mut s, "Récupérer à nouveau", T + 3u64 * SEC)
+        assert asked_one(mut s) is .Recover { .. }
+    }
+}
+
+test "a redo needs the MP3 and no running task; recovering needs the box and the link" {
+    let v = view_from(rec_source(local(), three()))
+    assert v.can_redo_vtt && !v.can_redo_md && v.can_recover
+    let running = local()
+    running.transcription_tasks = [rec_task(.Tracking)]
+    let busy = view_from(rec_source(running, three()))
+    assert !busy.can_redo_vtt && busy.task_active
+    let src = rec_source(local(), three())
+    src.link = .None
+    assert !view_from(src).can_recover
+}
+
+test "a redo of the MD needs the VTT" {
+    let files = mp3(REC)
+    files.vtt = .Some(model.PhoneFile { file_name: "a.vtt", size: 10 })
+    assert view_from(rec_source(local(), [rec(REC, true, files)])).can_redo_md
+}
+
+test "a snackbar tells the notice of the sheet" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), empty_view())
+        let m = sheet_model()
+        m.record = .Some(empty_view())
+        m.notice = .Some("Envoi terminé.")
+        show(mut s, move m, T)
+        settle(mut s, T)
+        assert says(s, "Envoi terminé.")
+    }
+}
+
+test "the card names the four stages and the first reason" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), empty_view())
+        for said in ["Téléphone : Fait", "VTT : En attente", "MD : Synthèse 1/3", "Drive : Erreur"] { assert says(s, said) }
+        assert says(s, "VTT · Aucun appel n'est parti.")
+    }
+}
+
+fn ink_of(t: screens.Theme, status: model.PipelineStatus) -> u32 {
+    stage_ink(t, model.PipelineStep { stage: .Md, status, label: "" })
+}
+
+test "the ink of a stage follows its state" {
+    let t = screens.theme(false)
+    assert ink_of(t, .Done) == t.success && ink_of(t, .Error) == t.destructive && ink_of(t, .Running) == t.primary
+    assert ink_of(t, .Waiting) == t.warning && ink_of(t, .Todo) == t.text_secondary
+    assert stage_ink(t, model.PipelineStep { stage: .Md, status: .Todo, label: "", reason: .Some("x") }) == t.warning
+}
+
+test "the button of the card asks for its action" {
+    provide { ui.WindowHost } {
+        let cases: [(model.PipelineAction, str); 4] = [(.RemoveFromQueue, "Retirer de la file"), (.Recover, "Récupérer"),
+            (.CreateVttAndMd, "Créer le VTT et le MD"), (.RetryVtt, "Réessayer le VTT")]
+        for i in 0..4u64 {
+            let (action, label_) = cases[i]
+            let view = empty_view()
+            view.presentation = card_of(button_of(action, label_))
+            let s = open_sheet(sheet_model(), view)
+            press(mut s, label_, T)
+            let msg = asked_one(mut s)
+            assert match i {
+                0u64 => msg is .CancelTranscription { .. },
+                1u64 => msg is .Recover { .. },
+                2u64 => msg is .Transcribe { .. },
+                _ => msg is .ResumeTranscription { .. },
+            }
+        }
+    }
+}
+
+test "retrying and redoing the MD go to their task; a disabled button does nothing" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.presentation = card_of(button_of(.RetryMd, "Relancer le MD"))
+        view.synthesis_task = .Some("t1")
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Relancer le MD", T)
+        assert asked_one(mut s) is .RetrySynthesis { .. }
+        let old = empty_view()
+        old.presentation = card_of(button_of(.RedoMd, "Relancer le MD"))
+        let r = open_sheet(sheet_model(), old)
+        press(mut r, "Relancer le MD", T)
+        assert asked_one(mut r) is .Redo { request: .RedoMd, .. }
+        let off = empty_view()
+        off.presentation = card_of(button_of(.RetryMd, "Relancer le MD", false))
+        let d = open_sheet(sheet_model(), off)
+        press(mut d, "Relancer le MD", T)
+        assert taken(mut d).is_empty()
+    }
+}
+
+test "a send button chooses formats on a long press, and says so" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.presentation = card_of(button_of(.Send, "Envoyer sur Drive"))
+        let s = open_sheet(sheet_model(), view)
+        assert says(s, "Appui long : choisir les formats")
+        press(mut s, "Envoyer sur Drive", T)
+        assert asked_one(mut s) is .Send { customize: false, .. }
+        hold_on(mut s, "Envoyer sur Drive", T + SEC)
+        assert asked_one(mut s) is .Send { customize: true, .. }
+    }
+}
+
+test "a second Drive button shows when the card does something else" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.can_choose_formats = true
+        view.presentation = card_of(button_of(.CreateMd, "Créer le MD"))
+        let s = open_sheet(sheet_model([], true), view)
+        press(mut s, "Envoyer sur Drive", T)
+        assert asked_one(mut s) is .Send { customize: false, .. }
+        hold_on(mut s, "Envoyer sur Drive", T + SEC)
+        assert asked_one(mut s) is .Send { customize: true, .. }
+    }
+    let l = local()
+    assert !view_from(rec_source(l, three())).can_choose_formats
+    l.drive_enabled = true
+    l.drive_account = .Some("essai@example.org")
+    assert view_from(rec_source(l, three())).can_choose_formats
+}
+
+test "the synthesis counts as configured with a real address, a model and a key" {
+    let l = local()
+    let files = mp3(REC)
+    files.vtt = .Some(model.PhoneFile { file_name: "a.vtt", size: 10 })
+    let bare = view_from(rec_source(l, [rec(REC, true, files)]))
+    l.synthesis_settings = model.SynthesisSettings {
+        base_url: "https://exemple.invalid/v1", model: "essai", credential_ref: .Some("k"),
+    }
+    let set = view_from(rec_source(l, [rec(REC, true, files)]))
+    assert bare.presentation.button is .Some(b) && b.action == .OpenSettings && bare.settings == .Synthesis
+    assert set.presentation.button is .Some(c) && c.action == .CreateMd
+}
+
+test "the settings button opens the page it names" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.settings = .Storage
+        view.presentation = card_of(button_of(.OpenSettings, "Ouvrir les réglages"))
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Ouvrir les réglages", T)
+        settle(mut s, T)
+        assert !says(s, "Plus d'actions") && says(s, "Retour")
+    }
+}
+
+test "cancelling asks first, and may be given up" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.presentation = card_of(button_of(.CancelVtt, "Annuler la transcription"))
+        view.cancel_message = "Message d'essai."
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Annuler la transcription", T)
+        settle(mut s, T)
+        assert says(s, "Annuler la transcription ?") && says(s, "Message d'essai.")
+        press(mut s, "Annuler", T + 3u64 * SEC)
+        settle(mut s, T + 3u64 * SEC)
+        assert !says(s, "Annuler la transcription ?") && taken(mut s).is_empty()
+    }
+}
+
+test "the dialog of a synthesis speaks of the synthesis and cancels on confirm" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.cancel_synthesis = true
+        view.presentation = card_of(button_of(.CancelMd, "Arrêter"))
+        let s = open_sheet(sheet_model(), view)
+        press(mut s, "Arrêter", T)
+        settle(mut s, T)
+        assert says(s, "Annuler la synthèse ?")
+        press(mut s, "Annuler la synthèse", T + 3u64 * SEC)
+        assert asked_one(mut s) is .CancelTranscription { .. }
+    }
+}
+
+fn left_behind(t: model.TranscriptionTask) -> str {
+    let l = local()
+    l.transcription_tasks = [t.clone()]
+    view_from(rec_source(l, three())).cancel_message
+}
+
+test "the dialog says what the cancellation leaves on the server" {
+    assert left_behind(rec_task(.Synthesizing)) == "L'arrêt du traitement et de la facturation côté serveur ne peut pas être garanti."
+    assert left_behind(rec_task(.UnknownSubmission, .None)).starts_with("Cet envoi sera abandonné sans appel au serveur.")
+    assert left_behind(rec_task(.Tracking)).starts_with("Si cette tâche est partagée")
+    let lost = rec_task(.Tracking)
+    lost.suspended = true
+    lost.mp3_sha256 = ""
+    assert left_behind(lost) == "Cette tâche sera abandonnée localement, sans appel au serveur. L'arrêt côté serveur n'est pas confirmé."
+}
+
+test "a screen reader hears each stage of a recording once" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), empty_view())
+        let stages = nodes_of(s, "Téléphone : Fait").len()
+        assert stages == 1u64 && nodes_of(s, "Téléphone").is_empty() && nodes_of(s, "Fait").is_empty() && nodes_of(s, "✓").is_empty()
+    }
+}

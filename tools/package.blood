@@ -1,0 +1,9 @@
+/// Builds, signs, tests and publishes the application.
+Package {
+    name: "tools"
+    entry: "tools.main"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

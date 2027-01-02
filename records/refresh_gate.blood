@@ -1,0 +1,96 @@
+/// Box readings and the closing in the background take turns, first come first served.
+namespace records
+
+priv struct Turns {
+    foreground: bool = false
+    queue: Vec<u64> = []
+    count: u64 = 0
+    saves: Vec<u64> = []
+    save_count: u64 = 0
+}
+
+/// A shared handle: `share` it for another task, `release` each one.
+pub linear struct ForegroundBoxGate {
+    priv state: std.sync.Shared<std.sync.Mutex<Turns>>
+}
+
+pub fn ForegroundBoxGate.new() -> ForegroundBoxGate {
+    ForegroundBoxGate { state: std.sync.Shared.new_mutex<Turns>(Turns {}) }
+}
+
+pub fn ForegroundBoxGate.share(g: ForegroundBoxGate) -> ForegroundBoxGate { ForegroundBoxGate { state: g.state.share() } }
+
+pub fn ForegroundBoxGate.release(move g: ForegroundBoxGate) {
+    let ForegroundBoxGate { state } = g
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// The change of the life cycle is immediate: it never waits for the turn.
+pub fn ForegroundBoxGate.on_foreground(g: ForegroundBoxGate) {
+    std.sync.Shared.with_mutex(g.state, { mut s => s.foreground = true })
+}
+
+pub fn ForegroundBoxGate.on_background(g: ForegroundBoxGate) {
+    std.sync.Shared.with_mutex(g.state, { mut s => s.foreground = false })
+}
+
+pub fn ForegroundBoxGate.is_foreground(g: ForegroundBoxGate) -> bool {
+    std.sync.Shared.with_mutex(g.state, { mut s => s.foreground })
+}
+
+/// A place in the line, to `leave` whatever happens.
+pub fn ForegroundBoxGate.join(g: ForegroundBoxGate) -> u64 {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        s.count += 1
+        s.queue.push(s.count)
+        s.count
+    })
+}
+
+pub fn ForegroundBoxGate.is_turn(g: ForegroundBoxGate, ticket: u64) -> bool {
+    std.sync.Shared.with_mutex(g.state, { mut s => !s.queue.is_empty() && s.queue[0] == ticket })
+}
+
+pub fn ForegroundBoxGate.leave(g: ForegroundBoxGate, ticket: u64) {
+    std.sync.Shared.with_mutex(g.state, { mut s => s.queue.retain({ t => t != ticket }) })
+}
+
+/// The second line, for the saves: joined during a turn, waited for after it, so that the saves keep
+/// the order of the readings without holding back the closing.
+pub fn ForegroundBoxGate.join_saves(g: ForegroundBoxGate) -> u64 {
+    std.sync.Shared.with_mutex(g.state, { mut s =>
+        s.save_count += 1
+        s.saves.push(s.save_count)
+        s.save_count
+    })
+}
+
+pub fn ForegroundBoxGate.is_save_turn(g: ForegroundBoxGate, ticket: u64) -> bool {
+    std.sync.Shared.with_mutex(g.state, { mut s => !s.saves.is_empty() && s.saves[0] == ticket })
+}
+
+pub fn ForegroundBoxGate.leave_saves(g: ForegroundBoxGate, ticket: u64) {
+    std.sync.Shared.with_mutex(g.state, { mut s => s.saves.retain({ t => t != ticket }) })
+}
+
+priv fn ForegroundBoxGate.wait_turn(g: ForegroundBoxGate, ticket: u64) needs { std.tasks.Tasks } fails { model.Failed } {
+    while !g.is_turn(ticket) { pause()? }
+}
+
+/// `.None` when the application is in the background once the turn comes.
+pub fn ForegroundBoxGate.with_foreground<R>(g: ForegroundBoxGate, block: () -> R) -> Option<R>
+needs { std.tasks.Tasks } fails { model.Failed } {
+    let ticket = g.join()
+    defer g.leave(ticket)
+    g.wait_turn(ticket)?
+    if g.is_foreground() { .Some(block()) } else { .None }
+}
+
+/// Closes only when the application is still in the background.
+pub fn ForegroundBoxGate.close_if_background(g: ForegroundBoxGate, close: () -> ())
+needs { std.tasks.Tasks } fails { model.Failed } {
+    let ticket = g.join()
+    defer g.leave(ticket)
+    g.wait_turn(ticket)?
+    if !g.is_foreground() { close() }
+}

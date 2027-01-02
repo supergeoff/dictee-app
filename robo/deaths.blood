@@ -1,0 +1,198 @@
+/// The process dies between a write of the state and what follows it: the engine starts again over what was left,
+/// with the real files of the folder and of the private directory.
+namespace robo
+
+priv const VOICES: str = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v SPEAKER_00>Bonjour.\n"
+priv const NAMED: str = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v Alice>Bonjour.\n"
+
+priv fn hash_of(text: str) -> str { model.sha256_hex(std.bytes.of_str(text).view_of()) }
+
+priv fn bare_task(id: str, name: str, phase: model.TranscriptionPhase) -> model.TranscriptionTask {
+    model.TranscriptionTask {
+        local_id: id.clone(), recording_name: name.clone(), mp3_name: "Note-$name.mp3", vtt_name: "Note-$name.vtt",
+        folder_uri: tree_address(), mp3_sha256: "h", server_address: "https://stt.invalid/v1", encrypted_key_ref: "k",
+        language: "fr", model: "m", phase,
+    }
+}
+
+/// A synthesis left in `phase`, for the VTT of the folder.
+priv fn synthesis_task(id: str, name: str, phase: model.SynthesisPhase, staged: Option<str>, replace: bool) -> model.TranscriptionTask {
+    let task = bare_task(id, name, .Synthesizing)
+    let context = model.SynthesisContext {
+        base_url: "https://llm.invalid/v1", credential_ref: "k", model: "modèle", prompt_template: "Résume.",
+        metadata: model.PromptMetadata { r#type: "Note", date: "1er janvier 2026", duree: "1:00" },
+        system_prompt: .Some("Résume."), vtt_sha256: .Some(hash_of(VOICES)),
+    }
+    task.synthesis = .Some(model.SynthesisWork {
+        phase, md_name: "Note-$name.md", replace_md: replace, context: .Some(context), attempts: 3,
+        next_attempt_at_millis: .None, staged_sha256: staged.clone(), suspension_reason: .None,
+    })
+    task
+}
+
+priv fn stage(id: str, content: str) needs { droid.Java, std.sys.Fs } {
+    let dir = std.path.join(droid.files_dir(), "synthesis")
+    std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+    std.sys.Fs.write(std.path.join(dir, "synthesis-$id.md"), std.bytes.of_str(content)) catch { _ => { assert false } }
+}
+
+priv fn staged_left(id: str) -> bool needs { droid.Java, std.sys.Fs } {
+    (try std.sys.Fs.exists(std.path.join(droid.files_dir(), "synthesis/synthesis-$id.md"))) != .Ok(false)
+}
+
+priv fn task_now(engine: u64, id: str) -> model.TranscriptionTask {
+    for t in app.shown(engine).local.transcription_tasks { if t.local_id == id { return t.clone() } }
+    assert false
+    bare_task(id, id, .Failed)
+}
+
+priv fn work_done(t: model.TranscriptionTask) -> bool { t.phase.is_terminal() || t.suspended }
+
+/// A process that dies while the queue works.
+@export("Java_top_supergeoff_dictee_RoboDeaths_processing")
+pub fn deaths_processing(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            folder_setup()?
+            droid.keep_folder(tree_address()) catch { _ => { assert false } }
+            let days = ["20260101120000", "20260102120000", "20260103120000", "20260104120000"]
+            for day in days { let _ = put("Note-$day.vtt", VOICES)? }
+            // Staged, before the state said so.
+            stage("etape", "# Étape")
+            // Said in the state, before the promotion.
+            stage("pret", "# Prêt")
+            // Promoted, before the state said so.
+            stage("promu", "# Promu")
+            let _ = put("Note-${days[2]}.md", "# Promu")?
+            // The promotion had begun, and the MD is no more what it was.
+            stage("change", "# Nouveau")
+            let _ = put("Note-${days[3]}.md", "# Écrit à la main")?
+            let begun = synthesis_task("change", days[3], .SavePending, .Some(hash_of("# Nouveau")), true)
+            if begun.synthesis is .Some(w) {
+                let next = w.clone()
+                next.promotion_started = true
+                next.previous_md_sha256 = .Some(hash_of("# Ancien"))
+                begun.synthesis = .Some(next)
+            }
+            let local = model.LocalState {
+                phone_tree_uri: .Some(tree_address()),
+                transcription_tasks: [
+                    bare_task("envoi", "20260105120000", .Submitting),
+                    bare_task("annulation", "20260106120000", .CancelRequested),
+                    synthesis_task("etape", days[0], .Calling, .None, false),
+                    synthesis_task("pret", days[1], .SavePending, .Some(hash_of("# Prêt")), false),
+                    synthesis_task("promu", days[2], .SavePending, .Some(hash_of("# Promu")), false),
+                    begun,
+                    synthesis_task("appel", "20260107120000", .Calling, .None, false),
+                ],
+            }
+            let engine = restarted(first, encoded(local))?
+            let _ = component("Activity", "MainActivity", "setup")?
+            until("file reprise") { =>
+                let tasks = app.shown(engine).local.transcription_tasks.clone()
+                tasks.len() == 7 && !tasks.any({ t => !work_done(t) })
+            }
+            // The server may have the MP3: nothing is sent again.
+            let sent = task_now(engine, "envoi")
+            assert sent.phase == .UnknownSubmission && sent.suspended
+            assert sent.suspension_reason == .Some("L'envoi a été interrompu. Vérifie la tâche avant de la relancer.")
+            assert task_now(engine, "annulation").phase == .Cancelled
+            assert task_now(engine, "etape").phase == .Completed && content_of("Note-${days[0]}.md")? == "# Étape"
+            assert task_now(engine, "pret").phase == .Completed && content_of("Note-${days[1]}.md")? == "# Prêt"
+            assert task_now(engine, "promu").phase == .Completed && content_of("Note-${days[2]}.md")? == "# Promu"
+            assert task_now(engine, "change").suspended && content_of("Note-${days[3]}.md")? == "# Écrit à la main"
+            assert task_now(engine, "appel").suspended
+            until("synthèses privées retirées") { => !staged_left("etape") && !staged_left("pret") && !staged_left("promu") }
+            assert staged_left("change")
+            // Only an MD that this process promoted has a known origin.
+            let known = app.shown(engine).local.synthesis_provenance.clone()
+            assert known.len() == 2 && !known.any({ p => p.md_name == "Note-${days[2]}.md" })
+            passed("RoboDeaths.processing")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A process that dies once the VTT is renamed, before the names are kept: the row says that the MD is of the former
+/// VTT, and the opened page too.
+@export("Java_top_supergeoff_dictee_RoboDeaths_rename")
+pub fn deaths_rename(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            folder_setup()?
+            droid.keep_folder(tree_address()) catch { _ => { assert false } }
+            let day = "20260101120000"
+            let _ = put("Note-$day.vtt", NAMED)?
+            let _ = put("Note-$day.md", "# Note")?
+            let provenance = model.SynthesisProvenance {
+                folder_uri: tree_address(), md_name: "Note-$day.md", model: "modèle",
+                vtt_sha256: hash_of(VOICES), md_sha256: hash_of("# Note"),
+            }
+            let engine = restarted(first, encoded(model.LocalState {
+                phone_tree_uri: .Some(tree_address()), synthesis_provenance: [provenance],
+            }))?
+            let _ = component("Activity", "MainActivity", "setup")?
+            until("ligne périmée") { =>
+                let rows = app.shown(engine).rows.clone()
+                rows.len() == 1 && rows[0].badge == "VTT" && rows[0].steps.any({ s => s.1 == "MD : Ancien VTT" })
+            }
+            assert app.shown(engine).local.speaker_names.is_empty()
+            app.post(engine, .Act { msg: .ShowRecording { name: .Some(day.clone()) } })
+            until("fiche périmée") { => app.shown(engine).record is .Some(r) && r.document is .Read { document } && document.status == .Stale }
+            assert content_of("Note-$day.vtt")? == NAMED && content_of("Note-$day.md")? == "# Note"
+            passed("RoboDeaths.rename")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A process that dies in a deletion, a recovery and a send: nothing goes on by itself, and the list shows what is
+/// left on each level.
+@export("Java_top_supergeoff_dictee_RoboDeaths_files")
+pub fn deaths_files(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Host } { try {
+            folder_setup()?
+            droid.keep_folder(tree_address()) catch { _ => { assert false } }
+            let deleted = "20260101120000"
+            let recovered = "20260102120000"
+            let sent = "20260103120000"
+            // The MP3 and the MD were deleted, the VTT and the box were not.
+            let _ = put("Note-$deleted.vtt", VOICES)?
+            // The MP3 was promoted, before the state said so.
+            let _ = put("Note-$recovered.mp3", "son")?
+            // The former receipt was taken away, before the upload.
+            let _ = put("Note-$sent.vtt", VOICES)?
+            let errors: Map<str, model.StepErrors> = Map.new()
+            errors.insert(recovered.clone(), model.StepErrors { recover: .Some("Récupération interrompue ou en cours") })
+            let destination = model.DriveDestination { account: "someone@example.invalid", folder_id: "root" }
+            let local = model.LocalState {
+                device_address: .Some("AA:BB:CC:00:11:22"), phone_tree_uri: .Some(tree_address()),
+                box_list: [model.Entry { name: deleted.clone(), size: 600, flag: 0 }, model.Entry { name: recovered.clone(), size: 600, flag: 0 }],
+                errors: move errors,
+                automatic_processing_requests: [model.AutomaticProcessingRequest {
+                    id: "demande", recording_name: recovered.clone(), folder_uri: tree_address(), phase: .Recovering,
+                }],
+                drive_receipts: [model.DriveReceipt {
+                    destination, file_name: "Note-$deleted.vtt", drive_file_id: "d", sha256: hash_of(VOICES),
+                }],
+            }
+            let engine = restarted(first, encoded(local))?
+            let _ = component("Activity", "MainActivity", "setup")?
+            until("dossier lu") { =>
+                app.shown(engine).recordings.len() == 3 && !app.shown(engine).refreshing && app.shown(engine).recordings.any({ r => r.phone_files.mp3 is .Some(_) })
+            }
+            let shown = app.shown(engine)
+            for r in shown.recordings {
+                assert r.on_box == (r.name != sent)
+                assert (r.phone_files.mp3 is .Some(_)) == (r.name == recovered)
+                if r.name == recovered { assert r.state == .Error { message: "Récupération interrompue ou en cours" } }
+            }
+            assert shown.local == local
+            assert !shown.deleting && shown.recovery.is_none() && shown.send.is_none()
+            assert names()? == ["Note-$deleted.vtt", "Note-$recovered.mp3", "Note-$sent.vtt"]
+            passed("RoboDeaths.files")?
+        } catch { e => droid.died(e) } }
+    } }
+}

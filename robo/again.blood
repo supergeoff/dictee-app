@@ -1,0 +1,55 @@
+/// The activity made again and again leaves neither thread nor reference: the engine is that of the process.
+namespace robo
+
+@export("Java_top_supergeoff_dictee_RoboAgain_nothingPilesUp")
+pub fn again_nothing_kept(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            made_again(engine)?
+            let (threads, refs) = held()?
+            for _ in 0..20 { made_again(engine)? }
+            // What Android itself holds goes with the garbage.
+            until("rien de plus") { => try {
+                droid.Java.static_call("java/lang/System.gc()V", [])?
+                let (threads_now, refs_now) = held()?
+                threads_now <= threads + 3 && refs_now <= refs + 3
+            } catch { e => droid.died(e) } }
+            assert droid.static_long(env, "engine") == engine
+            passed("RoboAgain.nothingPilesUp")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// An activity with the text of the synthesis, then destroyed.
+priv fn made_again(engine: u64) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    droid.Java.enter()
+    let (controller, activity) = component("Activity", "MainActivity", "setup")?
+    let content = droid.obj(activity, "android/app/Activity.findViewById(I)Landroid/view/View;", [.Int { v: 0x01020002 }])?
+    let around = droid.obj(content, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 0 }])?
+    let under = children(around)?
+    app.place_document(engine, .Some(screens.DocumentFrame { shown: screens.markdown_text("Tout va."), x: 16.0, y: 200.0, width: 300.0, clip_top: 0.0, clip_bottom: 400.0, ink: 0xFF101010u32 }))
+    until("vue posée") { => try { children(around)? == under + 1 } catch { e => droid.died(e) } }
+    let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.destroy()Lorg/robolectric/android/controller/ActivityController;", [])?
+    droid.Java.leave()
+}
+
+/// The threads of the VM and the global references of its VM.
+priv fn held() -> (u64, u64) needs { droid.Java } fails { droid.Thrown } {
+    let counter = droid.Java.static_call("java/lang/management/ManagementFactory.getThreadMXBean()Ljava/lang/management/ThreadMXBean;", [])?.as_obj()
+    let threads = droid.int(counter, "java/lang/management/ThreadMXBean.getThreadCount()I", [])?.to_i64().to_u64()
+    let server = droid.Java.static_call("java/lang/management/ManagementFactory.getPlatformMBeanServer()Ljavax/management/MBeanServer;", [])?.as_obj()
+    let name = droid.Java.make("javax/management/ObjectName(Ljava/lang/String;)", [.Text { s: "com.sun.management:type=DiagnosticCommand" }])?
+    let none = droid.Java.new_array("java/lang/String", [])?
+    let told = droid.obj(server, "javax/management/MBeanServer.invoke(Ljavax/management/ObjectName;Ljava/lang/String;[Ljava/lang/Object;[Ljava/lang/String;)Ljava/lang/Object;", [
+        .Obj { o: name }, .Text { s: "threadPrint" }, .Obj { o: droid.Java.new_array("java/lang/Object", [none])? },
+        .Obj { o: droid.Java.new_array("java/lang/String", [droid.string("[Ljava.lang.String;")?])? },
+    ])?
+    let all = droid.Java.text(told)
+    let after = all.split("JNI global refs: ")
+    assert after.len() == 2u64
+    let refs = std.num.parse_u64(after[1u64].split(",")[0u64]) ?? 0
+    // Zero would say that the number was not read.
+    assert refs > 0
+    (threads, refs)
+}

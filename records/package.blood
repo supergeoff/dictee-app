@@ -1,0 +1,8 @@
+/// Recording names, the merged list, deletion plans and recovery.
+Package {
+    name: "records"
+    deps: [
+        Dep { name: "model", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "box", caps: [.Clock, .Fs, .Random, .Scheduler] }
+    ]
+}

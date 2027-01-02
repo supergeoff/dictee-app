@@ -1,0 +1,93 @@
+/// Back reaches the page once, whoever has the focus; it leaves the application when no page can close.
+namespace robo
+
+priv const BLOOD_VIEW: str = "org/bloodlang/ui/BloodView"
+priv const ANY_VIEW: str = "android/view/View"
+
+@export("Java_top_supergeoff_dictee_RoboBack_reachesThePageWithTheTextFocused")
+pub fn back_text_focused(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (activity, around, host) = closing()?
+            pressed_once(activity)?
+            let view = with_text(engine, around)?
+            assert droid.bool(view, "$ANY_VIEW.requestFocus()Z", [])? && !droid.bool(host, "$ANY_VIEW.isFocused()Z", [])?
+            pressed_once(activity)?
+            leaves(activity, host)?
+            passed("RoboBack.reachesThePageWithTheTextFocused")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboBack_reachesThePageWithNothingFocused")
+pub fn back_nothing_focused(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (activity, _, host) = closing()?
+            droid.unit(host, "$ANY_VIEW.setFocusable(Z)V", [.Bool { v: false }])?
+            let window = droid.obj(activity, "android/app/Activity.getWindow()Landroid/view/Window;", [])?
+            let decor = droid.obj(window, "android/view/Window.getDecorView()Landroid/view/View;", [])?
+            droid.unit(decor, "$ANY_VIEW.clearFocus()V", [])?
+            assert !droid.bool(host, "$ANY_VIEW.hasFocus()Z", [])?
+            pressed_once(activity)?
+            leaves(activity, host)?
+            passed("RoboBack.reachesThePageWithNothingFocused")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The activity with a page that can close, the frame of its view, and the view.
+priv fn closing() -> (droid.Obj, droid.Obj, droid.Obj) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    put_property("robo.closes", "oui")?
+    let (_, activity) = component("Activity", "MainActivity", "setup")?
+    let content = droid.obj(activity, "android/app/Activity.findViewById(I)Landroid/view/View;", [.Int { v: 0x01020002 }])?
+    let around = droid.obj(content, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 0 }])?
+    let host = droid.obj(around, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 0 }])?
+    learnt(host, 32)?
+    (activity, around, host)
+}
+
+/// Waits until the view knows whether a page can close: an event without effect asks for it.
+priv fn learnt(host: droid.Obj, mode: i32) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let _ = droid.bool(host, "$BLOOD_VIEW.postEvent(I[B)Z", [.Int { v: 9999 }, .Bytes { b: [] }])?
+    until("retour connu") { => try { droid.Java.field(host, "$BLOOD_VIEW.backMode:I")?.as_int() == mode } catch { e => droid.died(e) } }
+}
+
+priv fn with_text(engine: u64, around: droid.Obj) -> droid.Obj needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let count = "android/view/ViewGroup.getChildCount()I"
+    let under = droid.int(around, count, [])?
+    app.place_document(engine, .Some(screens.DocumentFrame {
+        shown: screens.markdown_text("Tout va."), x: 16.0, y: 200.0, width: 300.0, clip_top: 0.0, clip_bottom: 400.0, ink: 0xFF101010u32,
+    }))
+    until("vue posée") { => try { droid.int(around, count, [])? == under + 1 } catch { e => droid.died(e) } }
+    droid.obj(around, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: under }])?
+}
+
+/// A message to the view that means nothing, but that it hears.
+const MARKER: i32 = 99
+
+/// One press, one Back for the page: 27 is Escape, 4 is KEYCODE_BACK. Another key after it shows that nothing else came.
+priv fn pressed_once(activity: droid.Obj) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    forget_keys()?
+    stroke(activity, 4)?
+    assert !droid.bool(activity, "android/app/Activity.isFinishing()Z", [])?
+    until("retour reçu") { => try { keys_heard()? != "" } catch { e => droid.died(e) } }
+    let content = droid.obj(activity, "android/app/Activity.findViewById(I)Landroid/view/View;", [.Int { v: 0x01020002 }])?
+    let around = droid.obj(content, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 0 }])?
+    let host = droid.obj(around, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", [.Int { v: 0 }])?
+    let _ = droid.bool(host, "$BLOOD_VIEW.postEvent(I[B)Z", [.Int { v: MARKER }, .Bytes { b: [] }])?
+    until("suite reçue") { => try { keys_heard()?.contains("265/") } catch { e => droid.died(e) } }
+    assert keys_heard()? == "7/0/27/4 265/0/${MARKER}/0 "
+}
+
+/// On the list, with nothing open, Back is for Android.
+priv fn leaves(activity: droid.Obj, host: droid.Obj) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    put_property("robo.closes", "")?
+    learnt(host, 0)?
+    forget_keys()?
+    stroke(activity, 4)?
+    until("activité fermée") { => try { droid.bool(activity, "android/app/Activity.isFinishing()Z", [])? } catch { e => droid.died(e) } }
+    assert keys_heard()? == ""
+}

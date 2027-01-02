@@ -1,0 +1,277 @@
+/// Proofs of the sends and of the folders.
+namespace app
+
+test "with nothing left to send no service starts, and Drive is read again after a send" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(fl_state())
+        local.drive_send_formats = [.Mp3]
+        local.chosen_folder_id = .Some("F1")
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p8")
+        let request = model.DriveSendRequest { names: .None, formats: [.Mp3] }
+        fl_job(core, flows, .SendNow { request: request.clone(), folder: .Some("folder"), displayed: [] })
+        assert PhoneFake.asked().is_empty() && net.HttpFake.seen().is_empty() && fl_count("list F1") == 0
+        pr_status(404, "{}")
+        fl_job(core, flows, .SendNow { request, folder: .Some("folder"), displayed: [FL_NAME.clone()] })
+        assert PhoneFake.asked() == [.NotificationPermission]
+        assert fl_count("list F1") == 1
+        // A folder that cannot be reached is told and written.
+        assert (ck_live(core).message ?? "").starts_with("Dossier Drive inaccessible : ")
+        assert pr_log().contains("DRIVE erreur : Dossier Drive inaccessible : ")
+        pr_status(401, "{}")
+        pr_status(401, "{}")
+        fl_job(core, flows, .SendNow {
+            request: model.DriveSendRequest { names: .None, formats: [.Mp3] }, folder: .Some("folder"), displayed: [FL_NAME.clone()],
+        })
+        assert ck_live(core).message == .Some("Accès Google à renouveler")
+        flows.release()
+        core.release()
+    }
+}
+
+test "a receipt is kept, the old one dropped before an update, and the old error lifted" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(pr_error(model.StepErrors { send: .Some("ancienne") }))
+        local.chosen_folder_id = .Some("F1")
+        model.FolderFake.put("folder", "Call-$FL_NAME.vtt", std.bytes.of_str("abc"))
+        try { std.sys.Fs.create_dir("cache")? } catch { _ => { assert false } }
+        let core = ck_core(local)
+        pr_ok(try read_phone(core))
+        let flows = app.Flows.new(core, "/p9")
+        CloudFake.drive_files([model.DriveFile { id: "V1", name: "Call-$FL_NAME.vtt", size: 3 }])
+        fl_reply("{\"id\":\"F1\",\"name\":\"Dictée\",\"mimeType\":\"application/vnd.google-apps.folder\",\"trashed\":false,\"capabilities\":{\"canAddChildren\":true}}")
+        fl_reply("{\"files\":[]}")
+        fl_reply("", "https://upload.example/s1")
+        fl_reply("{\"id\":\"V1\",\"name\":\"Call-$FL_NAME.vtt\",\"size\":\"3\"}")
+        fl_job(core, flows, .SendNow {
+            request: model.DriveSendRequest { names: .None, formats: [.Vtt] }, folder: .Some("folder"), displayed: [FL_NAME.clone()],
+        })
+        let after = core.repo.get()
+        assert after.drive_receipts.len() == 1 && after.drive_receipts[0].drive_file_id == "V1"
+        assert after.errors.is_empty()
+        assert state.DiskFake.stored().drive_receipts == after.drive_receipts
+        flows.release()
+        core.release()
+    }
+}
+
+test "a refused Bluetooth answer drops what waited, and one action waits at a time" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        core.live.with({ mut v => v.after_bluetooth = .Some(.Recover { names: .None, process_after: false }) })
+        core.live.with({ mut v => v.after_bluetooth = .Some(.ConnectBox) })
+        assert on_bluetooth_permission(core, false).is_none()
+        assert ck_live(core).message == .Some("Les permissions Bluetooth sont nécessaires")
+        assert core.live.with({ mut v => v.after_bluetooth.is_none() })
+        core.live.with({ mut v => v.after_bluetooth = .Some(.Recover { names: .None, process_after: false }) })
+        core.live.with({ mut v => v.after_bluetooth = .Some(.RequestDeletion { mode: .FreeSpace, names: [] }) })
+        core.live.consume_message()
+        assert on_bluetooth_permission(core, true).is_none()
+        assert core.live.with({ mut v => v.after_bluetooth.is_none() })
+        core.release()
+    }
+}
+
+test "the phone folder is not asked during a work, and the picker answers are told" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        core.live.with({ mut v => v.works = 1 })
+        choose_phone_folder(core)
+        assert PhoneFake.asked().is_empty()
+        assert on_phone_folder_picked(core, .Some("autre")).is_none()
+        assert ck_live(core).message == .Some("Attends la fin du transfert pour changer de dossier.")
+        assert on_phone_folder_picked(core, .None).is_none()
+        assert ck_live(core).message == .Some("Aucun dossier choisi")
+        core.live.with({ mut v => v.works = 0 })
+        choose_phone_folder(core)
+        assert PhoneFake.asked() == [.PickPhoneFolder]
+        assert on_phone_folder_picked(core, .Some("autre")) is .Some(job) && job is .KeepPhoneFolder { uri, .. } && uri == "autre"
+        core.release()
+    }
+}
+
+test "a right that is refused keeps the folder; a kept one is written and the old right released" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        pr_ok(try read_phone(core))
+        PhoneFake.refuse_keep()
+        run_core_job(core, .KeepPhoneFolder { uri: "autre", resume: .None })
+        assert core.repo.get().phone_tree_uri == .Some("folder")
+        assert ck_live(core).message == .Some("Dossier du téléphone inaccessible. Choisis-le de nouveau dans Réglages.")
+        assert pr_log().contains("FS erreur : Dossier du téléphone inaccessible. Choisis-le de nouveau dans Réglages.")
+        assert PhoneFake.released().is_empty()
+        core.release()
+    }
+}
+
+test "a changed folder is journalised, its reading starts again and the old right is given back" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        pr_ok(try read_phone(core))
+        run_core_job(core, .KeepPhoneFolder { uri: "autre", resume: .None })
+        let log = pr_log()
+        assert log.contains("FS Dossier du téléphone : ${display_path("autre")}")
+        assert log.contains("APP Dossier du téléphone changé : ${display_path("folder")} vers ${display_path("autre")}")
+        assert PhoneFake.released() == ["folder"]
+        assert core.live.with({ mut v => v.phone.files.is_empty() })
+        core.release()
+    }
+}
+
+test "a format is added or removed from the kept ones" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(fl_state())
+        set_drive_format(core, .Mp3, true)
+        assert core.repo.get().drive_send_formats == [.Vtt, .Mp3]
+        set_drive_format(core, .Vtt, false)
+        set_drive_format(core, .Mp3, true)
+        assert state.DiskFake.stored().drive_send_formats == [.Mp3]
+        core.release()
+    }
+}
+
+test "turning Drive on asks the consent, reads the account and Drive; off drops errors and list" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(pr_error(model.StepErrors { send: .Some("x") }))
+        let flows = app.Flows.new(core, "/p10")
+        FlScript.say("email", "who@example.invalid")
+        fl_job(core, flows, .Settings { ask: .SetDriveEnabled { on: true } })
+        assert core.repo.get().drive_enabled && core.repo.get().drive_account == .Some("who@example.invalid")
+        assert fl_count("authorize") == 1
+        assert pr_log().contains("APP Envoi vers Drive activé")
+        core.live.with({ mut v => v.drive = .Some(pr_listing()) })
+        let _ = core.repo.update({ mut s => state.with_error(mut s, FL_NAME, .Send, "y") })
+        fl_job(core, flows, .Settings { ask: .SetDriveEnabled { on: false } })
+        assert !core.repo.get().drive_enabled && core.repo.get().errors.is_empty()
+        assert core.live.with({ mut v => v.drive.is_none() })
+        assert pr_log().contains("APP Envoi vers Drive désactivé")
+        let written = pr_log()
+        assert written.split("APP Envoi vers Drive activé")[1].contains("APP Envoi vers Drive désactivé")
+        assert fl_count("authorize") == 1
+        flows.release()
+        core.release()
+    }
+}
+
+test "a known folder is chosen, journalised and listed; a forgotten one leaves without any call" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(fl_state())
+        local.known_folders = [pr_known("A", "Archives"), pr_known("B", "Boulot")]
+        let core = ck_core(local)
+        let flows = app.Flows.new(core, "/p11")
+        core.live.with({ mut v => v.drive = .Some(pr_listing()) })
+        fl_job(core, flows, .Settings { ask: .ChooseFolder { id: "B" } })
+        assert core.repo.get().chosen_folder_id == .Some("B") && fl_count("list B") == 1
+        assert pr_log().contains("APP Dossier Drive choisi : Boulot")
+        fl_job(core, flows, .Settings { ask: .ForgetFolder { id: "A" } })
+        assert core.repo.get().chosen_folder_id == .Some("B") && fl_count("list B") == 1
+        assert pr_log().contains("APP Dossier Drive retiré de la liste : Archives")
+        fl_job(core, flows, .Settings { ask: .ForgetFolder { id: "B" } })
+        assert core.repo.get().chosen_folder_id.is_none() && core.repo.get().known_folders.is_empty()
+        assert core.live.with({ mut v => v.drive.is_none() })
+        assert net.HttpFake.seen().is_empty()
+        flows.release()
+        core.release()
+    }
+}
+
+test "a blank name makes no folder; a created one is trimmed, listed as created and chosen" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(pr_drive(fl_state()))
+        let flows = app.Flows.new(core, "/p12")
+        fl_job(core, flows, .Folders { action: .Create { name: "   " } })
+        assert net.HttpFake.seen().is_empty() && fl_count("authorize") == 0
+        fl_reply("{\"id\":\"N1\",\"name\":\"Notes\",\"mimeType\":\"application/vnd.google-apps.folder\"}")
+        fl_job(core, flows, .Folders { action: .Create { name: "  Notes " } })
+        let after = core.repo.get()
+        assert after.chosen_folder_id == .Some("N1")
+        assert after.known_folders == [model.KnownFolder { id: "N1", name: "Notes", origin: .Created }]
+        assert std.text.from_utf8_lossy(net.HttpFake.seen()[0].body).contains("\"Notes\"")
+        assert pr_log().contains("APP Dossier Drive choisi : Notes")
+        flows.release()
+        core.release()
+    }
+}
+
+test "a picker that cannot open is told, and its failure written" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(pr_drive(fl_state()))
+        pr_ok(try open_picker(core))
+        assert ck_live(core).message == .Some("Sélecteur Drive indisponible")
+        core.release()
+    }
+}
+
+test "no choice and a refused folder are told and change nothing" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(pr_drive(fl_state()))
+        let flows = app.Flows.new(core, "/p13")
+        assert on_picker_result(core, .None).is_none()
+        assert ck_live(core).message == .Some("Aucun dossier choisi")
+        pr_status(404, "{}")
+        if on_picker_result(core, .Some("Z")) is .Some(job) { fl_job(core, flows, job) }
+        let message = ck_live(core).message ?? ""
+        assert message.starts_with("Dossier refusé : ")
+        assert pr_log().contains("DRIVE erreur : $message")
+        assert core.repo.get().chosen_folder_id.is_none() && core.repo.get().known_folders.is_empty()
+        flows.release()
+        core.release()
+    }
+}
+
+test "an action on the folders waits for the consent, then tells a 401 or the reason" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let core = ck_core(pr_drive(fl_state()))
+        let flows = app.Flows.new(core, "/p14")
+        FlScript.say("authorize", "consent")
+        fl_job(core, flows, .Folders { action: .UseDefault })
+        assert net.HttpFake.seen().is_empty()
+        assert on_google_result(core, true) == .Some(.Folders { action: .UseDefault })
+        pr_status(401, "{}")
+        pr_status(401, "{}")
+        fl_job(core, flows, .Folders { action: .UseDefault })
+        assert ck_live(core).message == .Some("Accès Google à renouveler")
+        pr_status(500, "{}")
+        pr_status(500, "{}")
+        fl_job(core, flows, .Folders { action: .UseDefault })
+        assert (ck_live(core).message ?? "").starts_with("Dossier Drive inaccessible : ")
+        flows.release()
+        core.release()
+    }
+}
+
+test "the default folder is resolved as when none is chosen" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(fl_state())
+        local.chosen_folder_id = .Some("B")
+        local.known_folders = [pr_known("B", "Boulot")]
+        let core = ck_core(local)
+        let flows = app.Flows.new(core, "/p15")
+        fl_reply("{\"files\":[{\"id\":\"D1\",\"name\":\"Dictée\"}]}")
+        fl_job(core, flows, .Folders { action: .UseDefault })
+        assert core.repo.get().chosen_folder_id == .Some("D1")
+        assert net.HttpFake.seen().len() == 1
+        flows.release()
+        core.release()
+    }
+}
+
+test "each known folder is asked while the page is open, none before" {
+    provide { FlBase, state.Journal.Live("/journal"), Cloud.Scripted, app.Google.Memory } {
+        let local = pr_drive(fl_state())
+        local.known_folders = [pr_known("A", "Archives"), pr_known("B", "Boulot")]
+        let core = ck_core(local)
+        check_folders(core)
+        assert net.HttpFake.seen().is_empty()
+        let _ = ask_screen(core, .Settings { ask: .OpenDriveFolders })
+        assert core.live.with({ mut v => v.settings.folder_access.is_none() })
+        fl_reply("{\"id\":\"A\",\"name\":\"Archives\",\"mimeType\":\"application/vnd.google-apps.folder\",\"trashed\":false,\"capabilities\":{\"canAddChildren\":true}}")
+        pr_status(404, "{}")
+        check_folders(core)
+        let access = core.live.with({ mut v => v.settings.folder_access.clone() })
+        assert access is .Some(a) && a.lookup("A") == .Some(true) && a.lookup("B") == .Some(false)
+        assert fl_count("authorize") == 0
+        core.release()
+    }
+}

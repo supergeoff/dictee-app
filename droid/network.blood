@@ -1,0 +1,55 @@
+/// What Android decides for a connection: its proxies and its addresses.
+namespace droid
+
+/// `kind` is the name of a `Proxy.Type`, as DIRECT or HTTP. The first one has neither host nor port.
+@derive(Eq, Show)
+pub struct ProxyChoice { pub kind: str, pub host: str = "", pub port: i32 = 0 }
+
+/// The proxies for `url`, in the order of `ProxySelector.getDefault()`: Android keeps there the proxy of the
+/// Wi-Fi, its exclusions or its PAC script. A script may take long: never on the main thread.
+pub fn proxies_for(url: str) -> Vec<ProxyChoice> needs { Java } fails { Thrown } {
+    let selector = Java.static_call("java/net/ProxySelector.getDefault()Ljava/net/ProxySelector;", [])?.as_obj()
+    if selector.is_null() { return [] }
+    let uri = Java.make("java/net/URI(Ljava/lang/String;)", [.Text { s: url.clone() }])?
+    let list = obj(selector, "java/net/ProxySelector.select(Ljava/net/URI;)Ljava/util/List;", [.Obj { o: uri }])?
+    let out: Vec<ProxyChoice> = []
+    if list.is_null() { return out }
+    for i in 0..int(list, "java/util/List.size()I", [])? {
+        let proxy = obj(list, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: i }])?
+        let kind = Java.text(obj(obj(proxy, "java/net/Proxy.type()Ljava/net/Proxy$$Type;", [])?, "java/lang/Enum.name()Ljava/lang/String;", [])?)
+        let at = obj(proxy, "java/net/Proxy.address()Ljava/net/SocketAddress;", [])?
+        if at.is_null() {
+            out.push(ProxyChoice { kind })
+            continue
+        }
+        // As `RouteSelector.getHostString`: an address already found is the only one to try.
+        let found = obj(at, "java/net/InetSocketAddress.getAddress()Ljava/net/InetAddress;", [])?
+        let host = if found.is_null() {
+            text(at, "java/net/InetSocketAddress.getHostName()Ljava/lang/String;", [])?
+        } else {
+            text(found, "java/net/InetAddress.getHostAddress()Ljava/lang/String;", [])?
+        }
+        out.push(ProxyChoice { kind, host: host ?? "", port: int(at, "java/net/InetSocketAddress.getPort()I", [])? })
+    }
+    out
+}
+
+/// `InetAddress.getAllByName`: the DNS of Android, private or of a VPN, its cache and its order. May take long.
+pub fn addresses_of(host: str) -> Vec<str> needs { Java } fails { Thrown } {
+    let found = Java.static_call("java/net/InetAddress.getAllByName(Ljava/lang/String;)[Ljava/net/InetAddress;", [.Text { s: host.clone() }])?.as_obj()
+    let list = Java.static_call("java/util/Arrays.asList([Ljava/lang/Object;)Ljava/util/List;", [.Obj { o: found }])?.as_obj()
+    let out: Vec<str> = []
+    for i in 0..int(list, "java/util/List.size()I", [])? {
+        let one = obj(list, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: i }])?
+        let ip = text(one, "java/net/InetAddress.getHostAddress()Ljava/lang/String;", [])? ?? ""
+        // An address of the local link: its interface by number.
+        if ip.contains("%") { ip = "${ip.split("%")[0]}%${int(one, "java/net/Inet6Address.getScopeId()I", [])?}" }
+        out.push(ip)
+    }
+    out
+}
+
+/// `UserHandle.myUserId`: Android gives 100 000 numbers to each user of the phone.
+pub fn user_id() -> i32 needs { Java } {
+    try { Java.static_call("android/os/Process.myUid()I", [])?.as_int() / 100_000 } catch { e => died(e) }
+}

@@ -1,0 +1,179 @@
+/// What TalkBack gets of the pages: the nodes that the view of `ui.android` projects itself.
+namespace robo
+
+const INFO: str = "android/view/accessibility/AccessibilityNodeInfo"
+const READER: str = "org/bloodlang/ui/BloodAccessibility"
+const VIEW: str = "android/view/View"
+const PROVIDER: str = "android/view/accessibility/AccessibilityNodeProvider"
+priv const LISTENER: str = "org/robolectric/shadows/ShadowAccessibilityManager"
+
+struct Info {
+    id: i32
+    label: str
+    /// The class, where the label is ("texte", "description"), the role, the state, then what it is and takes.
+    told: str
+    x: i32
+    y: i32
+}
+
+fn feed(mut s: screens.Screen, kind: u32, a: i32, b: i32, t_ns: u64) needs { ui.WindowHost } {
+    let _ = s.event(0u64, ui.engine.HostEvent { kind, mods: 0u32, a, b, t_ns }, [])
+}
+
+/// Gives the projection of the page to the reader of the view, then asks it for each node.
+fn spoken_nodes(s: screens.Screen, view: droid.Obj, _at: droid.Obj) -> Vec<robo.Info> needs { droid.Java } fails { droid.Thrown } {
+    let bytes: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let len = s.reader(mut bytes)
+    bytes.truncate(len)
+    let reader = droid.Java.field(view, "org/bloodlang/ui/BloodView.reader:L$READER;")?.as_obj()
+    droid.unit(reader, "$READER.update([BF)V", [.Bytes { b: bytes }, .Float { v: 1.0 }])?
+    let nodes = droid.obj(view, "$VIEW.getAccessibilityNodeProvider()L$PROVIDER;", [])?
+    let out: Vec<robo.Info> = []
+    for id in 1i32..400i32 {
+        let info = droid.obj(nodes, "$PROVIDER.createAccessibilityNodeInfo(I)L$INFO;", [.Int { v: id }])?
+        if !info.is_null() { out.push(node(id, info)?) }
+    }
+    out
+}
+
+priv fn read(info: droid.Obj, member: str) -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    let said = droid.obj(info, "$INFO.$member()Ljava/lang/CharSequence;", [])?
+    if said.is_null() { .None } else { droid.text(said, "java/lang/Object.toString()Ljava/lang/String;", [])? }
+}
+
+fn has(info: droid.Obj, member: str) -> bool needs { droid.Java } fails { droid.Thrown } { droid.bool(info, "$INFO.$member()Z", [])? }
+
+fn node(id: i32, info: droid.Obj) -> robo.Info needs { droid.Java } fails { droid.Thrown } {
+    let class = read(info, "getClassName")? ?? ""
+    let text = read(info, "getText")?
+    let description = read(info, "getContentDescription")?
+    let bounds = droid.Java.make("android/graphics/Rect()", [])?
+    droid.unit(info, "$INFO.getBoundsInScreen(Landroid/graphics/Rect;)V", [.Obj { o: bounds }])?
+    let told = ""
+    for part in class.split(".") { told = part.clone() }
+    if text is .Some(_) { told.push(" texte") }
+    if description is .Some(_) { told.push(" description") }
+    let extras = droid.obj(info, "$INFO.getExtras()Landroid/os/Bundle;", [])?
+    let role = droid.obj(extras, "android/os/Bundle.getCharSequence(Ljava/lang/String;)Ljava/lang/CharSequence;",
+        [.Text { s: "AccessibilityNodeInfo.roleDescription" }])?
+    if !role.is_null() { told.push(" rôle=${droid.text(role, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? ""}") }
+    if read(info, "getStateDescription")? is .Some(w) { told.push(" état=$w") }
+    if !has(info, "isEnabled")? { told.push(" inactif") }
+    if has(info, "isClickable")? { told.push(" touche") }
+    if has(info, "isCheckable")? { told.push(if has(info, "isChecked")? { " coche=oui" } else { " coche=non" }) }
+    if has(info, "isSelected")? { told.push(" choisi") }
+    let line = droid.obj(info, "$INFO.getCollectionInfo()L$INFO$$CollectionInfo;", [])?
+    if !line.is_null() { told.push(" choix=${droid.int(line, "$INFO$$CollectionInfo.getColumnCount()I", [])?}") }
+    let item = droid.obj(info, "$INFO.getCollectionItemInfo()L$INFO$$CollectionItemInfo;", [])?
+    if !item.is_null() { told.push(" place=${droid.int(item, "$INFO$$CollectionItemInfo.getColumnIndex()I", [])?}") }
+    told.push(" :")
+    let actions = droid.obj(info, "$INFO.getActionList()Ljava/util/List;", [])?
+    let taken: Vec<i32> = []
+    for i in 0..droid.int(actions, "java/util/List.size()I", [])? {
+        let action = droid.obj(actions, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: i }])?
+        taken.push(droid.int(action, "$INFO$$AccessibilityAction.getId()I", [])?)
+    }
+    // `accessibilityActionSetProgress` last. Each node also takes the focus of the reader, 64 or 128.
+    for (action, name) in [(1i32, "focus"), (16i32, "clic"), (32i32, "long"), (4096i32, "avance"), (8192i32, "recule"), (0x0102003di32, "position"), (1048576i32, "ferme")] {
+        if taken.contains(action) { told.push(" $name") }
+    }
+    robo.Info { id, label: text ?? (description ?? ""), told, x: droid.int(bounds, "android/graphics/Rect.centerX()I", [])?,
+        y: droid.int(bounds, "android/graphics/Rect.centerY()I", [])? }
+}
+
+fn how(all: Vec<robo.Info>, label: str) -> str {
+    for n in all { if n.label == label { return n.told.clone() } }
+    ""
+}
+
+/// Presses the node of this name, then draws until the page is still.
+fn press(mut s: screens.Screen, all: Vec<robo.Info>, label: str, t_ns: u64) needs { ui.WindowHost } {
+    for n in all {
+        if n.label != label { continue }
+        feed(mut s, ui.engine.EV_DOWN, n.x * 16, n.y * 16, t_ns)
+        feed(mut s, ui.engine.EV_UP, n.x * 16, n.y * 16, t_ns + 1u64)
+        break
+    }
+    for i in 1u64..5u64 { feed(mut s, ui.engine.EV_TICK, 0, 0, t_ns + i * 1_000_000_000u64) }
+}
+
+/// The page of `s` as it is now.
+fn still(mut s: screens.Screen, m: screens.Model, t_ns: u64) needs { ui.WindowHost } {
+    s.show(m.clone())
+    for i in 0u64..4u64 { feed(mut s, ui.engine.EV_TICK, 0, 0, t_ns + i * 1_000_000_000u64) }
+}
+
+fn page(m: screens.Model) -> screens.Screen needs { ui.WindowHost } {
+    let s = screens.Screen.new()
+    feed(mut s, ui.engine.EV_RESIZE, 400 * 16, 1600 * 16, 0)
+    s.show(m.clone())
+    feed(mut s, ui.engine.EV_TICK, 0, 0, 1_000_000_000)
+    feed(mut s, ui.android.EV_ACCESS, 1, 0, 2_000_000_000)
+    feed(mut s, ui.engine.EV_TICK, 0, 0, 3_000_000_000)
+    s
+}
+
+fn shadow_manager() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let manager = droid.system_service("accessibility")?
+    droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/view/accessibility/AccessibilityManager;)Lorg/robolectric/shadows/ShadowAccessibilityManager;",
+        [.Obj { o: manager }])?.as_obj()
+}
+
+/// The view of a started activity with its screen reader on, twice: the editor and the reader are the same view.
+fn heard_view() -> (droid.Obj, droid.Obj) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let (_, activity) = component("Activity", "MainActivity", "setup")?
+    let content = droid.obj(activity, "android/app/Activity.findViewById(I)L$VIEW;", [.Int { v: 0x01020002 }])?
+    let frame = droid.obj(content, "android/view/ViewGroup.getChildAt(I)L$VIEW;", [.Int { v: 0 }])?
+    let view = droid.obj(frame, "android/view/ViewGroup.getChildAt(I)L$VIEW;", [.Int { v: 0 }])?
+    droid.unit(shadow_manager()?, "org/robolectric/shadows/ShadowAccessibilityManager.setEnabled(Z)V", [.Bool { v: true }])?
+    until("lecteur d'écran") { => try {
+        !droid.obj(view, "$VIEW.getAccessibilityNodeProvider()L$PROVIDER;", [])?.is_null()
+    } catch { e => droid.died(e) } }
+    (view, view)
+}
+
+/// Puts a service in the settings, as TalkBack is; without one, `uiautomator` alone listens.
+fn serve() needs { droid.Java } fails { droid.Thrown } {
+    let service = droid.Java.make("android/accessibilityservice/AccessibilityServiceInfo()", [])?
+    let list = droid.Java.static_call("java/util/Collections.singletonList(Ljava/lang/Object;)Ljava/util/List;", [.Obj { o: service }])?.as_obj()
+    droid.unit(shadow_manager()?, "$LISTENER.setEnabledAccessibilityServiceList(Ljava/util/List;)V", [.Obj { o: list }])?
+}
+
+/// Buttons, fields, tabs, radios, switches and lines say their name, role, state and actions; a key stays masked.
+@export("Java_top_supergeoff_dictee_RoboTalkBack_readsTheMainElementsAndNeverAKey")
+pub fn talkback(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, ui.WindowHost } { try {
+            let at = heard_view()?
+            let s = page(screens.Model { dark: false, recovering: true })
+            let first = spoken_nodes(s, at.0, at.1)?
+            press(mut s, first, "Réglages", 10_000_000_000)
+            let settings = spoken_nodes(s, at.0, at.1)?
+            press(mut s, settings, "Transcription", 20_000_000_000)
+            s.shown.settings.transcription.secret = "Xk7Qz9Wv"
+            s.surface.inner.window.invalidate()
+            still(mut s, screens.Model { dark: false, recovering: true }, 30_000_000_000)
+            let form = spoken_nodes(s, at.0, at.1)?
+            let pages: Vec<Vec<robo.Info>> = [move first, move settings, move form]
+            for (page_of, label, told) in [
+                (0u64, "Rechercher le boîtier", "Button texte touche : focus clic"),
+                (0u64, "Réglages", "Button description touche : focus clic"),
+                (1u64, "Système", "RadioButton texte état=Sélectionné"),
+                (1u64, "Clair", "RadioButton texte état=Non sélectionné touche coche=non"),
+                (2u64, "Créer le VTT et le MD après récupération", "Switch texte état=Désactivé"),
+                (2u64, "auto", "EditText texte touche : focus clic"),
+                (2u64, "Ajouter", "inactif"),
+            ] {
+                let heard = how(pages[page_of], label)
+                if !heard.contains(told) { droid.log_error("$label : $heard") }
+                assert heard.contains(told)
+            }
+            for all in pages {
+                for n in all { assert !n.label.contains("Xk7") && !n.told.contains("Xk7") }
+            }
+            assert how(pages[2u64], "••••••••").starts_with("EditText")
+            passed("RoboTalkBack.readsTheMainElementsAndNeverAKey")?
+        } catch { e => droid.died(e) } }
+    } }
+}

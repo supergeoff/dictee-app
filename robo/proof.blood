@@ -1,0 +1,135 @@
+/// Proofs that need Android: one model for every component, the message of the engine, the icons of the bars.
+namespace robo
+
+priv const JOB: str = "org/robolectric/shadows/ShadowJobService"
+
+fn engine_now() -> u64 needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_field("top/supergeoff/dictee/App.engine:J")?.as_long().to_u64()
+}
+
+priv fn run_job_of(local_id: str) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let (_, service) = component("Service", "ResumeJob", "create")?
+    let params = droid.Java.static_call("org/robolectric/shadow/api/Shadow.newInstanceOf(Ljava/lang/Class;)Ljava/lang/Object;",
+        [.Obj { o: droid.Java.class("android/app/job/JobParameters")? }])?.as_obj()
+    let extras = droid.Java.make("android/os/PersistableBundle()", [])?
+    droid.unit(extras, "android/os/BaseBundle.putString(Ljava/lang/String;Ljava/lang/String;)V",
+        [.Text { s: "localId" }, .Text { s: local_id.clone() }])?
+    let set = "org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V"
+    let _ = droid.Java.static_call(set, [.Obj { o: params }, .Text { s: "extras" }, .Obj { o: extras }])?
+    assert droid.bool(service, "android/app/job/JobService.onStartJob(Landroid/app/job/JobParameters;)Z", [.Obj { o: params }])?
+    let seen = droid.Java.keep(droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/job/JobService;)L$JOB;",
+        [.Obj { o: service }])?.as_obj())
+    until("fin du travail") { => try { droid.bool(seen, "$JOB.getIsJobFinished()Z", [])? } catch { e => droid.died(e) } }
+}
+
+/// The activity, the service and the job are all served by the one engine of the process.
+@export("Java_top_supergeoff_dictee_RoboProof_oneModel")
+pub fn proof_one_model(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            assert engine_now()? == engine && app.number_of(engine, activity) == 1
+            until("chargement") { => app.shown(engine).initialized }
+            let (_, service) = component("Service", "WorkService", "create")?
+            let _ = droid.int(service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I",
+                [.Obj { o: droid.NULL }, .Int { v: 0 }, .Int { v: 1 }])?
+            let shadow = droid.Java.keep(droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Service;)Lorg/robolectric/shadows/ShadowService;",
+                [.Obj { o: service }])?.as_obj())
+            until("arrêt") { => try { droid.bool(shadow, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])? } catch { e => droid.died(e) } }
+            run_job_of("parti")?
+            assert engine_now()? == engine
+            passed("RoboProof.oneModel")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A message is a long toast, shown once and then consumed; the icons of the bars follow the theme of the app
+///.
+@export("Java_top_supergeoff_dictee_RoboProof_messageAndBars")
+pub fn proof_message_and_bars(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            until("chargement") { => app.shown(engine).initialized }
+            app.post(engine, .Permissions { activity: 1, request: app.REQUEST_BLUETOOTH, granted: false })
+            until("toast") { => try {
+                droid.Java.static_call("org/robolectric/shadows/ShadowToast.shownToastCount()I", [])?.as_int() > 0
+            } catch { e => droid.died(e) } }
+            let toast = droid.Java.static_call("org/robolectric/shadows/ShadowToast.getLatestToast()Landroid/widget/Toast;", [])?.as_obj()
+            // LENGTH_LONG.
+            assert droid.int(toast, "android/widget/Toast.getDuration()I", [])? == 1
+            until("consommé") { => app.shown(engine).message.is_none() }
+            app.post(engine, .Act { msg: .SetTheme { theme: .Dark } })
+            until("sombre") { => app.shown(engine).dark }
+            assert droid.Java.static_call("org/robolectric/shadows/ShadowToast.shownToastCount()I", [])?.as_int() == 1
+            let window = droid.Java.keep(droid.obj(activity, "android/app/Activity.getWindow()Landroid/view/Window;", [])?)
+            let controller = droid.Java.keep(droid.obj(window, "android/view/Window.getInsetsController()Landroid/view/WindowInsetsController;", [])?)
+            // Light icons on the dark theme, dark ones on the light theme.
+            until("icônes claires") { => try {
+                droid.int(controller, "android/view/WindowInsetsController.getSystemBarsAppearance()I", [])? & 24 == 0
+            } catch { e => droid.died(e) } }
+            app.post(engine, .Act { msg: .SetTheme { theme: .Light } })
+            until("icônes sombres") { => try {
+                droid.int(controller, "android/view/WindowInsetsController.getSystemBarsAppearance()I", [])? & 24 == 24
+            } catch { e => droid.died(e) } }
+            passed("RoboProof.messageAndBars")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The window as `enableEdgeToEdge` of androidx.activity 1.10.1 leaves it: only the three buttons get the veil of Android,
+/// in both themes.
+@export("Java_top_supergeoff_dictee_RoboProof_edgeToEdge")
+pub fn proof_edge_to_edge(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (_, activity) = component("Activity", "MainActivity", "setup")?
+            let window = droid.Java.keep(droid.obj(activity, "android/app/Activity.getWindow()Landroid/view/Window;", [])?)
+            until("chargement") { => app.shown(engine).initialized }
+            app.post(engine, .Act { msg: .SetTheme { theme: .Dark } })
+            let controller = droid.Java.keep(droid.obj(window, "android/view/Window.getInsetsController()Landroid/view/WindowInsetsController;", [])?)
+            until("icônes claires") { => try {
+                droid.int(controller, "android/view/WindowInsetsController.getSystemBarsAppearance()I", [])? & 24 == 0
+            } catch { e => droid.died(e) } }
+            edged(window, false)?
+            passed("RoboProof.edgeToEdge")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A refused foreground is not caught: the exported function ends the process on it.
+@export("Java_top_supergeoff_dictee_RoboProof_foregroundRefused")
+pub fn proof_foreground_refused(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let (_, service) = component("Service", "WorkService", "create")?
+            let shadow = droid.Java.keep(droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Service;)Lorg/robolectric/shadows/ShadowService;",
+                [.Obj { o: service }])?.as_obj())
+            let refusal = droid.Java.make("android/app/ForegroundServiceStartNotAllowedException(Ljava/lang/String;)", [.Text { s: "refus" }])?
+            droid.unit(shadow, "org/robolectric/shadows/ShadowService.setThrowInStartForeground(Ljava/lang/Exception;)V",
+                [.Obj { o: refusal }])?
+            let started = try app.service_start(engine, service, 1)
+            assert started is .Err(droid.Thrown { class: "android.app.ForegroundServiceStartNotAllowedException", .. })
+            passed("RoboProof.foregroundRefused")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The window runs under the bars, which Android leaves clear.
+fn edged(window: droid.Obj, stable: bool) needs { droid.Java } fails { droid.Thrown } {
+    assert droid.bool(window, "android/view/Window.isNavigationBarContrastEnforced()Z", [])?
+    assert !droid.bool(window, "android/view/Window.isStatusBarContrastEnforced()Z", [])?
+    assert droid.int(window, "android/view/Window.getStatusBarColor()I", [])? == 0
+    assert droid.int(window, "android/view/Window.getNavigationBarColor()I", [])? == 0
+    let params = droid.obj(window, "android/view/Window.getAttributes()Landroid/view/WindowManager$$LayoutParams;", [])?
+    assert droid.Java.field(params, "android/view/WindowManager$$LayoutParams.layoutInDisplayCutoutMode:I")?.as_int() == 3
+    let fits = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.getField(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+        [.Obj { o: window }, .Text { s: "mDecorFitsSystemWindows" }])?.as_obj()
+    assert !droid.bool(fits, "java/lang/Boolean.booleanValue()Z", [])?
+    let decor = droid.obj(window, "android/view/Window.getDecorView()Landroid/view/View;", [])?
+    assert (droid.int(decor, "android/view/View.getSystemUiVisibility()I", [])? & 256 == 256) == stable
+}

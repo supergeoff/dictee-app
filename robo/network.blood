@@ -1,0 +1,92 @@
+/// The proxies of Android as the client of the application gets them, from the `ProxySelector` of the JVM, which reads
+/// the same properties as the one of Android.
+namespace robo
+
+priv const PROXY_PROPERTIES: [str; 4] = ["https.proxyHost", "https.proxyPort", "https.nonProxyHosts", "http.nonProxyHosts"]
+
+@export("Java_top_supergeoff_dictee_RoboNetwork_proxyOfThePhoneIsRead")
+pub fn proxy_of_the_phone(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { app.Paths } { try {
+            let url = "https://drive.example/"
+            // The machine of the tests may have a proxy of its own.
+            for name in PROXY_PROPERTIES { forget(name)? }
+            let none = try net.Paths.proxies(url)
+            assert none is .Ok(list) && list == [net.Proxy.Direct]
+            // As `Proxy.setHttpProxyConfiguration` notes the proxy of a Wi-Fi.
+            tell("https.proxyHost", "proxy.example")?
+            tell("https.proxyPort", "3128")?
+            tell("https.nonProxyHosts", "*.local|exclu.example")?
+            tell("http.nonProxyHosts", "*.local|exclu.example")?
+            let through = try net.Paths.proxies(url)
+            assert through is .Ok(list) && list == [net.Proxy.Http { host: "proxy.example", port: 3128 }]
+            for name in ["https://exclu.example/", "https://a.local:8443/"] {
+                let straight = try net.Paths.proxies(name)
+                assert straight is .Ok(list) && list == [net.Proxy.Direct]
+            }
+            // An address that Java refuses is an error, never a silent direct way.
+            assert (try net.Paths.proxies("https://a b/")) is .Err(_)
+            for name in PROXY_PROPERTIES {
+                forget(name)?
+            }
+            assert droid.user_id() == 0
+            passed("RoboNetwork.proxyOfThePhoneIsRead")?
+        } catch { e => droid.died(e) } } }
+    } }
+}
+
+@export("Java_top_supergeoff_dictee_RoboNetwork_namesAreFoundByJava")
+pub fn names_by_java(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { app.Paths } { try {
+            assert (try net.Paths.addresses("192.0.2.7")) == .Ok(["192.0.2.7"])
+            assert (try net.Paths.addresses("localhost")) is .Ok(list) && list.contains("127.0.0.1")
+            // An interface of the local link is given by its number.
+            assert (try net.Paths.addresses("fe80::1%1")) is .Ok(list) && list.len() == 1 && list[0].ends_with("%1")
+            // The person reads the name, not the words of Java.
+            let absent = try net.Paths.addresses("absent.invalid")
+            assert absent is .Err(.NotSent { detail }) && detail.contains("absent.invalid") && !detail.contains("UnknownHostException")
+            passed("RoboNetwork.namesAreFoundByJava")?
+        } catch { e => droid.died(e) } } }
+    } }
+}
+
+/// The whole application, from the button of the settings to the socket: `app.run` gives its client the proxy of the
+/// phone, which reads the name of the server and nothing more.
+@export("Java_top_supergeoff_dictee_RoboNetwork_applicationAsksTheProxy")
+pub fn application_asks_the_proxy(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Host } { try {
+            for name in PROXY_PROPERTIES { forget(name)? }
+            until("chargement") { => app.shown(engine).initialized }
+            let listener = droid.Java.make("java/net/ServerSocket(I)", [.Int { v: 0 }])?
+            tell("https.proxyHost", "127.0.0.1")?
+            tell("https.proxyPort", "${droid.int(listener, "java/net/ServerSocket.getLocalPort()I", [])?}")?
+            droid.unit(listener, "java/net/ServerSocket.setSoTimeout(I)V", [.Int { v: 20_000 }])?
+            app.post(engine, .Act { msg: .Settings { ask: .TestSynthesis {
+                request: 7, base_url: "https://llm.invalid/v1", model_name: "m", prompt: "Résume.", secret: screens.Secret { text: "clef-secrete" },
+            } } })
+            let client = droid.obj(listener, "java/net/ServerSocket.accept()Ljava/net/Socket;", [])?
+            let input = droid.obj(client, "java/net/Socket.getInputStream()Ljava/io/InputStream;", [])?
+            let head = ""
+            while !head.ends_with("\r\n\r\n") {
+                let c = droid.int(input, "java/io/InputStream.read()I", [])?
+                assert c > 0 && c < 128
+                head.push([c.to_u8()].to_vec().into_str_lossy())
+            }
+            assert head.starts_with("CONNECT llm.invalid:443 HTTP/1.1\r\nHost: llm.invalid:443\r\n")
+            assert !head.contains("secrete") && !head.contains("Authorization") && !head.contains("/v1")
+            let output = droid.obj(client, "java/net/Socket.getOutputStream()Ljava/io/OutputStream;", [])?
+            droid.unit(output, "java/io/OutputStream.write([B)V", [.Bytes { b: std.bytes.of_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n") }])?
+            // Then the server itself, whose name does not exist.
+            until("fin du test") { => app.shown(engine).settings.synthesis_done is .Some(d) && d.request == 7 }
+            droid.unit(client, "java/net/Socket.close()V", [])?
+            droid.unit(listener, "java/net/ServerSocket.close()V", [])?
+            for name in PROXY_PROPERTIES { forget(name)? }
+            passed("RoboNetwork.applicationAsksTheProxy")?
+        } catch { e => droid.died(e) } }
+    } }
+}

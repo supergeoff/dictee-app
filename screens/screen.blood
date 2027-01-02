@@ -1,0 +1,495 @@
+/// What lives on the thread of the View: the last model, the pages, the surface and the screen reader. The
+/// contract is that of `BloodView`.
+namespace screens
+
+priv const CAPACITY: u64 = 4096u64
+
+/// What a frame is drawn from.
+struct Shown {
+    model: screens.Model
+    loaded: bool = false
+    around: screens.Around
+    pub nav: screens.Stack
+    pub gesture: screens.Gesture = screens.Gesture {}
+    pub fields: screens.Fields = screens.Fields {}
+    /// The label of the field that has the focus.
+    priv focused: str = ""
+    /// The control the keyboard is on, and none once a finger took over.
+    ring: ui.Id = ui.Id.none()
+    pub list: screens.ListModel = screens.ListModel {}
+    pub record: screens.RecordModel = screens.RecordModel {}
+    pub settings: screens.SettingsModel = screens.SettingsModel {}
+    pub now_ns: u64 = 0u64
+    /// What the taps of the last event asked for.
+    sent: Vec<screens.Msg> = []
+}
+
+/// Handles what stays on the screens; the rest goes to `sent`.
+priv fn update(mut s: screens.Shown, move msg: screens.Act) {
+    match msg {
+        .Open { from, page, name } => {
+            let _ = s.nav.push(from, page, name)
+            screens.settings_sync(mut s)
+            screens.record_sync(mut s)
+            // The prompt takes the focus as its page opens: only its native editor knows where a finger touches it.
+            if page == .Prompt { s.settings.focus = .Some(PROMPT_FIELD.clone()) }
+        }
+        .Back => {
+            back(mut s)
+            screens.record_sync(mut s)
+        }
+        .Typed { name, value } => {
+            s.fields.write(name, value)
+            screens.settings_typed(mut s, name, value)
+        }
+        .Submit { name } => {
+            let i = s.fields.index(name)
+            if i < s.fields.list.len() {
+                if s.fields.list[i].submit is .Some(next) { update(mut s, next.clone()) }
+            }
+        }
+        .Drag { touch, event } => {
+            if s.gesture.drag(move touch, event, s.now_ns) is .Some(next) { update(mut s, next) }
+        }
+        .Held { tap: touch, .. } => update(mut s, touch.tap.clone()),
+        .List { msg } => screens.list_update(mut s, move msg),
+        .Record { msg } => screens.record_update(mut s, move msg),
+        .Settings { msg } => screens.settings_update(mut s, move msg),
+        .Nothing => {}
+        .Ask { msg } => s.sent.push(msg),
+    }
+}
+
+/// The back of the system or of a bar: the top layer of the page first, then the page.
+priv fn back(mut s: screens.Shown) {
+    if own_back(mut s) { return }
+    let visit = s.nav.top().visit
+    if s.nav.pop(visit) {
+        screens.settings_left(mut s, visit)
+    }
+}
+
+/// Whether a dialog, menu, sheet or selection took the back.
+priv fn own_back(mut s: screens.Shown) -> bool {
+    screens.list_back(mut s) || screens.record_back(mut s) || screens.settings_back(mut s)
+}
+
+priv fn takes_back(s: screens.Shown) -> bool {
+    s.nav.depth() > 1u64 || screens.list_takes_back(s) || screens.record_takes_back(s) || screens.settings_takes_back(s)
+}
+
+impl ui.App<screens.Act> for screens.Shown {
+    fn draw(s: screens.Shown, mut v: ui.View<screens.Act>) {
+        if s.loaded { screens.draw(s, mut v) }
+    }
+
+    fn on(mut s: screens.Shown, msg: screens.Act, mut _cmds: ui.Cmds<screens.Act>) {
+        update(mut s, msg.clone())
+    }
+}
+
+pub struct Screen {
+    surface: ui.android.Surface<screens.Act>
+    shown: screens.Shown
+    /// Where the finger went down, which the scroll events that follow do not say.
+    priv width: f32 = 0.0
+    priv height: f32 = 0.0
+    pressed_x: f32 = 0.0
+    pressed_y: f32 = 0.0
+    /// Whether the animations of Android are off.
+    pub still: bool = false
+    /// The key that the native editor holds (`secret.blood`).
+    secret: Option<screens.HeldKey> = .None
+    /// The key that the last frame took from it.
+    leaving: Option<screens.HeldKey> = .None
+    /// The last frame closed the editor: another one must open it again.
+    priv reopen: bool = false
+    /// The control and the height of the window the last time the focus was brought into view.
+    priv revealed_id: u64 = 0u64
+    priv revealed_room: f32 = 0.0
+    // The field of several lines that has the focus, and whether its editor is still to be written a second time.
+    priv taken: u64 = 0u64
+    priv retake: bool = false
+    /// The phone must vibrate for a long press.
+    pub long_pressed: bool = false
+    priv reader: Vec<u8> = []
+    priv reading: bool = false
+    priv fonts_bound: bool = false
+    priv edges: Option<ui.android.Edges> = .None
+    /// The messages asked for and not taken yet.
+    pub asked: Vec<screens.Msg> = []
+}
+
+pub fn Screen.new() -> screens.Screen {
+    screens.Screen {
+        surface: ui.android.Surface.new<screens.Act>(CAPACITY, .Light)
+        shown: screens.Shown { model: screens.Model { dark: false }, around: screens.Around { insets: ui.Insets {}, curve: [] }, nav: screens.Stack.new() }
+    }
+}
+
+pub fn Screen.show(mut s: screens.Screen, move model: screens.Model) {
+    // The host of Android has no theme of its own to tell.
+    s.surface.inner.shell.core.theme = if model.dark { .Dark } else { .Light }
+    if s.shown.model.settings.journal != model.settings.journal { s.shown.settings.layout = .None }
+    s.shown.model = move model
+    s.shown.loaded = true
+    screens.list_shown(mut s.shown)
+    screens.settings_sync(mut s.shown)
+    screens.record_sync(mut s.shown)
+    s.surface.inner.window.invalidate()
+}
+
+/// Where the TextView of the synthesis lies over the last frame.
+pub fn Screen.document(s: screens.Screen) -> Option<screens.DocumentFrame> {
+    screens.record_document(s.shown, s.surface.inner.window)
+}
+
+/// The TextView measured its text: the page keeps that height for it.
+pub fn Screen.document_measured(mut s: screens.Screen, height: f32) {
+    if s.shown.record.document_height == height { return }
+    s.shown.record.document_height = height
+    s.surface.inner.window.invalidate()
+}
+
+/// The display cutout is counted apart from the bars and the keyboard.
+priv fn padding(edges: ui.android.Edges) -> ui.android.Insets {
+    let none = ui.android.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    ui.android.Edges { cutout: none, ..edges }.combined()
+}
+
+/// Turned half a turn, the cutout changes side and the bars may not.
+priv fn keep_cutout(mut s: screens.Screen, c: ui.android.Insets) {
+    let cutout = ui.Insets { left: c.left, top: c.top, right: c.right, bottom: c.bottom }
+    if s.shown.around.cutout == cutout { return }
+    s.shown.around.cutout = cutout
+    s.surface.inner.window.invalidate()
+}
+
+priv fn keep_insets(mut s: screens.Screen, insets: ui.android.Insets) {
+    if !s.surface.set_insets(insets) { return }
+    s.shown.around.insets = ui.Insets { left: insets.left, top: insets.top, right: insets.right, bottom: insets.bottom }
+    s.surface.inner.window.invalidate()
+}
+
+priv fn collect(mut s: screens.Screen) {
+    let sent = move s.shown.sent
+    s.shown.sent = []
+    for msg in move sent { s.asked.push(move msg) }
+}
+
+/// An edit of the native field, or its Done key.
+priv fn edit(mut s: screens.Screen, ev: ui.engine.HostEvent, text: [u8]) {
+    let id = s.surface.inner.window.focused()
+    let name = screens.label_of(s.surface.inner.window, id)
+    let i = s.shown.fields.index(name)
+    if i == s.shown.fields.list.len() { return }
+    if ev.kind == ui.android.EV_SUBMIT {
+        if text.len() >= 16u64 && std.bytes.load_u64_le(text, 0u64) == id.bits
+            && std.bytes.load_u64_le(text, 8u64) == s.shown.fields.list[i].editor.revision {
+            update(mut s.shown, .Submit { name })
+            collect(mut s)
+            s.surface.inner.window.invalidate()
+        }
+        return
+    }
+    if !(s.shown.fields.list[i].editor.receive_checked(id, ev, text) is .Applied) { return }
+    update(mut s.shown, .Typed { name: name.clone(), value: s.shown.fields.value(name) })
+    s.surface.inner.window.invalidate()
+}
+
+/// The page for the screen reader, with its long presses as actions of their own.
+priv fn projected(s: screens.Screen) -> Vec<u8> {
+    let actions: Vec<ui.android.ReaderAction> = []
+    for (id, what) in screens.long_presses(s.surface.inner.window) {
+        actions.push(ui.android.ReaderAction { id, label: what.clone(), kind: .LongClick })
+    }
+    s.surface.project_reader(actions.view_of())
+}
+
+/// Holds a finger on the node `id` as long as a long press takes.
+priv fn hold(mut s: screens.Screen, id: ui.Id, t_ns: u64) {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    for n in nodes {
+        if n.id != id.bits { continue }
+        let a = ((n.x + n.w / 2.0) * 16.0).to_i32()
+        let b = ((n.y + n.h / 2.0) * 16.0).to_i32()
+        route(mut s, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a, b, t_ns })
+        if s.shown.gesture.tick(t_ns + screens.LONG_PRESS_NS) is .Some(long) {
+            update(mut s.shown, long)
+            collect(mut s)
+        }
+        // The screen reader makes nothing vibrate.
+        s.shown.gesture.felt = false
+        route(mut s, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a, b, t_ns })
+        s.surface.inner.window.invalidate()
+        return
+    }
+}
+
+/// The controls on screen that take a long press, with its name.
+fn long_presses(w: ui.Scene<screens.Act>) -> Vec<(ui.Id, str)> {
+    let out: Vec<(ui.Id, str)> = []
+    let .Some(block) = w.routing.displayed.block else { return out }
+    let shown = w.bindings[block]
+    for a in shown.actions {
+        if shown.msgs[a.msg.to_u64()] is .Held { what, .. } { out.push((ui.Id { bits: a.key }, what.clone())) }
+    }
+    out
+}
+
+/// The playback bar under a screen reader: a position, or a step of a twentieth as on Android.
+priv fn reader_seek(mut s: screens.Screen, ev: ui.engine.HostEvent, text: [u8]) -> bool {
+    if screens.label_of(s.surface.inner.window, ui.engine.a11y_event_id(ev)) != screens.SEEK_BAR { return false }
+    let .Some(view) = screens.record_shown_view(s.shown) else { return false }
+    let .Some(player) = view.player else { return false }
+    let at: f32 = if player.duration_ms > 0 { player.position_ms.to_f64().to_f32() / player.duration_ms.to_f64().to_f32() }
+        else { 0.0 }
+    let ratio = if ev.mods == ui.android.SET_PROGRESS { screens.progress_value(text) }
+        else if ev.mods == ui.android.SCROLL_FORWARD { Option<f32>.Some(at + 0.05) }
+        else if ev.mods == ui.android.SCROLL_BACKWARD { Option<f32>.Some(at - 0.05) }
+        else { Option<f32>.None }
+    let .Some(ratio) = ratio else { return false }
+    update(mut s.shown, .Record { msg: .SeekTo { ratio } })
+    collect(mut s)
+    s.surface.inner.window.invalidate()
+    true
+}
+
+/// What a screen reader asks beyond a press: to scroll, or to write in a field.
+priv fn reader_action(mut s: screens.Screen, ev: ui.engine.HostEvent, text: [u8]) {
+    if ev.mods == ui.android.LONG_CLICK {
+        hold(mut s, ui.engine.a11y_event_id(ev), ev.t_ns)
+        return
+    }
+    if reader_seek(mut s, ev, text) { return }
+    if ev.mods != ui.android.SET_TEXT {
+        let _ = s.surface.scroll_page(ev)
+        return
+    }
+    let id = ui.engine.a11y_event_id(ev)
+    let name = screens.label_of(s.surface.inner.window, id)
+    if s.shown.fields.index(name) == s.shown.fields.list.len() { return }
+    let value = try { std.text.from_utf8_slice(text)? } catch { std.Malformed => return }
+    update(mut s.shown, .Typed { name, value })
+    s.surface.inner.window.invalidate()
+}
+
+/// Steps again for what a page only knows once it is laid out.
+priv fn laid_again(mut s: screens.Screen, handle: u64) needs { ui.WindowHost } {
+    if screens.list_laid(mut s.shown, mut s.surface.inner.window, s.width, s.height) {
+        s.surface.inner.window.invalidate()
+        s.surface.step(s.shown, handle)
+    }
+    if screens.journal_laid(mut s.shown, mut s.surface.inner.window, s.width, s.height) {
+        s.surface.inner.window.invalidate()
+        s.surface.step(s.shown, handle)
+    }
+}
+
+/// Scrolls the page until the focused control stands in what the keyboard leaves of it, when the focus or that
+/// room changes: `ui` does not on Android.
+priv fn reveal_focus(mut s: screens.Screen, handle: u64) needs { ui.WindowHost } {
+    let w = s.surface.inner.window
+    let id = w.focused()
+    let room = s.height - s.shown.around.insets.bottom
+    if s.revealed_id == id.bits && s.revealed_room == room { return }
+    s.revealed_id = id.bits
+    s.revealed_room = room
+    let decl = w.slab.v.decl
+    let n = std.num.min<u64>(decl.len(), w.slab.shown.live_row_len())
+    for i in 0..n {
+        if id.is_none() || decl.id[i] != id { continue }
+        let at = w.slab.shown.presented[i]
+        let up = decl.parent[i]
+        while up != ui.NO_NODE {
+            let j = up.to_u64()
+            up = decl.parent[j]
+            if !(decl.kind[j] is .Scroll) { continue }
+            let scroll = decl.id[j]
+            let .Some(range) = w.scroll_range_of(scroll) else { continue }
+            let view = w.slab.shown.presented[j]
+            let below = at.y + at.h - view.y - view.h
+            let dy = if at.y < view.y || at.h > view.h { at.y - view.y } else { std.num.max<f32>(below, 0.0) }
+            if dy != 0.0 && s.surface.inner.window.eph.scroll_by(scroll, dy, range.most, w.now_ns) {
+                s.surface.inner.window.invalidate()
+                s.surface.step(s.shown, handle)
+            }
+            return
+        }
+    }
+}
+
+/// Android moves the caret of an editor that takes the focus to its end, whatever it was given: a field of several
+/// lines is written to it once more, which keeps the caret, and the head of its text in sight.
+priv fn retake_caret(mut s: screens.Screen, name: str, id: ui.Id, editable: bool, handle: u64) needs { ui.WindowHost } {
+    let i = s.shown.fields.index(name)
+    let taken = if editable && s.shown.fields.list[i].editor.keyboard is .Message { id.bits } else { 0u64 }
+    if s.retake && taken == s.taken {
+        let at = s.shown.fields.list[i].editor.selection
+        let value = s.shown.fields.list[i].editor.value.clone()
+        s.shown.fields.list[i].editor.set(value, at.anchor, at.caret)
+        s.surface.inner.window.invalidate()
+        s.surface.step(s.shown, handle)
+    }
+    s.retake = taken != 0u64 && taken != s.taken
+    s.taken = taken
+}
+
+/// Steps and shows the scene, with the native editor over the focused field. Returns its size for the request.
+priv fn render(mut s: screens.Screen, handle: u64) -> u32 needs { ui.WindowHost } {
+    s.surface.step(s.shown, handle)
+    laid_again(mut s, handle)
+    screens.settings_focus(mut s, handle)
+    reveal_focus(mut s, handle)
+    let ring = if s.surface.inner.window.focus_visible() { s.surface.inner.window.focused() } else { ui.Id.none() }
+    if s.shown.ring != ring {
+        s.shown.ring = ring
+        s.surface.inner.window.invalidate()
+        s.surface.step(s.shown, handle)
+    }
+    let id = s.surface.inner.window.focused()
+    let name = screens.label_of(s.surface.inner.window, id)
+    if s.shown.focused != name {
+        s.shown.focused = name.clone()
+        s.surface.inner.window.invalidate()
+        s.surface.step(s.shown, handle)
+    }
+    let editable = s.shown.fields.index(name) < s.shown.fields.list.len() && s.surface.overlay(id)
+    retake_caret(mut s, name, id, editable, handle)
+    let editing = editable && screens.secret_kept(mut s, id, name)
+    if !editable { let _ = screens.secret_kept(mut s, ui.Id.none(), name) }
+    if s.reading { s.reader = projected(s) }
+    s.surface.show(handle)
+    if editing { 1u32 } else { 0u32 }
+}
+
+/// The node of the field `id`, or none.
+fn field_node(w: ui.Scene<screens.Act>, id: ui.Id) -> Option<u64> {
+    if id.is_none() { return .None }
+    for f in w.slab.v.fields { if f.id == id { return .Some(f.node.to_u64()) } }
+    .None
+}
+
+/// The body of `blood_android_editor`: the focused field, for the native view to paint.
+pub fn Screen.editor(mut s: screens.Screen, mut out: [u8]) -> u64 {
+    // A frame that closes the editor gives it nothing, whatever has the focus.
+    if s.reopen { return 0u64 }
+    let id = s.surface.inner.window.focused()
+    let name = screens.label_of(s.surface.inner.window, id)
+    let i = s.shown.fields.index(name)
+    if i == s.shown.fields.list.len() { return 0u64 }
+    let e = screens.native_editor(s.shown.fields.list[i].editor, screens.kit(s.shown))
+    // The page draws a placeholder of several lines itself.
+    if e.value == "" && e.keyboard != .Message && field_node(s.surface.inner.window, id) is .Some(n) && s.surface.inner.window.slab.laid.target[n].h > 48.0 { e.placeholder = "" }
+    e.write(s.surface, id, mut out)
+}
+
+priv fn route(mut s: screens.Screen, ev: ui.engine.HostEvent) {
+    ui.android.route(mut s.surface.inner.window, mut s.shown, ev)
+    collect(mut s)
+}
+
+/// A scroll event of a touch: pulling down a list at its top asks to refresh. Returns whether the disc keeps it.
+priv fn pulled(mut s: screens.Screen, ev: ui.engine.HostEvent) -> bool {
+    // `ui.ScrollPhase` of the finger: began 2, ended 5. The fling has its own bits.
+    let phase = (ev.mods >> 16u32) & 7u32
+    // A finger taken away (6) lets go as well.
+    let ended = phase == 5u32 || phase == 6u32
+    if s.shown.nav.depth() != 1u64 {
+        // The list left with its disc: nothing to ask, nor to bring back.
+        if ended { s.shown.list.pull = screens.Pull {} }
+        return false
+    }
+    // Under a sheet that opened meanwhile, the finger still lets the disc go.
+    if s.shown.model.search is .Some(_) && !ended { return false }
+    let down = ev.b.to_f32() / 16.0
+    let at_top = screens.list_at_top(s.shown, s.surface.inner.window, s.pressed_x, s.pressed_y)
+    let held = s.shown.list.pull.holds(down)
+    if s.shown.list.pull.step(down, phase == 2u32, ended, at_top, s.shown.model.refreshing) { s.asked.push(.Refresh) }
+    if ended || s.shown.list.pull.total > 0.0 || held { s.surface.inner.window.invalidate() }
+    held
+}
+
+/// The body of `blood_android_event`: returns the requests of the reply.
+pub fn Screen.event(mut s: screens.Screen, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u32
+    needs { ui.WindowHost } {
+    // The fonts are bound before anything is measured.
+    if !s.fonts_bound && s.shown.loaded {
+        s.fonts_bound = true
+        for f in screens.bound_fonts() { let _ = ui.android.font(handle, f.face, f.path, f.weight, false) }
+    }
+    s.shown.now_ns = ev.t_ns
+    // `BloodView` drops what a frame says to the editor when its surface goes meanwhile: the key may still be there.
+    if (ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_FOCUS) && s.leaving is .Some(held) { s.secret = .Some(held) }
+    let editor_bytes: u32 = 0u32
+    if ev.kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(text) is .Some(edges) {
+            s.edges = .Some(edges)
+            s.shown.around.bars = padding(ui.android.Edges { ime: ui.android.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }, ..edges }).bottom
+            keep_insets(mut s, padding(edges))
+            keep_cutout(mut s, edges.cutout)
+        }
+    } else if ev.kind == ui.android.EV_IME {
+        // The keyboard is moving: `a` is its height above the navigation bar, in sixteenths of a dp.
+        if s.edges is .Some(edges) {
+            let ime = ui.android.Insets { bottom: edges.navigation.bottom + ev.a.to_f32() / 16.0, ..edges.ime }
+            keep_insets(mut s, padding(ui.android.Edges { ime, ..edges }))
+        }
+    } else if ev.kind == ui.android.EV_TEXT_SCALE {
+        s.shown.around.curve.clear()
+        s.shown.around.curve.push_bytes(text)
+        s.surface.inner.window.invalidate()
+    } else if ev.kind == ui.android.EV_ACCESS {
+        s.reading = s.surface.reader_enabled(ev) && ev.b == 0
+        // `ui` stops the tree of the reader when nobody reads it, but the pages find their own nodes in it.
+        let _ = s.surface.inner.window.a11y.swap_defer_sync(false)
+        s.reader.clear()
+        if s.reading && ev.mods != 0u32 { s.reader = projected(s) }
+    } else if ev.kind == ui.android.EV_ACCESS_ACTION {
+        reader_action(mut s, ev, text)
+    } else if ev.kind == ui.android.EV_EDIT || ev.kind == ui.android.EV_SUBMIT {
+        edit(mut s, ev, text)
+    } else if ev.kind == ui.engine.EV_TICK {
+        // The tick also goes to the scene, which ends a long press or a fling.
+        if s.shown.gesture.tick(ev.t_ns) is .Some(long) {
+            update(mut s.shown, long)
+            collect(mut s)
+            s.surface.inner.window.invalidate()
+        }
+        if std.mem.replace(mut s.shown.gesture.felt, false) { s.long_pressed = true }
+        if screens.list_tick(mut s.shown) {
+            collect(mut s)
+            s.surface.inner.window.invalidate()
+        }
+        if s.shown.model.animates() || s.shown.gesture.animating(ev.t_ns) { s.surface.inner.window.invalidate() }
+        route(mut s, ev)
+        editor_bytes = render(mut s, handle)
+    } else {
+        if ev.kind == ui.engine.EV_RESIZE {
+            s.width = ev.a.to_f32() / 16.0
+            s.height = ev.b.to_f32() / 16.0
+            // The windows over the page take their sizes from it: they are built again.
+            s.surface.inner.window.invalidate()
+        }
+        if ev.kind == ui.engine.EV_DOWN {
+            s.pressed_x = ev.a.to_f32() / 16.0
+            s.pressed_y = ev.b.to_f32() / 16.0
+        }
+        if !(ev.kind == ui.engine.EV_SCROLL && pulled(mut s, ev)) { route(mut s, ev) }
+        if ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_SCROLL { s.shown.gesture.lifted(ev.t_ns) }
+    }
+    let flags = s.surface.requests(editor_bytes, false)
+    let moving = s.shown.model.animates() || s.shown.gesture.animating(ev.t_ns) || screens.list_animating(s.shown) || s.reopen || s.retake
+    let wanted = if moving { ui.ios.REQ_WANTS_FRAME } else { 0u32 }
+    flags | wanted | (if takes_back(s.shown) { ui.android.REQ_BACK } else { 0u32 })
+}
+
+/// The body of `blood_android_reader`: the size of the projection, copied when it fits.
+pub fn Screen.reader(s: screens.Screen, mut out: [u8]) -> u64 {
+    let len = s.reader.len()
+    if len <= out.len() {
+        for i in 0..len { out[i] = s.reader[i] }
+    }
+    len
+}

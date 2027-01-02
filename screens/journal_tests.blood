@@ -1,0 +1,170 @@
+/// The journal page.
+namespace screens
+
+fn day(year: i32, month: i32, day: i32) -> model.Date { model.Date { year, month, day } }
+
+fn journal_line(date: model.Date, time: str, source: model.Source, message: str) -> model.JournalLine {
+    model.JournalLine { date, time: time.clone(), source, message: message.clone() }
+}
+
+test "the day titles of the reference recording" {
+    let today = day(2026, 12, 30)
+    let dates = [today, day(2026, 12, 29), day(2026, 12, 28), day(2026, 12, 1), day(2025, 12, 30), day(2026, 2, 1),
+        day(2026, 8, 15), day(2026, 5, 1)]
+    let titles: [str; 8] = ["AUJOURD'HUI · 30 DÉCEMBRE", "HIER · 29 DÉCEMBRE", "LUNDI 28 DÉCEMBRE", "MARDI 1 DÉCEMBRE",
+        "MARDI 30 DÉCEMBRE", "DIMANCHE 1 FÉVRIER", "SAMEDI 15 AOÛT", "VENDREDI 1 MAI"]
+    for i in 0..dates.len() { assert journal_day_title(dates[i], today) == titles[i] }
+}
+
+test "days go from the latest, their lines in order" {
+    let lines: Vec<model.JournalLine> = [journal_line(day(2026, 10, 29), "23:00:00", .App, "a"), journal_line(day(2026, 10, 30), "09:00:00", .App, "b"),
+        journal_line(day(2026, 10, 30), "10:00:00", .Ble, "c")]
+    let days = journal_days(lines.view_of())
+    assert days.len() == 2 && days[0u64].date == day(2026, 10, 30)
+    assert lines[days[0u64].lines[0u64]].message == "b" && lines[days[0u64].lines[1u64]].message == "c"
+}
+
+fn journal_of(lines: Vec<model.JournalLine>) -> screens.Model {
+    screens.Model { dark: false, settings: screens.SettingsData { journal: .Some(lines.clone()), today: day(2026, 10, 30) } }
+}
+
+fn two_lines() -> screens.Model {
+    journal_of([journal_line(day(2026, 10, 30), "09:00:00", .App, "démarrage"), journal_line(day(2026, 10, 30), "09:00:01", .Drive, "erreur : refus")])
+}
+
+test "the journal shows its bar, filters and lines, and keeps what the filter accepts" {
+    provide { ui.WindowHost } {
+        let s = on_page(two_lines(), ["Journal"])
+        assert last_ask(s) is .Some(.OpenJournal)
+        assert missing(s, ["Journal", "Copier", "Exporter", "Vider le journal", "Tout", "Erreurs", "Bluetooth", "Drive",
+            "Transcription", "AUJOURD'HUI · 30 OCTOBRE", "09:00:00", "APP", "DRIVE", "démarrage", "erreur : refus"]) == ""
+        click(mut s, "Erreurs", 8_000_000_000u64)
+        assert says(s, "erreur : refus") && !says(s, "démarrage")
+        click(mut s, "Bluetooth", 9_000_000_000u64)
+        assert says(s, "Aucune ligne.")
+    }
+}
+
+test "an unread journal says so only when the read failed" {
+    provide { ui.WindowHost } {
+        assert says(on_page(journal_of([]), ["Journal"]), "Aucune ligne.")
+        let failed = screens.Model { dark: false, settings: screens.SettingsData { journal_unreadable: true } }
+        assert says(on_page(failed, ["Journal"]), "Lecture du journal impossible.")
+        let filtered = on_page(two_lines(), ["Journal"])
+        click(mut filtered, "Bluetooth", 8_000_000_000u64)
+        assert says(filtered, "Aucune ligne.") && !says(filtered, "démarrage")
+        let waiting = on_page(screens.Model { dark: false }, ["Journal"])
+        assert !says(waiting, "Aucune ligne.") && !says(waiting, "Lecture du journal impossible.")
+        let kept = two_lines()
+        kept.settings.journal_unreadable = true
+        assert says(on_page(kept, ["Journal"]), "démarrage")
+    }
+}
+
+test "copy takes the lines shown, export all, and clearing is confirmed" {
+    provide { ui.WindowHost } {
+        let s = on_page(two_lines(), ["Journal"])
+        click(mut s, "Erreurs", 8_000_000_000u64)
+        click(mut s, "Copier", 9_000_000_000u64)
+        let copied = last_ask(s)
+        assert copied is .Some(.CopyJournal { .. })
+        if copied is .Some(.CopyJournal { text }) { assert text == "== 2026-10-30 ==\n09:00:01 DRIVE erreur : refus\n" }
+        click(mut s, "Exporter", 10_000_000_000u64)
+        assert last_ask(s) is .Some(.ExportJournal)
+        click(mut s, "Vider le journal", 11_000_000_000u64)
+        assert says(s, "Vider le journal ?")
+        // The back closes the dialog before the page.
+        back_key(mut s, 11_500_000_000u64)
+        assert !s.shown.settings.confirm_clear && s.shown.nav.depth() == 3
+        click(mut s, "Vider le journal", 11_700_000_000u64)
+        click(mut s, "Vider", 12_000_000_000u64)
+        assert last_ask(s) is .Some(.ClearJournal) && !says(s, "Vider le journal ?")
+        click(mut s, "Retour", 13_000_000_000u64)
+        assert last_ask(s) is .Some(.LeaveJournal) && s.shown.settings.filter == .All
+        let empty = on_page(journal_of([]), ["Journal"])
+        click(mut empty, "Copier", 9_000_000_000u64)
+        assert asks(empty).len() == 1
+    }
+}
+
+test "the journal is cleared by a red button" {
+    provide { ui.WindowHost } {
+        let s = on_page(two_lines(), ["Journal"])
+        click(mut s, "Vider le journal", 8_000_000_000u64)
+        assert missing(s, ["Vider le journal ?", "Vider", "Annuler"]) == ""
+        let _ = frame(mut s, 9_000_000_000u64)
+        let danger = screens.color(screens.theme(false).destructive_surface)
+        assert painted(s, nodes_of(s, "Vider")[0u64], danger) && !painted(s, nodes_of(s, "Annuler")[0u64], danger)
+    }
+}
+
+fn long_journal(count: u64) -> screens.Model {
+    let lines: Vec<model.JournalLine> = []
+    for i in 0..count {
+        let message = if i % 3u64 == 0u64 { "essai $i : une réponse assez longue pour passer à la ligne plusieurs fois dans la colonne" }
+            else { "essai $i" }
+        lines.push(journal_line(day(2026, 10, if i < count / 2u64 { 29 } else { 30 }), "09:00:00", .App, message))
+    }
+    journal_of(lines)
+}
+
+/// Height of the node named `wanted`, and the travel of the journal.
+fn measure(s: screens.Screen, wanted: str) -> (f32, f32) {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    let bytes = s.surface.inner.window.a11y.curr.name_bytes()
+    let tall: f32 = 0.0
+    for n in nodes {
+        let at = n.label_at.to_u64()
+        if bytes[at..at + n.label_len.to_u64()] == std.bytes.of_str(wanted).view_of() { tall = n.h }
+    }
+    let most: f32 = if s.surface.inner.window.scroll_range(200.0, 480.0) is .Some(r) { r.most } else { 0.0 }
+    (tall, most)
+}
+
+fn repaint(mut s: screens.Screen, t: u64) needs { ui.WindowHost } {
+    s.surface.inner.window.invalidate()
+    let _ = frame(mut s, t)
+}
+
+test "a long journal declares only the lines near the window, at their exact heights" {
+    provide { ui.WindowHost } {
+        let s = on_page(long_journal(600u64), ["Journal"])
+        s.shown.settings.layout = .None
+        repaint(mut s, 8_000_000_000u64)
+        let (long, most) = measure(s, "essai 300 : une réponse assez longue pour passer à la ligne plusieurs fois dans la colonne")
+        let (short, _) = measure(s, "essai 301")
+        let full = s.surface.inner.window.slab.v.decl.len()
+        assert long > 1.9 * short && short > 0.0
+        repaint(mut s, 8_100_000_000u64)
+        assert s.surface.inner.window.slab.v.decl.len() < full / 3u64
+        assert std.f32.abs(measure(s, "essai 300").1 - most) < 0.5
+        put_down(mut s, 200 * 16, 480 * 16, 8_200_000_000u64)
+        for i in 0..40u64 {
+            let _ = send(mut s, ui.engine.EV_SCROLL, 0, -900 * 16, 8_300_000_000u64 + i, (if i == 0u64 { 2u32 } else { 3u32 }) << 16u32)
+            let _ = frame(mut s, 9_000_000_000u64 + i)
+            assert std.f32.abs(measure(s, "").1 - most) < 0.5
+        }
+        assert s.shown.settings.journal_top > 10_000.0
+        repaint(mut s, 10_000_000_000u64)
+        s.shown.settings.layout = .None
+        repaint(mut s, 10_100_000_000u64)
+        assert std.f32.abs(measure(s, "").1 - most) < 0.5
+        // A new journal is measured again.
+        show(mut s, long_journal(30u64), 11_000_000_000u64)
+        repaint(mut s, 11_100_000_000u64)
+        assert says(s, "essai 29")
+    }
+}
+
+/// Whether a surface as high as a button and of this colour lies under the middle of `n`.
+priv fn painted(s: screens.Screen, n: ui.engine.A11yNode, wanted: ui.Color) -> bool {
+    let probe = ui.engine.quad(ui.Rect.zero(), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, wanted, wanted, 0.0, 0.0, 0.0, 1.0)
+    let (x, y) = (n.x + n.w / 2.0, n.y + n.h / 2.0)
+    for q in s.surface.inner.shell.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if r[0u64] > x || r[1u64] > y || r[0u64] + r[2u64] < x || r[1u64] + r[3u64] < y || r[3u64] > 60.0 { continue }
+        if alike(q.fill, probe.fill) { return true }
+    }
+    false
+}

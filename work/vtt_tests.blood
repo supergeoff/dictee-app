@@ -1,0 +1,71 @@
+namespace work
+
+priv fn parse(text: str) -> Vec<model.VttCue> fails { model.Failed } {
+    let bytes = std.bytes.of_str(text)
+    parse_vtt(bytes)?
+}
+
+priv fn refusal(text: str) -> str {
+    let cues = parse(text) catch { model.Failed { message, .. } => return message.clone() }
+    "accepted ${cues.len()}"
+}
+
+priv fn cue_of(start_ms: i64, end_ms: i64, text: str, move speaker: Option<str>) -> model.VttCue {
+    model.VttCue { start_ms, end_ms, text: text.clone(), speaker }
+}
+
+test "a file without any cue gives an empty list" {
+    assert parse("WEBVTT")?.is_empty()
+    assert parse("WEBVTT\n\n")?.is_empty()
+}
+
+test "cues carry their times and speaker" {
+    let cues = parse("WEBVTT\n\n00:00:01.500 --> 00:00:03.000\n<v A>Bonjour\n\n1\n01:02:03.004 --> 01:02:04.000 align:start\n<v.loud B >Salut\nla suite\n")?
+    assert cues == [cue_of(1500, 3000, "Bonjour", .Some("A")), cue_of(3723004, 3724000, "Salut\nla suite", .Some("B"))]
+    assert parse("WEBVTT\n\n00:00.000 --> 00:01.000\n<v  >x\n")?[0].speaker == .None
+}
+
+test "a BOM, CRLF and CR are accepted" {
+    assert parse("\u{FEFF}WEBVTT\r\n\r\n01:01.000 --> 01:02.000\r\nTexte\r\n")? == [cue_of(61000, 62000, "Texte", .None)]
+    assert parse("WEBVTT\r\r01:01.000 --> 01:02.000\rTexte\r")? == [cue_of(61000, 62000, "Texte", .None)]
+}
+
+test "tags go away and entities are decoded in order" {
+    let cues = parse("WEBVTT\n\n00:00.000 --> 00:01.000\n<i>a &amp; b &lt; c</i> &gt; d &amp;lt; &nbsp;&lrm;&quot; <x\n")?
+    assert cues[0].text == "a & b < c > d &lt; \u{A0}\u{200E}&quot; <x"
+}
+
+test "NOTE, STYLE and REGION blocks are skipped" {
+    let cues = parse("WEBVTT\n\nNOTE un commentaire\n--> piege\n\nSTYLE\n::cue {}\n\nREGION\n\n00:00.000 --> 00:01.000\nX\n")?
+    assert cues.len() == 1
+    assert refusal("WEBVTT\n\nSTYLE \nx\n") == "Segment sans horodatage."
+}
+
+test "the header must be WEBVTT alone or followed by a blank" {
+    for bad in ["", "pas du vtt", "WEBVTTX\n"] { assert refusal(bad) == "En-tête WEBVTT absent." }
+    assert parse("WEBVTT titre\n")?.is_empty()
+    assert parse("WEBVTT\ttitre\n")?.is_empty()
+}
+
+test "bytes that are not UTF-8 are refused" {
+    let bytes: Vec<u8> = [0x57, 0xC3, 0x28]
+    let got = try parse_vtt(bytes)
+    assert got is .Err(model.Failed { why: .Vtt, message: "Le VTT n'est pas de l'UTF-8 valide.", .. })
+}
+
+test "bad timing lines are refused" {
+    assert refusal("WEBVTT\n\n00:00.000 --> demain\ntexte\n") == "Horodatage invalide."
+    assert refusal("WEBVTT\n\n00:60.000 --> 00:61.000\n") == "Horodatage invalide."
+    assert refusal("WEBVTT\n\n00:00.000 --> 00:01.000x\n") == "Horodatage invalide."
+    assert refusal("WEBVTT\n\n00:02.000 --> 00:01.000\ntexte\n") == "Horodatage de fin avant le début."
+    assert refusal("WEBVTT\n\na\nb\n00:00.000 --> 00:01.000\n") == "Segment sans horodatage."
+    assert vtt_start_ms("100:59:59.999 --> 100:59:59.999")? == .Some(363599999)
+    assert vtt_start_ms("00:00:00,000 --> 00:00:01,000")? == .None
+    assert vtt_start_ms("0:00.000 --> 00:01.000")? == .None
+}
+
+test "a timing takes ASCII digits only" {
+    assert vtt_start_ms("\u{661}\u{666}:05.202 --> 00:09.000")? == .None
+    assert vtt_start_ms("\u{FF11}0:00.000 --> 00:01.000")? == .None
+    assert vtt_start_ms("00:00.000 --> 00:01.000 \u{B}")? == .None
+}

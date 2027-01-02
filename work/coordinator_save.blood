@@ -1,0 +1,168 @@
+/// Validates the received bytes, then writes them into the phone folder.
+namespace work
+
+priv const UNREADABLE_PHONE: str = "Le VTT ou le dossier est inaccessible. Vérifie le dossier avant de relancer."
+priv const REFUSED_PROMOTION: str = "Promotion de la synthèse refusée."
+
+priv fn phone_failure(message: str) -> model.Failed { model.Failed { why: .Phone, message: message.clone() } }
+
+priv fn in_folder(folder: str, name: str) -> bool needs { model.Folder } fails { model.Failed } {
+    model.Folder.list(folder)?.any({ f => f.file_name == name })
+}
+
+priv fn voices(vtt: [u8]) -> str fails { model.Failed } {
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for cue in parse_vtt(vtt)? {
+        if cue.speaker is .Some(s) && seen.insert(s.clone()) { names.push(s.clone()) }
+    }
+    if names.is_empty() { "Non disponible" } else { std.text.join(names, ", ") }
+}
+
+priv fn resolved_context(context: model.SynthesisContext, hash: str, speakers: str) -> model.SynthesisContext {
+    let next = context.clone()
+    next.vtt_sha256 = .Some(hash.clone())
+    next.system_prompt = .Some(render_prompt(context.prompt_template, PromptVariables {
+        r#type: context.metadata.r#type.clone(),
+        date: context.metadata.date.clone(),
+        duree: context.metadata.duree.clone(),
+        intervenants: speakers.clone(),
+    }))
+    next
+}
+
+/// The phase is read again just before the write: a persisted cancellation prevents the promotion.
+/// Without known bytes, the result is read again from the server (kept 24 hours).
+priv fn save_vtt(c: Coordinator, local_id: str, known: Option<Vec<u8>>) -> RunOutcome needs { QueueEnv } fails { model.Failed } {
+    let task = required_task(c, local_id)?
+    let bytes: Vec<u8> = []
+    if known is .Some(given) {
+        bytes = given.clone()
+    } else {
+        // A loop, not a call through `apply_server`: a completed task without output is asked again without end.
+        loop {
+            if task.server_id.is_none() {
+                let _ = update_task(c, local_id, { mut t =>
+                    t.phase = .Failed
+                    t.error = .Some("Le résultat n'est plus disponible. Relance la transcription.")
+                })?
+                return .Failed
+            }
+            let fetched = try Stt.get(task)
+            match fetched {
+                .Ok(server) => {
+                    alive()?
+                    if server.status != .Completed { return apply_server(c, local_id, server)? }
+                    if server.output is .Some(output) {
+                        bytes = output.clone()
+                        break
+                    }
+                    let updated = update_task(c, local_id, { mut t =>
+                        t.phase = .Saving
+                        t.server_id = .Some(server.id.clone())
+                        t.progress = server.progress
+                    })?
+                    if updated.phase != .Saving { return .Resume }
+                    task = updated
+                }
+                .Err(e) => {
+                    if !client_failure(e.why) { fail e }
+                    if e.why != (model.Why.Http { code: 404 }) { return .Resume }
+                    return suspend_stt(c, local_id, "Résultat introuvable sur le serveur. Vérifie le compte ou relance la transcription.")?
+                }
+            }
+        }
+    }
+    let parsed = try parse_vtt(bytes.view_of())
+    if parsed is .Err(e) {
+        if e.why != .Vtt { fail e }
+        let _ = update_task(c, local_id, { mut t =>
+            t.phase = .Failed
+            t.error = .Some("Le serveur a renvoyé un VTT invalide. L'ancien fichier est conservé.")
+        })?
+        return .Failed
+    }
+    let fresh = required_task(c, local_id)?
+    if fresh.phase != .Saving { return .Resume }
+    let written = try write_vtt(c, fresh, bytes, known.is_none())
+    match written {
+        .Ok(promoted) => if !promoted { return .Resume }
+        .Err(e) => {
+            if e.why == .Cancelled { fail e }
+            // Another error of the disk is taken again later.
+            if e.why == .Other { return .Resume }
+            if e.why != .Phone { fail e }
+            let current = update_task(c, local_id, { mut t =>
+                if t.phase == .Saving {
+                    t.suspended = true
+                    t.suspension_reason = .Some(e.message.clone())
+                }
+            })?
+            return if current.phase == .Saving { RunOutcome.Suspended } else { RunOutcome.Resume }
+        }
+    }
+    note(.Stt, fresh, "VTT enregistré")
+    if fresh.replace_vtt {
+        let _ = c.repo.update_durably({ mut s => let _ = s.recording_subjects.shift_remove(fresh.recording_name) })?
+    }
+    let resolved: Option<model.SynthesisContext> = .None
+    if fresh.synthesis is .Some(work) && work.context is .Some(context) {
+        resolved = .Some(resolved_context(context, model.sha256_hex(bytes.view_of()), voices(bytes.view_of())?))
+    }
+    let saved = update_task(c, local_id, { mut t => finish_vtt(mut t, resolved) })?
+    if saved.phase == .Completed { .Finished } else { .Resume }
+}
+
+priv fn finish_vtt(mut t: model.TranscriptionTask, resolved: Option<model.SynthesisContext>) {
+    if t.phase != .Saving { return }
+    t.progress = .Some(1.0)
+    t.error = .None
+    let .Some(work) = t.synthesis else {
+        t.phase = .Completed
+        return
+    }
+    let next = work.clone()
+    if resolved is .Some(context) {
+        t.phase = .Synthesizing
+        next.phase = .Ready
+        next.context = .Some(context.clone())
+    } else {
+        t.phase = .Completed
+        next.phase = .Suspended
+        next.suspension_reason = .Some("Configure la synthèse puis crée explicitement un travail MD.")
+    }
+    t.synthesis = .Some(next)
+}
+
+/// False when the guard refused the promotion without a failure of the folder.
+priv fn write_vtt(c: Coordinator, task: model.TranscriptionTask, bytes: Vec<u8>, resumed: bool) -> bool
+needs { QueueEnv } fails { model.Failed } {
+    // After a restart, an equal VTT may be the one promoted before the failure.
+    let saved = false
+    if resumed && (task.synthesis.is_some() || !task.replace_vtt) { saved = already_saved(task, bytes)? }
+    alive()?
+    if !saved {
+        let handle = model.Folder.prepare(task.folder_uri, task.vtt_name, .Bytes { bytes: bytes.clone() })?
+        errdefer model.Folder.abandon(handle)
+        hold_guard(c)
+        defer free_permit(c.guard)
+        if required_task(c, task.local_id)?.phase != .Saving { fail phone_failure(REFUSED_PROMOTION) }
+        model.Folder.promote(handle, task.replace_vtt)?
+    }
+    files_promoted(task.folder_uri)?
+    true
+}
+
+priv fn already_saved(task: model.TranscriptionTask, bytes: Vec<u8>) -> bool needs { model.Folder } fails { model.Failed } {
+    let compared = try {
+        in_folder(task.folder_uri, task.vtt_name)? && file_sha256(task.folder_uri, task.vtt_name)? == model.sha256_hex(bytes.view_of())
+    }
+    match compared {
+        .Ok(same) => same
+        .Err(e) => {
+            // The folder says its own message; an error while reading gets the message of the queue.
+            if e.why == .Other { fail phone_failure(UNREADABLE_PHONE) }
+            fail e
+        }
+    }
+}

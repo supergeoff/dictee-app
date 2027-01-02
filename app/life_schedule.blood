@@ -1,0 +1,28 @@
+/// The periodic job of the queue on Android.
+namespace app
+
+priv const JOB_CLASS: str = "top/supergeoff/dictee/ResumeJob"
+
+priv fn job_failure(e: droid.Thrown) -> model.Failed { model.Failed { why: .Other, message: e.root_reason() } }
+
+pub layer work.Schedule.Live: work.Schedule needs { droid.Java } {
+    fn enqueue(local_id: str) fails { model.Failed } {
+        let done: Result<(), model.Failed> = droid.scoped() { try {
+            // WorkManager kept a job that Android refuses, and told nobody: the next reconciliation asks again.
+            let _ = droid.job_schedule(JOB_CLASS, job_number(local_id), local_id)?
+            .Ok(())
+        } catch {
+            // Android takes 150 jobs per app, WorkManager kept the others for later: so does the next reconciliation.
+            e => if e.class == "java.lang.IllegalStateException" { .Ok(()) } else { .Err(job_failure(e)) }
+        } }
+        if move done is .Err(e) { fail e }
+    }
+    fn cancel(local_id: str) fails { model.Failed } {
+        let done: Result<(), model.Failed> = droid.scoped() { try {
+            droid.job_cancel(job_number(local_id))?
+            droid.keep_job_attempts(local_id, 0)?
+            .Ok(())
+        } catch { e => .Err(job_failure(e)) } }
+        if move done is .Err(e) { fail e }
+    }
+}

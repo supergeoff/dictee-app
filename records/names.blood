@@ -1,0 +1,86 @@
+/// Names of the recording files, their durations, sizes and titles.
+namespace records
+
+/// 1 is a note, 0 a call, anything else has no type.
+pub fn record_type_from_flag(flag: i32) -> Option<model.RecordType> {
+    match flag {
+        1 => .Some(.Note)
+        0 => .Some(.Call)
+        _ => .None
+    }
+}
+
+/// `Call-20261030160502.mp3`, or `.None` when the name or its date is wrong.
+pub fn parse_file_name(file_name: str) -> Option<model.RecordFile> {
+    let dash: u64 = 4
+    if file_name.len() < dash + 1 { return .None }
+    let r#type: model.RecordType = if file_name.starts_with("Note-") {
+        .Note
+    } else if file_name.starts_with("Call-") {
+        .Call
+    } else {
+        return .None
+    }
+    let rest = file_name[dash + 1..file_name.len()]
+    let kind: model.FileKind = if rest.ends_with(".mp3") {
+        .Mp3
+    } else if rest.ends_with(".vtt") {
+        .Vtt
+    } else if rest.ends_with(".md") {
+        .Md
+    } else {
+        return .None
+    }
+    let name = rest[0..rest.len() - kind.ext().len() - 1]
+    let .Some(_) = model.DateTime.from_stamp(name) else { return .None }
+    .Some(model.RecordFile { r#type, name: name.clone(), kind })
+}
+
+/// The timestamp of a file of version 0.1.5 (`AAAAMMJJHHMMSS.mp3`).
+pub fn legacy_mp3(file_name: str) -> Option<str> {
+    if !file_name.ends_with(".mp3") { return .None }
+    let name = file_name[0..file_name.len() - 4]
+    let .Some(_) = model.DateTime.from_stamp(name) else { return .None }
+    .Some(name.clone())
+}
+
+pub fn record_file_name(r#type: model.RecordType, name: str, kind: model.FileKind) -> str {
+    "${r#type.label()}-$name.${kind.ext()}"
+}
+
+/// Estimated at 4000 bytes per second.
+pub fn duration_seconds(size: i64) -> i64 { size / 4000 }
+
+/// « 45 s » under a minute, else minutes rounded to the nearest.
+pub fn format_duration(seconds: i64) -> str {
+    if seconds < 60 { "$seconds s" } else { "${(seconds + 30) / 60} min" }
+}
+
+/// Ko rounded up under 1 Mo, else Mo with one decimal and a comma.
+@overflow(wrap)
+pub fn format_size(bytes: i64) -> str {
+    if bytes < 1_048_576 {
+        "${(bytes + 1023) / 1024} Ko"
+    } else {
+        let tenths = (bytes * 10 + 524_288) / 1_048_576
+        "${tenths / 10},${tenths % 10} Mo"
+    }
+}
+
+priv fn clock(t: model.DateTime) -> str { "${model.padded(t.hour, 2)}:${model.padded(t.minute, 2)}" }
+
+priv fn read_name(name: str) -> model.DateTime fails { model.Failed } {
+    let .Some(t) = model.DateTime.from_stamp(name) else { fail model.Failed { why: .Other, message: "Nom sans date : $name" } }
+    t
+}
+
+/// Line of the list, for example « Call · 16:05 ». The name must be a date.
+pub fn row_title(r#type: model.RecordType, name: str) -> str fails { model.Failed } {
+    "${r#type.label()} · ${clock(read_name(name)?)}"
+}
+
+/// Title of the sheet, for example « Call · 30 oct. 16:05 ».
+pub fn detail_title(r#type: model.RecordType, name: str) -> str fails { model.Failed } {
+    let t = read_name(name)?
+    "${r#type.label()} · ${t.date.day} ${t.date.short_month_name()} ${clock(t)}"
+}

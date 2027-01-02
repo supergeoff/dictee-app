@@ -1,0 +1,87 @@
+/// The listing of the chosen Drive folder, and the address of the account.
+namespace app
+
+/// Without the access of Google the list stays empty; a failed reading keeps the last one. The account is
+/// read after the lock is given back, so that a slow Drive holds nothing else.
+pub fn read_drive(core: app.Core) needs { app.Cloud, state.Disk, state.Alerts, model.Bell, model.Log }
+fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    let granted = std.sync.Shared.with_mutex(core.drive_lock, { mut _n => try read_drive_locked(core) })?
+    if granted { remember_account(core)? }
+}
+
+/// A request that Google cancels ends the reading without a line in the journal.
+priv fn read_drive_locked(core: app.Core) -> bool needs { app.Cloud, model.Bell, model.Log } fails { model.Failed } {
+    let local = core.repo.get()
+    let .Some(folder_id) = local.chosen_folder_id else {
+        core.live.update({ mut v => v.drive = .None })
+        return false
+    }
+    if !local.drive_enabled {
+        core.live.update({ mut v => v.drive = .None })
+        return false
+    }
+    let granted = try {
+        app.Cloud.authorize()?
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(.Drive, "accord Google : ${e.message}")
+            return false
+        }
+    }
+    if !granted {
+        core.live.update({ mut v => v.drive = .None })
+        model.Log.add(.Drive, "Accord Google à donner, liste du dossier Drive non lue")
+        return false
+    }
+    read_listing(core, folder_id)?
+    true
+}
+
+priv fn read_listing(core: app.Core, folder_id: str) needs { app.Cloud, model.Bell, model.Log } fails { model.Failed } {
+    try {
+        let entries = app.Cloud.list_entries(folder_id)?
+        if core.repo.get().chosen_folder_id is .Some(now) && now == folder_id {
+            let files: Map<str, i64> = Map.new()
+            for entry in entries { files.insert(entry.name.clone(), entry.size) }
+            core.live.update({ mut v => v.drive = .Some(model.DriveListing { files: files.clone(), entries: entries.clone() }) })
+        }
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            model.Log.error(.Drive, "lecture du dossier Drive : ${e.message}")
+        }
+    }
+}
+
+/// Without a kept address, reads it and keeps it, unless Drive was turned off meanwhile.
+pub fn remember_account(core: app.Core)
+needs { app.Cloud, state.Disk, state.Alerts, model.Bell, model.Log } fails { model.Failed } {
+    if core.repo.get().drive_account.is_some() { return }
+    let .Some(email) = read_account(core)? else { return }
+    let _ = core.repo.update({ mut s => if s.drive_enabled { s.drive_account = .Some(email.clone()) } })
+}
+
+/// The address of the account, or nothing; the first failure of the process is journalised.
+pub fn read_account(core: app.Core) -> Option<str> needs { app.Cloud, model.Log } fails { model.Failed } {
+    let reason = "absente de la réponse de Drive"
+    let email: Option<str> = try {
+        app.Cloud.account_email()?
+    } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            reason = e.message.clone()
+            .None
+        }
+    }
+    if email.is_none() {
+        let first = core.live.with({ mut v =>
+            let first = !v.account_failure_noted
+            v.account_failure_noted = true
+            first
+        })
+        if first { model.Log.error(.Drive, "adresse du compte Google : $reason") }
+    }
+    email
+}

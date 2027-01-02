@@ -1,0 +1,186 @@
+namespace box
+
+priv const PART: str = "/d/20260101120000.mp3.part"
+priv const FILE: str = "/d/20260101120000.mp3"
+
+priv fn mp3(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xf3]
+    for i in 2..len { out.push((i % 251).to_u8()) }
+    out
+}
+
+priv fn announce(size: i64, delay_ms: i64 = 0) -> Event {
+    let payload: Vec<u8> = [0]
+    for shift in [24i64, 16, 8, 0] { payload.push((size >> shift).to_u8()) }
+    reply(CMD_FILE, payload, delay_ms)
+}
+
+priv fn whole_file(data: [u8], announced: i64) -> Vec<Event> {
+    let out: Vec<Event> = [announce(announced)]
+    for e in file_audio(data) { out.push(e.clone()) }
+    out.push(reply(CMD_FILE, [2]))
+    out
+}
+
+priv fn files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [e.name.clone() for e in std.sys.Fs.list("/d")?]
+}
+
+priv fn get(size: i64) -> Download needs { Link, model.Log, std.sys.Fs } fails { model.Failed, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/d")?
+    download(NAME, size, "/d", { _, _ => () })?
+}
+
+priv fn lost(reason: str, fatal: bool) -> Download { .Failed { name: NAME.clone(), reason: reason.clone(), fatal, refused: false } }
+
+test "a transfer writes the file, renames it and reports progress" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        let data = mp3(600)
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text(FILE, "old")?
+        std.sys.write_text(PART, "a much older partial file")?
+        LinkFake.on(CMD_FILE, whole_file(data, 600))
+        let seen: Vec<(i64, i64)> = []
+        let result = download(NAME, 999, "/d", { got, total => seen.push((got, total)) })?
+        assert result == .Ok { name: NAME.clone(), path: FILE.clone(), size: 600 }
+        assert std.sys.Fs.read(FILE)? == data
+        assert files()? == ["20260101120000.mp3"]
+        assert model.hex(LinkFake.written()[0][5..19]) == model.hex(std.bytes.of_str(NAME))
+        assert seen == [(244i64, 600i64), (488, 600), (600, 600), (600, 600)]
+        let lines = model.LogFake.lines()
+        assert lines[0].starts_with("BLE TX a00a010b12")
+        assert lines.contains("BLE le boîtier envoie 20260101120000 : 600 octets")
+        assert lines[lines.len() - 2] == "BLE audio reçu sur 0011204a : 600 octets en 3 notifications"
+        assert lines[lines.len() - 1] == "BLE 20260101120000 reçu : 600 octets"
+    }
+}
+
+test "audio before the announcement counts, with the size of the listing" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        let events = file_audio(mp3(10))
+        events.push(announce(10))
+        events.push(reply(CMD_FILE, [2]))
+        LinkFake.on(CMD_FILE, events)
+        std.sys.Fs.make_dir_all("/d")?
+        let seen: Vec<(i64, i64)> = []
+        let _ = download(NAME, 77, "/d", { got, total => seen.push((got, total)) })?
+        assert seen == [(10i64, 77i64), (10, 10)]
+    }
+}
+
+test "live audio and other frames are ignored" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        let events: Vec<Event> = [announce(300), live_audio(Vec.filled<u8>(144, 7)), raw_reply([1])]
+        events.push(reply(CMD_NEW_RECORD, std.bytes.of_str("\020260101130000")))
+        events.push(reply(CMD_NEW_RECORD, [0]))
+        events.push(reply(CMD_INFO, []))
+        events.push(reply(CMD_FILE, [1]))
+        for e in file_audio(mp3(300)) { events.push(e.clone()) }
+        events.push(reply(CMD_FILE, [2]))
+        LinkFake.on(CMD_FILE, events)
+        assert get(300)? == .Ok { name: NAME.clone(), path: FILE.clone(), size: 300 }
+        let lines = model.LogFake.lines()
+        assert lines.contains("BLE RX 01 (trame invalide, ignorée)")
+        assert lines.contains("BLE nouvel enregistrement signalé : 20260101130000")
+        assert lines.contains("BLE nouvel enregistrement signalé : null")
+        assert lines.contains("BLE 0x0b inattendu pendant le transfert, ignoré")
+        assert lines[lines.len() - 2] == "BLE audio en direct ignoré : 144 octets"
+    }
+}
+
+test "no answer fails after 5 s, silence after 20 s, any notification restarts the delay" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        assert get(10)? == lost("pas de réponse à 0x0b", true)
+        assert model.Now.ms() == 5000
+        assert LinkFake.written().len() == 1
+        assert files()?.is_empty()
+        assert model.LogFake.lines().contains("BLE échec de 20260101120000 : pas de réponse à 0x0b")
+    }
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        let events: Vec<Event> = [live_audio([1], 4000), announce(600, 4000), live_audio([1], 19000), live_audio([1], 19000)]
+        LinkFake.on(CMD_FILE, events)
+        assert get(600)? == lost("aucun octet audio pendant 20 s", true)
+        assert model.Now.ms() == 66000
+        assert files()?.is_empty()
+    }
+}
+
+test "a cut is fatal and removes the partial file" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        let events: Vec<Event> = [announce(9000)]
+        for e in file_audio(mp3(1440)) { events.push(e.clone()) }
+        events.push(cut())
+        LinkFake.on(CMD_FILE, events)
+        assert get(9000)? == lost("liaison Bluetooth coupée pendant le transfert", true)
+        assert files()?.is_empty()
+    }
+}
+
+test "a refusal is not fatal and says the status" {
+    let cases: Vec<(Vec<u8>, str)> = [([1], "statut 01"), ([], "sans statut"), ([2], "statut 02"), ([0, 0], "statut 00")]
+    for case in cases {
+        provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+            LinkFake.on(CMD_FILE, [reply(CMD_FILE, case.0)])
+            let want = Download.Failed { name: NAME.clone(), reason: "le boîtier refuse l'envoi (0x0b, ${case.1})", fatal: false, refused: true }
+            assert get(10)? == want
+            assert files()?.is_empty()
+        }
+    }
+}
+
+test "a wrong size or a missing MP3 header is refused" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        LinkFake.on(CMD_FILE, whole_file(mp3(300), 301))
+        LinkFake.on(CMD_FILE, whole_file(Vec.filled<u8>(288, 0), 288))
+        assert get(301)? == lost("taille reçue 300 au lieu de 301", false)
+        assert model.LogFake.lines().contains("BLE échec de 20260101120000 : 300 octets reçus, 301 annoncés")
+        assert get(288)? == lost("en-tête MP3 absent", false)
+        assert model.LogFake.lines().contains("BLE échec de 20260101120000 : en-tête MP3 absent")
+        assert files()?.is_empty()
+    }
+}
+
+test "a failed rename removes the partial file without a journal line" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("$FILE/inside")?
+        LinkFake.on(CMD_FILE, whole_file(mp3(20), 20))
+        assert get(20)? == lost("renommage impossible", false)
+        assert !std.sys.Fs.exists(PART)?
+        let lines = model.LogFake.lines()
+        assert lines[lines.len() - 1].starts_with("BLE audio reçu")
+    }
+}
+
+test "a cancellation leaves the partial file" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        let stop = model.Failed { why: .Cancelled, message: "annulé" }
+        LinkFake.on(CMD_FILE, [announce(10), Event { what: .Fail(stop) }])
+        let cancelled = try {
+            let _ = get(10)?
+            false
+        } catch {
+            model.Failed { why, .. } => why == .Cancelled
+            std.sys.IoError { .. } => false
+        }
+        assert cancelled
+        assert std.sys.Fs.exists(PART)?
+    }
+}
+
+test "a name starting with a slash stays in the directory" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        LinkFake.on(CMD_FILE, whole_file(mp3(20), 20))
+        let result = download("/bcdefghijklmn", 20, "/d/", { _, _ => () })?
+        assert result == .Ok { name: "/bcdefghijklmn", path: "/d/bcdefghijklmn.mp3", size: 20 }
+        assert files()? == ["bcdefghijklmn.mp3"]
+        assert !std.sys.Fs.exists("/bcdefghijklmn.mp3")?
+    }
+}
+
+test "a failed open shows the Android text" {
+    provide { Link.Memory, model.Now.Memory, model.Log.Memory, std.sys.MemFs } {
+        let message = message_of(try download(NAME, 20, "/missing", { _, _ => () }))
+        assert message == "/missing/20260101120000.mp3.part : fichier introuvable"
+    }
+}

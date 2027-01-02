@@ -1,0 +1,19 @@
+/// The start of the model: the first lines of the journal and the loading of the state.
+namespace app
+
+/// The one call that opens the state. A repository whose load failed exists too: see `problem` and `retry`.
+pub fn open_repo() -> state.Repo needs { state.Disk } { state.Repo.open() }
+
+/// Purges the journal, then writes the version and what version 0.1.5 left in `files/audio`.
+pub fn start_journal(files: str, version: str, release: str) needs { state.Journal, model.Log, std.sys.Fs } {
+    state.Journal.purge()
+    model.Log.add(.App, "dictee $version sur Android $release")
+    let count: u64 = 0
+    match try std.sys.Fs.list(std.path.join(files, "audio")) {
+        .Ok(found) => for entry in found {
+            if entry.kind is .File && entry.name.ends_with(".mp3") { count += 1 }
+        }
+        .Err(_) => ()
+    }
+    if count > 0 { model.Log.add(.App, "$count MP3 de la version 0.1.5 restent dans le stockage interne") }
+}

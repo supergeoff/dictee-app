@@ -1,0 +1,169 @@
+/// Freezes the context of every recording before its durable scheduling.
+namespace work
+
+@derive(std.Json, Eq)
+pub enum AutomaticPreparation {
+    Prepared { task: model.TranscriptionTask }
+    Complete
+    MdUnconfigured
+    Excluded { reason: model.TranscriptionExclusion }
+}
+
+priv const UNCONFIGURED_MD: str = "Configure la synthèse puis crée explicitement un travail MD."
+
+/// Only the settings the plan needs are checked.
+pub fn prepare_plan(plan: model.FilePlan, settings: model.TranscriptionSettings) -> model.FilePlan fails { model.Failed } {
+    if plan.make_vtt {
+        if settings.base_url == "/v1" || !state.is_valid_transcription_base_url(settings.base_url) {
+            fail model.Failed { why: .Address, message: state.INVALID_ADDRESS_MESSAGE }
+        }
+        if model.is_blank(settings.credential_ref ?? "") { fail model.Failed { why: .Key, message: KEY_UNREADABLE_MESSAGE } }
+    }
+    plan.clone()
+}
+
+priv fn phone_recordings(folder: str, errors: Map<str, model.StepErrors>) -> Vec<model.Recording>
+needs { model.Folder } fails { model.Failed } {
+    let files = model.Folder.list(folder)?
+    records.merge_recordings([], files.view_of(), .None, errors, model.Busy {}, { _, _ => () })
+}
+
+priv fn read_file(folder: str, name: str) -> Vec<u8> needs { model.Folder } fails { model.Failed } {
+    let handle = model.Folder.open(folder, name)?
+    defer model.Folder.close(handle)
+    let out: Vec<u8> = []
+    loop {
+        let block = model.Folder.read(handle, 65_536)?
+        if block.is_empty() { break }
+        for b in block { out.push(b) }
+    }
+    out
+}
+
+/// The tasks a request creates, oldest first. A request of a MD alone without synthesis settings creates none.
+pub fn prepare_tasks(
+    folder: str,
+    settings: model.TranscriptionSettings,
+    errors: Map<str, model.StepErrors>,
+    selected: Option<Vec<str>>,
+    synthesis: model.SynthesisSettings,
+    request: model.RequestedWork,
+    active: [str],
+) -> Vec<model.TranscriptionTask> needs { model.Folder, model.Ids } fails { model.Failed } {
+    let list = phone_recordings(folder, errors)?
+    tasks_of(folder, settings, errors, selected, synthesis, request, active, list)?
+}
+
+pub fn prepare_automatic(
+    folder: str,
+    settings: model.TranscriptionSettings,
+    errors: Map<str, model.StepErrors>,
+    name: str,
+    synthesis: model.SynthesisSettings,
+) -> AutomaticPreparation needs { model.Folder, model.Ids } fails { model.Failed } {
+    let list = phone_recordings(folder, errors)?
+    let one: Vec<str> = [name.clone()]
+    let chosen = records.select_files(list.view_of(), .Some(one.clone()), errors, [], .Missing)?
+    if chosen.excluded.get_cloned(name) is .Some(reason) { return AutomaticPreparation.Excluded { reason } }
+    if chosen.plans.is_empty() { return .Complete }
+    let tasks = tasks_of(folder, settings, errors, .Some(one), synthesis, .Missing, [], list)?
+    if tasks.len() == 1 { AutomaticPreparation.Prepared { task: tasks[0].clone() } } else { .MdUnconfigured }
+}
+
+priv fn synthesis_configured(s: model.SynthesisSettings) -> bool {
+    s.base_url != "/v1" && state.is_valid_synthesis_base_url(s.base_url) && !model.is_blank(s.model)
+        && !model.is_blank(s.prompt) && !model.is_blank(s.credential_ref ?? "")
+}
+
+priv fn file_name_of(recording: model.Recording, kind: model.FileKind, r#type: model.RecordType) -> str {
+    if recording.phone_files.get(kind) is .Some(f) { return f.file_name }
+    records.record_file_name(r#type, recording.name, kind)
+}
+
+priv fn mp3_of(recording: model.Recording) -> (str, model.RecordType) fails { model.Failed } {
+    let .Some(mp3) = recording.phone_files.mp3 else { fail model.Failed { why: .Other, message: "MP3 absent du dossier du téléphone" } }
+    let .Some(parsed) = records.parse_file_name(mp3.file_name) else { fail model.Failed { why: .Other, message: "Nom de fichier MP3 non reconnu" } }
+    (mp3.file_name.clone(), parsed.r#type)
+}
+
+priv fn tasks_of(
+    folder: str,
+    settings: model.TranscriptionSettings,
+    errors: Map<str, model.StepErrors>,
+    selected: Option<Vec<str>>,
+    synthesis: model.SynthesisSettings,
+    request: model.RequestedWork,
+    active: [str],
+    list: Vec<model.Recording>,
+) -> Vec<model.TranscriptionTask> needs { model.Folder, model.Ids } fails { model.Failed } {
+    let chosen = records.select_files(list.view_of(), selected, errors, active, request)?
+    let out: Vec<model.TranscriptionTask> = []
+    for wanted in chosen.plans {
+        let plan = prepare_plan(wanted, settings)?
+        let recording = plan.recording
+        let (mp3, r#type) = mp3_of(recording)?
+        let vtt = file_name_of(recording, .Vtt, r#type)
+        let md = file_name_of(recording, .Md, r#type)
+        let metadata = metadata_of(recording)?
+        let context: Option<model.SynthesisContext> = .None
+        if synthesis_configured(synthesis) && plan.make_md {
+            context = .Some(model.SynthesisContext {
+                base_url: synthesis.base_url.clone(),
+                credential_ref: or_empty(synthesis.credential_ref),
+                model: synthesis.model.clone(),
+                prompt_template: synthesis.prompt.clone(),
+                metadata,
+                system_prompt: .None,
+                vtt_sha256: .None,
+            })
+        }
+        if !plan.make_vtt && context is .Some(c) {
+            let bytes = read_file(folder, vtt)?
+            let values = prompt_variables(recording, bytes.view_of())?
+            let ready = c.clone()
+            ready.system_prompt = .Some(render_prompt(c.prompt_template, values))
+            ready.vtt_sha256 = .Some(model.sha256_hex(bytes.view_of()))
+            context = .Some(ready)
+        }
+        // A MD alone without synthesis settings creates no task: the engine says why.
+        if !plan.make_vtt && context.is_none() { continue }
+        let work: Option<model.SynthesisWork> = .None
+        if plan.make_md {
+            let phase: model.SynthesisPhase = if plan.make_vtt { .WaitingVtt } else if context.is_some() { .Ready } else { .Suspended }
+            work = .Some(model.SynthesisWork {
+                phase,
+                md_name: md,
+                replace_md: plan.replace_md,
+                context: context.clone(),
+                attempts: 0,
+                next_attempt_at_millis: .None,
+                staged_sha256: .None,
+                suspension_reason: if context.is_some() { .None } else { .Some(UNCONFIGURED_MD) },
+            })
+        }
+        let phase: model.TranscriptionPhase = if plan.make_vtt { .Pending } else if context.is_none() { .Completed } else { .Synthesizing }
+        let id = model.Ids.uuid()
+        let task = model.TranscriptionTask {
+            local_id: id,
+            recording_name: recording.name,
+            mp3_name: mp3,
+            vtt_name: vtt,
+            folder_uri: folder.clone(),
+            mp3_sha256: if plan.make_vtt { file_sha256(folder, mp3)? } else { "" },
+            server_address: if plan.make_vtt { settings.base_url.clone() } else { "" },
+            encrypted_key_ref: if plan.make_vtt { or_empty(settings.credential_ref) } else { "" },
+            language: if plan.make_vtt { settings.language.clone() } else { "" },
+            model: if plan.make_vtt { settings.model.clone() } else { "" },
+            phase,
+            synthesis: work,
+            replace_vtt: plan.replace_vtt,
+            glossary: if plan.make_vtt { settings.glossary.clone() } else { "" },
+        }
+        out.push(task)
+    }
+    out
+}
+
+priv fn or_empty(value: Option<str>) -> str {
+    if value is .Some(text) { text.clone() } else { "" }
+}

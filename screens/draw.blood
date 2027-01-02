@@ -1,0 +1,207 @@
+/// The messages and the dispatch of the pages.
+namespace screens
+
+/// What the screens ask of the engine. It grows with the pages: the host moves it to the engine.
+@derive(Eq)
+pub enum Msg {
+    /// Connect again and read the list.
+    Connect,
+    /// Read the list again (pull to refresh).
+    Refresh,
+    /// Look for a box: permissions, then the sheet.
+    Search,
+    /// Load the local data again.
+    Retry,
+    SetTheme { theme: model.ThemeChoice },
+    /// "Associer": close the sheet, keep this box and read its list (`associate`).
+    Associate { name: str, address: str },
+    /// The sheet is closed without a box (`cancelSearch`).
+    CancelSearch,
+    /// "Relancer": empty the found boxes and search again.
+    SearchAgain,
+    /// Prepare the confirmation (`requestDeletion`).
+    RequestDeletion { mode: model.DeletionMode, names: Vec<str> },
+    /// "Supprimer" (`confirmDeletion`) and "Annuler" (`cancelDeletion`).
+    ConfirmDeletion,
+    CancelDeletion,
+    /// The swipe to the left (`processOne`).
+    ProcessOne { name: str },
+    /// `recover(names)`.
+    Recover { names: Vec<str> },
+    /// `transcribe(names)`.
+    Transcribe { names: Vec<str> },
+    /// `send(names, onDone, customizeFormats)`; with names, a confirmation raises `send_confirmations`.
+    Send { names: Option<Vec<str>>, customize: bool },
+    /// `confirmDriveSend(formats, displayedNames)` and `cancelDriveSend`.
+    ConfirmDriveSend { formats: Vec<model.FileKind>, names: Vec<str> },
+    CancelDriveSend,
+    /// The snackbar went away (`dismissNotice`).
+    NoticeShown,
+    /// What the settings pages ask (settings_data.blood).
+    Settings { ask: screens.SettingsAsk },
+    /// The recording the sheet shows, `.None` once left: read its MD and VTT, open or release its player.
+    ShowRecording { name: Option<str> },
+    /// `playback.toggle`, `playback.seekTo` and `playback.playFrom`.
+    PlayerToggle,
+    PlayerSeek { ms: i32 },
+    PlayFrom { ms: i64 },
+    /// `cancelTranscription(name)` and `retrySynthesis(localId)`.
+    CancelTranscription { name: str },
+    RetrySynthesis { local_id: str },
+    /// `transcribe(setOf(name), request)` for a redo, and with `resumeRecording = true`.
+    Redo { name: str, request: model.RequestedWork },
+    ResumeTranscription { name: str },
+    /// `renameSpeakers(name, renames)`.
+    RenameSpeakers { name: str, renames: Vec<work.SpeakerRename> },
+}
+
+/// What a control sends on the thread of the View. Pages keep their own messages in `list`, `record` and
+/// `settings`.
+pub enum Act {
+    Nothing,
+    /// A request that leaves the screens.
+    Ask { msg: screens.Msg },
+    /// From the page `from` of the stack.
+    Open { from: u64, page: screens.Page, name: str },
+    Back,
+    /// The text of a field, by its label.
+    Typed { name: str, value: str },
+    /// The Done key of a field.
+    Submit { name: str },
+    Drag { touch: screens.Touch, event: ui.DragEvent },
+    /// A press without a finger on a control that also takes a long press, which `what` names for a screen reader.
+    Held { tap: screens.Touch, what: str },
+    List { msg: screens.ListMsg },
+    Record { msg: screens.RecordMsg },
+    Settings { msg: screens.SettingsMsg },
+}
+
+/// What the screen knows of its window: what the bars of the system take, and the sp curve of the phone (empty:
+/// 1 sp is 1 dp).
+pub struct Around {
+    pub insets: ui.Insets
+    /// The bottom that the navigation bar takes: the keyboard, in `insets`, is apart.
+    pub bars: f32 = 0.0
+    /// The display cutout, which the pages run into and the windows over them do not.
+    pub cutout: ui.Insets = ui.Insets {}
+    pub curve: Vec<u8>
+}
+
+/// Where a window of Android may stand: clear of the system bars, of the keyboard and of the cutout.
+fn window_insets(a: screens.Around) -> ui.Insets {
+    ui.Insets {
+        left: std.num.max<f32>(a.insets.left, a.cutout.left), top: std.num.max<f32>(a.insets.top, a.cutout.top),
+        right: std.num.max<f32>(a.insets.right, a.cutout.right), bottom: std.num.max<f32>(a.insets.bottom, a.cutout.bottom),
+    }
+}
+
+pub fn kit(s: screens.Shown) -> screens.Kit {
+    let (pressed, scale) = s.gesture.scale(s.now_ns)
+    screens.Kit { insets: window_insets(s.around),
+        curve: s.around.curve.clone(), pressed, scale, focused: s.focused.clone(), ring: s.ring, ..screens.Kit.new(s.model.dark) }
+}
+
+/// The loading page and its failure.
+priv fn loading(mut v: ui.View<screens.Act>, k: screens.Kit, error: Option<str>) {
+    v.scroll("loading", ui.Box { h: .Fill, pad: ui.Insets.all(24.0) }) { mut v =>
+        in_the_middle(mut v) { mut v =>
+            match error {
+                .None => {
+                    spinner(mut v, "spinner", 40.0, k.t.primary, -1)
+                    told_busy(mut v)
+                    gap(mut v, "space", 0.0, 16.0)
+                    para(mut v, k, "text", "Chargement des données locales…", BODY, k.t.text, true)
+                }
+                .Some(message) => {
+                    para(mut v, k, "title", "Impossible de charger les données locales", TITLE_SECTION, k.t.destructive, true)
+                    gap(mut v, "space", 0.0, 12.0)
+                    para(mut v, k, "error", message, BODY, k.t.text, true)
+                    gap(mut v, "space2", 0.0, 12.0)
+                    para(mut v, k, "hint", "Les données existantes ne sont pas remplacées. Vérifie leur accès avant de réessayer.", BODY, k.t.text_secondary, true)
+                    gap(mut v, "space3", 0.0, 20.0)
+                    button(mut v, k, "retry", screens.Button { label: "Réessayer" }, .Ask { msg: .Retry })
+                }
+            }
+        }
+    }
+}
+
+/// The first launch, while no box is associated.
+priv fn welcome(mut v: ui.View<screens.Act>, k: screens.Kit, link: model.LinkStatus, visit: u64) {
+    header(mut v, k, link, .None, .Nothing, .Open { from: visit, page: .Settings, name: "" })
+    v.col("welcome", ui.Box { h: .Fill, gap: 20.0, align: .Center, justify: .Center,
+        pad: ui.Insets { left: 32.0, right: 32.0, top: 0.0, bottom: 96.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(screens.color(k.t.muted)), radius: 36.0 })
+        v.row("recorder", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 72.0 }, align: .Center, justify: .Center, style }) { mut v =>
+            icon(mut v, "icon", .Recorder, 28.0, k.t.text)
+        }
+        v.col("message", ui.Box { gap: 8.0 }) { mut v =>
+            para(mut v, k, "title", "Associe ton enregistreur", TITLE_SECTION, k.t.text, true)
+            para(mut v, k, "text", "L'app récupère les enregistrements de ton MECHEN par Bluetooth. Tu n'auras à l'associer qu'une fois.", BODY, k.t.text_secondary, true)
+        }
+        button(mut v, k, "search", screens.Button { label: "Rechercher le boîtier", icon: .Some(.Search), fill: true }, .Ask { msg: .Search })
+    }
+}
+
+/// The page on top of the stack, then the layers over it.
+pub fn draw(s: screens.Shown, mut v: ui.View<screens.Act>) {
+    let k = kit(s)
+    let back = v.style(ui.Style { bg: .Some(screens.color(k.t.background)) })
+    v.stack("screen", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.col("place", ui.Box { h: .Fill }) { mut v =>
+            v.col("main", ui.Box { h: .Fill, pad: main_insets(s) }) { mut v =>
+                if !s.model.initialized || s.model.initialization_error is .Some(_) {
+                    loading(mut v, k, s.model.initialization_error)
+                } else {
+                    page(s, mut v, k)
+                    // Below what scrolls, which gets shorter, and over the navigation bar. The list draws its own, above
+                    // its action bar; no other page shows one.
+                    if s.nav.top().page == .Detail && s.model.notice is .Some(n) { snackbar(mut v, k, n) }
+                }
+            }
+        }
+        if s.model.initialized {
+            screens.list_overlays(s, mut v, k)
+            screens.record_overlays(s, mut v, k)
+            screens.settings_overlays(s, mut v, k)
+        }
+    }
+    if takes_back(s) { v.key(.Escape, ui.Mods {}, .Back) }
+}
+
+/// What the whole page keeps clear of: on the sides, every bar and cutout, its background alone going under them. The
+/// first page pads its bottom itself, and so does what scrolls in a recording.
+priv fn main_insets(s: screens.Shown) -> ui.Insets {
+    let all = window_insets(s.around)
+    if !s.model.initialized || s.model.initialization_error is .Some(_) { return all }
+    // The page shrinks above the keyboard.
+    let bottom = if s.nav.top().page == .Home || s.nav.top().page == .Detail { 0.0 } else { s.around.insets.bottom }
+    ui.Insets { left: all.left, top: all.top, right: all.right, bottom }
+}
+
+/// The width that the page has, in a window `width` dp wide.
+fn page_width(s: screens.Shown, width: f32) -> f32 {
+    let all = window_insets(s.around)
+    width - all.left - all.right
+}
+
+/// The margins of 16 dp of a page.
+fn page_pad(top: f32, bottom: f32) -> ui.Insets {
+    ui.Insets { left: 16.0, right: 16.0, top, bottom }
+}
+
+priv fn page(s: screens.Shown, mut v: ui.View<screens.Act>, k: screens.Kit) {
+    let top = s.nav.top()
+    // Keyed by visit: what the page scrolls is kept while it stays in the stack.
+    let below = if top.page == .Detail { s.around.bars } else { 0.0 }
+    v.col_ix(top.visit, ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: below } }) { mut v =>
+        match top.page {
+            .Home => {
+                if s.model.local.device_address is .None { welcome(mut v, k, s.model.link, top.visit) }
+                else { screens.list_draw(s, mut v, k, top) }
+            }
+            .Detail => screens.record_draw(s, mut v, k, top),
+            _ => screens.settings_draw(s, mut v, k, top),
+        }
+    }
+}

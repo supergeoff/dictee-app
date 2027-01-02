@@ -1,0 +1,52 @@
+/// The resumable upload, done in one `PUT`.
+namespace drive
+
+/// Creates a file, or replaces the content of `existing`. `content` holds `length` bytes and is read
+/// again if the request is done again. `sent` receives the total written, after each block.
+pub fn store_file(
+    folder_id: str,
+    file_name: str,
+    mime: str,
+    length: i64,
+    content: net.Source,
+    existing: Option<str>,
+    sent: i64 -> (),
+) -> model.DriveFile needs { net.Http, Tokens, model.Folder } fails { model.Failed } {
+    let meta = Meta { name: file_name.clone(), mime_type: mime.clone(), parents: if existing.is_some() { [] } else { [folder_id.clone()] } }
+    let (method, path) = if existing is .Some(id) { ("PATCH", "files/${segment(id)}") } else { ("POST", "files") }
+    let url = "$UPLOAD/$path?uploadType=resumable&fields=${enc("id,name,size")}"
+    let announced: Vec<net.Header> = [
+        net.Header { name: "X-Upload-Content-Type", value: mime.clone() },
+        net.Header { name: "X-Upload-Content-Length", value: "$length" },
+    ]
+    let init = send_json(method, url, announced, meta)?
+    let _ = ok(init)?
+    let .Some(location) = header_values(init.headers, "Location") else {
+        fail drive_failure(init.code, "adresse de téléversement absente")
+    }
+    let done = try { exchange("PUT", location, [], .Some(mime.clone()), content, sent)? } catch {
+        failure => {
+            // The reader of the phone folder knows better why the file could not be sent.
+            if failure.why == .Network { probe(content)? }
+            fail failure.clone()
+        }
+    }
+    drive_file(read<Remote>(done)?, -1)?
+}
+
+/// Repeated headers are joined by commas.
+priv fn header_values(headers: [net.Header], name: str) -> Option<str> {
+    let joined: Option<str> = .None
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.name, name) { continue }
+        joined = if joined is .Some(before) { .Some("$before,${h.value}") } else { .Some(h.value.clone()) }
+    }
+    move joined
+}
+
+priv fn probe(content: net.Source) needs { model.Folder } fails { model.Failed } {
+    if content is .File { folder, name, .. } {
+        let handle = model.Folder.open(folder, name)?
+        model.Folder.close(handle)
+    }
+}

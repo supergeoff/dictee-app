@@ -1,0 +1,120 @@
+/// Commands of the session, as described in docs/protocole-v05.md.
+namespace box
+
+pub const COMMAND_TIMEOUT_MS: i64 = 5_000
+pub const SILENCE_TIMEOUT_MS: i64 = 20_000
+
+priv fn journal(line: str) needs { model.Log } { model.Log.add(.Ble, line) }
+
+priv fn session_failed(message: str) -> model.Failed { model.Failed { why: .Session, message: message.clone() } }
+
+/// `%02x` of a status byte. -1 gives `ffffffff`.
+priv fn hex2(n: i32) -> str { std.text.fmt_hex_u64(n.to_u32().to_u64(), 2) }
+
+priv fn send(cmd: u8, payload: [u8]) needs { Link, model.Log } fails { model.Failed } {
+    let frame = build_frame(cmd, payload)?
+    journal("TX ${model.hex(frame)}")
+    Link.write(frame)?
+}
+
+/// Waits for the frame `cmd` within one global delay. Other notifications are noted and dropped.
+priv fn await_command(cmd: u8) -> Option<DeviceFrame> needs { Link, model.Log, model.Now } fails { model.Failed } {
+    let deadline = model.Now.nanos() + COMMAND_TIMEOUT_MS.to_u64() * 1_000_000
+    loop {
+        let now = model.Now.nanos()
+        if now >= deadline { return .None }
+        let left = ((deadline - now + 999_999) / 1_000_000).to_i64()
+        match move Link.next(left)? {
+            .TimedOut => { return .None }
+            .Closed => { fail session_failed("liaison Bluetooth coupée") }
+            .Got(n) => {
+                if n.channel != .Command {
+                    journal("audio inattendu sur ${n.source} : ${n.bytes.len()} octets ignorés")
+                } else if parse_frame(n.bytes) is .Some(frame) {
+                    journal("RX ${model.hex(n.bytes)}")
+                    if frame.cmd == cmd { return .Some(frame.clone()) }
+                } else if cmd == CMD_DELETE {
+                    journal("RX ${model.hex(n.bytes)} (trame invalide)")
+                    fail session_failed("réponse à 0x0d : trame invalide")
+                } else {
+                    journal("RX ${model.hex(n.bytes)} (trame invalide, ignorée)")
+                }
+            }
+        }
+    }
+}
+
+priv fn command(cmd: u8, payload: [u8]) -> Vec<u8> needs { Link, model.Log, model.Now } fails { model.Failed } {
+    send(cmd, payload)?
+    let .Some(frame) = await_command(cmd)? else { fail session_failed("pas de réponse à 0x${hex2(cmd.to_i32())}") }
+    frame.payload.clone()
+}
+
+/// Pairing, serial number and state for the journal, then the clock. Returns the state read with `0x05`.
+pub fn handshake() -> Option<model.BoxStatus> needs { Link, model.Log, model.Now } fails { model.Failed } {
+    let id = command(CMD_BIND_READ, [])?
+    if id.is_empty() { fail session_failed("identifiant d'appairage vide") }
+    journal("identifiant d'appairage : ${ascii_field(id)}")
+    if payload_status(command(CMD_BIND, bind_request(id))?) != 0 { fail session_failed("appairage refusé") }
+    journal("numéro de série : ${ascii_text(command(CMD_SERIAL, [])?)}")
+    let info = command(CMD_INFO, [])?
+    let status: Option<model.BoxStatus> = try {
+        .Some(parse_status(info)?)
+    } catch {
+        model.Failed { message, .. } => {
+            journal("état du boîtier invalide : $message")
+            .None
+        }
+    }
+    let _ = command(CMD_TIME, time_request(model.Now.local(model.Now.ms())))?
+    status
+}
+
+pub fn read_status() -> model.BoxStatus needs { Link, model.Log, model.Now } fails { model.Failed } {
+    parse_status(command(CMD_INFO, [])?)?
+}
+
+/// One command of one byte, then a read back, even after a refusal. Nothing is sent again.
+pub fn write_setting(setting: model.BoxSetting) -> model.BoxSettingResult
+needs { Link, model.Log, model.Now } fails { model.Failed } {
+    let code = setting_command(setting)
+    let raw = setting_raw(setting)
+    journal("réglage demandé : commande 0x${hex2(code.to_i32())}, valeur 0x${hex2(raw)}")
+    let ack = payload_status(command(code, [raw.to_u8()])?)
+    journal("réglage : statut 0x${hex2(ack)}")
+    let status = read_status()?
+    journal("réglage : valeur relue 0x${hex2(setting_read(setting, status))}")
+    model.BoxSettingResult { accepted: ack == 0, status }
+}
+
+/// Sends `0x18`, then reads the listing up to its end. No partial list.
+pub fn list_records() -> Vec<model.Entry> needs { Link, model.Log, model.Now } fails { model.Failed } {
+    let status = payload_status(command(CMD_BEFORE_LIST, [0])?)
+    if status != 0 { journal("0x18 : statut ${hex2(status)}") }
+    send(CMD_LIST, [])?
+    let entries: Vec<model.Entry> = []
+    loop {
+        let .Some(frame) = await_command(CMD_LIST)? else {
+            fail session_failed("liste incomplète : pas de fin de liste")
+        }
+        let item: Option<ListItem> = try {
+            .Some(list_item(frame.payload)?)
+        } catch {
+            model.Failed { .. } => .None
+        }
+        match move item {
+            .Some(.Item(entry)) => { entries.push(entry.clone()) }
+            .Some(.End) => { break }
+            .None => { fail session_failed("liste incomplète : entrée mal formée") }
+        }
+    }
+    journal("liste : ${entries.len()} enregistrements")
+    entries
+}
+
+/// Returns the raw status byte of the box.
+pub fn delete_record(name: str) -> i32 needs { Link, model.Log, model.Now } fails { model.Failed } {
+    let payload = command(CMD_DELETE, delete_request(name)?)?
+    if payload.len() != 1 { fail session_failed("réponse à 0x0d : statut mal formé") }
+    payload_status(payload)
+}

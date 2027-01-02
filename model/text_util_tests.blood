@@ -1,0 +1,25 @@
+namespace model
+
+test "lengths count UTF-16 units, cuts count characters" {
+    assert utf16_len("aé€😀") == 5
+    assert take_chars("aé€😀", 3) == "aé€"
+    assert take_chars("a😀b", 2) == "a😀"
+    assert take_chars("ab", 9) == "ab"
+}
+
+test "spaces are the Unicode separators and some controls" {
+    assert is_space(' ') && is_space('\t') && is_space(0x1C) && is_space(0x2003) && is_space(0x3000)
+    assert is_space(0xA0) && is_space(0x2007) && is_space(0x202F)
+    assert !is_space(0x85) && !is_space(0x200B)
+    assert is_blank(" \n\u{2003}")
+    assert is_blank("")
+    assert is_blank("\u{a0}")
+    assert trim(" \u{2003}é b\u{3000}\n") == "é b"
+    assert trim("\u{a0}a ") == "a"
+    assert trim("  ") == ""
+}
+
+test "hashes are lowercase hex" {
+    assert hex([0, 15, 255]) == "000fff"
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

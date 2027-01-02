@@ -1,0 +1,275 @@
+/// The windows over a page: what bounds them, at the sizes where it shows. The bars are 24 and 48 dp.
+namespace screens
+
+priv fn within_a_dp(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 1.0 }
+
+priv fn named_at(s: screens.Screen, label: str) -> ui.engine.A11yNode { nodes_of(s, label)[0u64] }
+
+priv fn plain(w: i32, h: i32, move m: screens.Model) -> screens.Screen needs { ui.WindowHost } {
+    let s = screens.Screen.new()
+    started(mut s, w, h)
+    s.show(move m)
+    let _ = frame(mut s, 1_000_000_000u64)
+    settle(mut s, 2_000_000_000u64)
+    s
+}
+
+/// The dialog of the speakers over a recording of 29 voices, opened on a tall screen.
+priv fn voices() -> screens.Screen needs { ui.WindowHost } {
+    let view = spoken()
+    view.transcript = .Read { cues: [cue(0, "Un.", "Alix")],
+        speakers: [model.SpeakerLabel { current: "Speaker $i", original: .None } for i in 1..30], first_cue_ms: [] }
+    let s = open_sheet(sheet_model(), view)
+    press(mut s, "Transcription", T)
+    press(mut s, "Alix ✎", T + SEC)
+    settle(mut s, T + SEC)
+    s
+}
+
+priv fn sized_to(mut s: screens.Screen, w: i32, h: i32) needs { ui.WindowHost } {
+    sized(mut s, w, h, T + 2u64 * SEC)
+    settle(mut s, T + 3u64 * SEC)
+}
+
+test "an open search sheet follows the window when the phone turns" {
+    provide { ui.WindowHost } {
+        let boxes = [screens.FoundBox { address: "AA:$i", name: "MECHEN $i" } for i in 10..22]
+        let s = plain(411, 891, searching(screens.BoxSearch { phase: .Done, boxes }))
+        sized(mut s, 891, 411, 3_000_000_000u64)
+        settle(mut s, 4_000_000_000u64)
+        // Full, the sheet stops under the status bar.
+        assert within_a_dp(named_at(s, "Poignée de déplacement").y, 24.0)
+    }
+}
+
+
+
+test "a dialog is 320 dp wide, on a large screen too" {
+    provide { ui.WindowHost } {
+        for (w, h) in [(891i32, 411i32), (700i32, 1000i32)] {
+            let s = voices()
+            sized_to(mut s, w, h)
+            assert within_a_dp(named_at(s, "Locuteurs").x, (w.to_f32() - 320.0) / 2.0 + 24.0)
+        }
+    }
+}
+
+test "a sheet is 640 dp wide at most, in the middle" {
+    provide { ui.WindowHost } {
+        let s = plain(891, 411, searching(screens.BoxSearch { phase: .Done }))
+        let cancel = named_at(s, "Annuler")
+        assert within_a_dp(cancel.x, 145.5) && within_a_dp(cancel.w, 600.0)
+    }
+}
+
+test "a message is 624 dp wide at most, at the start of the page" {
+    provide { ui.WindowHost } {
+        let m = notice_model()
+        let said = m.notice.clone() ?? ""
+        let s = plain(891, 411, move m)
+        // `SnackbarHost` in a `Column`: the text at 28.19 dp, 411 dp wide as 891.
+        assert within_a_dp(named_at(s, said).x, 28.19) && fills(s, 624.0, 48.0, screens.Kit.new(false).t.notice) == 1u64
+        let narrow = notice_model()
+        assert within_a_dp(named_at(plain(411, 891, move narrow), said).x, 28.19)
+        // The page of a recording as well.
+        let sheet_ = open_sheet(sheet_model(), empty_view())
+        let _ = send(mut sheet_, ui.engine.EV_RESIZE, 891 * 16, 411 * 16, T)
+        let m = sheet_model()
+        m.record = .Some(empty_view())
+        m.notice = .Some("Envoi terminé.")
+        show(mut sheet_, move m, T)
+        settle(mut sheet_, T)
+        assert within_a_dp(named_at(sheet_, "Envoi terminé.").x, 28.19) && fills(sheet_, 624.0, 48.0, screens.Kit.new(false).t.notice) == 1u64
+    }
+}
+
+/// These two dialogs do not scroll: over the keyboard of a split screen their content is cut.
+/// The phone tells its bars and its cutout, each as left, top, right and bottom.
+priv fn framed(mut s: screens.Screen, navigation: [f32; 4], cutout: [f32; 4], t: u64) needs { ui.WindowHost } {
+    let data = std.bytes.Bytes.new()
+    let sides: [f32; 16] = [0.0, 24.0, 0.0, 0.0, navigation[0u64], navigation[1u64], navigation[2u64], navigation[3u64],
+        cutout[0u64], cutout[1u64], cutout[2u64], cutout[3u64], 0.0, 0.0, 0.0, 0.0]
+    for side in sides { data.push_u32_le((side * 16.0).to_u32()) }
+    let _ = s.event(0u64, ui.engine.HostEvent { kind: ui.android.EV_EDGES, mods: 0u32, a: 1000, b: 0, t_ns: t }, data.view_of())
+    let _ = frame(mut s, t + 100_000_000u64)
+    settle(mut s, t + 200_000_000u64)
+}
+
+/// In landscape, the window stands at 299 to 619 of 891 dp with 27 dp taken on the left.
+test "a dialog stands in the middle of what the sides leave, bar or cutout" {
+    provide { ui.WindowHost } {
+        let m = full()
+        m.deletion_request = .Some(plan(false))
+        let s = plain(891, 411, move m)
+        let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let left: [f32; 4] = [27.0, 0.0, 0.0, 0.0]
+        let right: [f32; 4] = [0.0, 0.0, 27.0, 0.0]
+        let t: u64 = 3_000_000_000
+        for (bar, hole, x) in [(left, none, 299.0f32), (none, left, 299.0f32), (right, none, 272.0f32), (none, right, 272.0f32)] {
+            framed(mut s, bar, hole, t)
+            t += 1_000_000_000
+            // 24 dp inside the window of 320.
+            assert within_a_dp(named_at(s, "Supprimer partout ?").x, x + 24.0)
+        }
+    }
+}
+
+priv fn barred(mut s: screens.Screen, t: u64) needs { ui.WindowHost } {
+    let left: [f32; 4] = [48.0, 0.0, 0.0, 0.0]
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    framed(mut s, left, none, t)
+}
+
+test "a navigation bar on the left pads the header, the lines and the bottom bar of the list" {
+    provide { ui.WindowHost } {
+        let s = plain(891, 411, list_driven())
+        let hint = "Appui long sur Envoyer : choisir les formats"
+        let (line, said) = (named_at(s, line_a()).x, named_at(s, hint).x)
+        barred(mut s, 3_000_000_000u64)
+        assert within_a_dp(named_at(s, line_a()).x, line + 48.0) && within_a_dp(named_at(s, hint).x, said + 48.0)
+    }
+}
+
+test "a navigation bar on the left pads the settings and their top bar" {
+    provide { ui.WindowHost } {
+        let s = plain(891, 411, configured())
+        click(mut s, "Réglages", 2_500_000_000u64)
+        let (back, row) = (named_at(s, "Retour").x, named_at(s, "Boîtier").x)
+        barred(mut s, 3_000_000_000u64)
+        assert within_a_dp(named_at(s, "Retour").x, back + 48.0) && within_a_dp(named_at(s, "Boîtier").x, row + 48.0)
+    }
+}
+
+test "a navigation bar on the left leaves a sheet in the middle of what it leaves" {
+    provide { ui.WindowHost } {
+        let s = plain(891, 411, searching(screens.BoxSearch { phase: .Done }))
+        let cancel = named_at(s, "Annuler").x
+        barred(mut s, 3_000_000_000u64)
+        assert within_a_dp(named_at(s, "Annuler").x, cancel + 24.0)
+    }
+}
+
+test "the place of the synthesis follows the body past a side bar" {
+    provide { ui.WindowHost } {
+        let view = empty_view()
+        view.document = .Read { document: model.SynthesisDocument { markdown: "x", status: .Current, model: .Some("essai") } }
+        let s = open_sheet(sheet_model(), view)
+        s.document_measured(200.0)
+        turned_wide(mut s)
+        let back = named_at(s, "Retour").x
+        let .Some(free) = s.document() else {
+            assert false
+            return
+        }
+        barred(mut s, T + 4u64 * SEC)
+        let .Some(d) = s.document() else {
+            assert false
+            return
+        }
+        assert within_a_dp(named_at(s, "Retour").x, back + 48.0)
+        assert within_a_dp(d.x, free.x + 48.0) && within_a_dp(d.width, free.width - 48.0)
+    }
+}
+
+priv fn turned_wide(mut s: screens.Screen) needs { ui.WindowHost } {
+    sized(mut s, 891, 900, T + 2u64 * SEC)
+    settle(mut s, T + 3u64 * SEC)
+}
+
+test "the loading page keeps clear of a cutout on the side" {
+    provide { ui.WindowHost } {
+        let s = plain(891, 411, screens.Model { dark: false, initialized: false })
+        let said = "Chargement des données locales…"
+        let free = named_at(s, said).x
+        let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let left: [f32; 4] = [48.0, 0.0, 0.0, 0.0]
+        framed(mut s, none, left, 3_000_000_000u64)
+        assert within_a_dp(named_at(s, said).x, free + 48.0)
+    }
+}
+
+/// Version 0.13.1 turned by 270 degrees, a cutout of 52 dp on the right: the menu ends where the cutout starts.
+test "the menu of a recording stops short of a cutout on the right" {
+    provide { ui.WindowHost } {
+        let s = open_sheet(sheet_model(), empty_view())
+        turned_wide(mut s)
+        let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let right: [f32; 4] = [0.0, 0.0, 52.0, 0.0]
+        framed(mut s, none, right, T + 4u64 * SEC)
+        press(mut s, "Plus d'actions", T + 6u64 * SEC)
+        settle(mut s, T + 7u64 * SEC)
+        let item = named_at(s, "Supprimer partout")
+        assert within_a_dp(item.x + item.w, 891.0 - 52.0)
+    }
+}
+
+test "a dialog stays under the status bar in a low window" {
+    provide { ui.WindowHost } {
+        let s = on_page(configured(), ["Transcription"])
+        click(mut s, "Renommer", 8_000_000_000u64)
+        let t = 9_000_000_000u64
+        // The title of the dialog in a window that lacks room: under the bar of the system.
+        let top: f32 = 47.5
+        for step in 0i32..31i32 {
+            let height = 300i32 + 2i32 * step
+            t += 10_000_000_000u64
+            sized(mut s, 311, height, t)
+            for i in 1..4u64 { settle(mut s, t + i * 1_000_000_000u64) }
+            let title = nodes_of(s, "Renommer le locuteur")[0u64]
+            assert ("$height", title.y > top - 0.5) == ("$height", true)
+        }
+    }
+}
+
+/// The names of the nodes that reach under a side of `side` dp.
+priv fn under_the_sides(mut s: screens.Screen, side: f32, t: u64) -> str needs { ui.WindowHost } {
+    // The bar of the three buttons on the right, a cutout on the left.
+    let bar: [f32; 4] = [0.0, 0.0, side, 0.0]
+    let cutout: [f32; 4] = [side, 0.0, 0.0, 0.0]
+    framed(mut s, bar, cutout, t)
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(s.surface.inner.window, mut nodes)
+    let bytes = s.surface.inner.window.a11y.curr.name_bytes()
+    let out = ""
+    for n in nodes {
+        let at = n.label_at.to_u64()
+        let name = std.text.from_utf8_lossy(bytes[at..at + n.label_len.to_u64()])
+        // A veil takes the whole window.
+        if name == "" || name == "Fermer la feuille" { continue }
+        if n.x < side - 0.5 || n.x + n.w > 891.0 - side + 0.5 { out.push(" [$name ${n.x} ${n.w}]") }
+    }
+    out
+}
+
+test "no page puts a text or a control under a bar or a cutout on a side" {
+    provide { ui.WindowHost } {
+        let t = 20u64 * SEC
+        let welcome = plain(891, 411, screens.Model { dark: false })
+        assert under_the_sides(mut welcome, 48.0, t) == ""
+        let list = plain(891, 411, list_driven())
+        assert under_the_sides(mut list, 48.0, t) == ""
+        hold_on(mut list, line_a(), t + SEC)
+        assert under_the_sides(mut list, 48.0, t + 2u64 * SEC) == ""
+        let search = plain(891, 411, searching(screens.BoxSearch { phase: .Done }))
+        assert under_the_sides(mut search, 48.0, t) == ""
+        let record = open_sheet(sheet_model(), empty_view())
+        turned_wide(mut record)
+        assert under_the_sides(mut record, 48.0, t) == ""
+        let paths: Vec<Vec<str>> = [[], ["Transcription"], ["Synthèse", "Prompt et format"], ["Journal"]]
+        for path in paths {
+            let page = on_page(configured(), path.clone())
+            sized(mut page, 891, 411, t)
+            assert under_the_sides(mut page, 48.0, t + SEC) == ""
+        }
+        let journal = on_page(two_lines(), ["Journal"])
+        sized(mut journal, 891, 411, t)
+        assert under_the_sides(mut journal, 48.0, t + SEC) == ""
+        let m = full()
+        m.deletion_request = .Some(plan(false))
+        let dialog = plain(891, 411, move m)
+        assert under_the_sides(mut dialog, 48.0, t) == ""
+        press(mut record, "Plus d'actions", t + SEC)
+        settle(mut record, t + 2u64 * SEC)
+        assert under_the_sides(mut record, 48.0, t + 3u64 * SEC) == ""
+    }
+}

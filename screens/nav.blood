@@ -1,0 +1,81 @@
+/// The stack of pages: a pure rule.
+namespace screens
+
+@derive(std.Json, Copy, Eq)
+pub enum Page {
+    Home,
+    Detail,
+    Settings,
+    BoxSettings,
+    SynthesisSettings,
+    TranscriptionSettings,
+    StorageSettings,
+    Prompt,
+    DriveFolders,
+    Journal,
+}
+
+/// The title of a settings page.
+pub fn page_title(p: screens.Page) -> str {
+    match p {
+        .Home | .Detail => "",
+        .Settings => "Réglages",
+        .BoxSettings => "Boîtier",
+        .SynthesisSettings => "Synthèse",
+        .TranscriptionSettings => "Transcription",
+        .StorageSettings => "Stockage et Google Drive",
+        .Prompt => "Prompt et format",
+        .DriveFolders => "Dossier Drive",
+        .Journal => "Journal",
+    }
+}
+
+/// A page of the stack. `visit` is unique: it keys the state of the page, forgotten once popped.
+pub struct Entry {
+    pub page: screens.Page
+    pub visit: u64
+    /// The recording of a `Detail` page.
+    pub name: str = ""
+}
+
+pub struct Stack {
+    pub entries: Vec<screens.Entry>
+    next: u64
+    /// The pages of the former activity: one that opens again takes back its number, and so its state.
+    former: Vec<screens.Entry> = []
+}
+
+pub fn Stack.new() -> screens.Stack {
+    screens.Stack { entries: [screens.Entry { page: .Home, visit: 0u64 }], next: 1u64 }
+}
+
+pub fn Stack.top(s: screens.Stack) -> screens.Entry { s.entries[s.entries.len() - 1u64].clone() }
+
+/// Only the top page pushes, and not itself: a second tap before the change does nothing.
+pub fn Stack.push(mut s: screens.Stack, from: u64, page: screens.Page, name: str = "") -> bool {
+    let top = s.top()
+    if top.visit != from || (top.page == page && top.name == name) { return false }
+    let visit = s.next
+    for e in s.former { if e.page == page && e.name == name { visit = e.visit } }
+    if visit == s.next { s.next += 1u64 } else { s.former.retain({ e => e.visit != visit }) }
+    s.entries.push(screens.Entry { page, visit, name: name.clone() })
+    true
+}
+
+/// Only the top page pops, never the root.
+pub fn Stack.pop(mut s: screens.Stack, from: u64) -> bool {
+    if s.entries.len() < 2u64 || s.top().visit != from { return false }
+    s.entries.truncate(s.entries.len() - 1u64)
+    true
+}
+
+pub fn Stack.depth(s: screens.Stack) -> u64 { s.entries.len() }
+
+/// The page a deep link of the app opens.
+pub fn settings_page_of(d: model.SettingsDestination) -> screens.Page {
+    match d {
+        .Storage => .StorageSettings,
+        .Transcription => .TranscriptionSettings,
+        .Synthesis => .SynthesisSettings,
+    }
+}

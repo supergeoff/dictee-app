@@ -1,0 +1,25 @@
+namespace model
+
+/// Source of a journal line, written in capitals.
+@derive(std.Json, Eq, Copy)
+pub enum Source { App, Ble, Fs, Stt, Llm, Drive }
+
+pub fn Source.name(s: Source) -> str {
+    match s {
+        .App => "APP"
+        .Ble => "BLE"
+        .Fs => "FS"
+        .Stt => "STT"
+        .Llm => "LLM"
+        .Drive => "DRIVE"
+    }
+}
+
+/// A line read back from a journal file.
+@derive(std.Json, Eq)
+pub struct JournalLine {
+    pub date: Date
+    pub time: str
+    pub source: Source
+    pub message: str
+}

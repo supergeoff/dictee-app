@@ -1,0 +1,50 @@
+namespace tools
+
+priv fn has(text: str, wanted: Vec<str>) -> bool {
+    for w in wanted { if !text.contains(w) { return false } }
+    true
+}
+
+test "the manifest of the APK" {
+    provide { std.sys.Host } {
+        let manifest = read("Test", "app/AndroidManifest.xml")?
+        assert has(manifest, [
+            "package=\"top.supergeoff.dictee\"", "android:versionCode=\"29\"", "android:versionName=\"0.14.0\"",
+            "android:name=\"android.hardware.bluetooth_le\" android:required=\"true\"",
+            "BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\"", "allowBackup=\"false\"", "@string/app_name",
+            "@mipmap/ic_launcher", "Theme.DeviceDefault.Light.NoActionBar", "connectedDevice|dataSync",
+            "android:authorities=\"top.supergeoff.dictee.files\"",
+        ])
+        for name in [
+            "BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "INTERNET", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
+            "FOREGROUND_SERVICE_DATA_SYNC", "POST_NOTIFICATIONS", "WAKE_LOCK",
+        ] { assert manifest.contains("\"android.permission.$name\"") }
+        assert read("Test", "app/res/values/colors.xml")?.contains("#0A0A0A")
+        for class in classes() {
+            if class.parent.ends_with("Activity") || class.parent.ends_with("Service") || class.parent.ends_with("/ContentProvider") {
+                assert manifest.contains("\".${class.name[HOME.len() + 1..]}\"")
+            }
+        }
+    }
+}
+
+test "every native method of a class has its export" {
+    provide { std.sys.Host } {
+        let exports = ""
+        for file in ["exports", "callbacks", "share", "droid_exports"] { exports.push(read("Test", "host/$file.blood")?) }
+        for class in classes() {
+            let name = class.name[HOME.len() + 1..].clone()
+            for method in class.methods { assert exports.contains("Java_top_supergeoff_dictee_${name}_${method.name}") }
+        }
+    }
+}
+
+test "the libraries are each pinned once" {
+    let seen: Map<str, u64> = Map.new()
+    for (sum, path) in LIBS {
+        assert sum.len() == 40
+        seen.insert(path.clone(), 1)
+    }
+    assert seen.len() == LIBS.len()
+    assert package_of("<manifest package=\"a.b\" />") == "a.b"
+}

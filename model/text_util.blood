@@ -1,0 +1,65 @@
+/// Text helpers.
+namespace model
+
+/// Length in UTF-16 code units.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        n += if u >= 0x10000 { 2 } else { 1 }
+    }
+    n
+}
+
+/// The first `n` characters.
+pub fn take_chars(s: str, n: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at >= s.len() { break }
+        at += std.text.decode_char(s, at).len
+    }
+    s[0..at].clone()
+}
+
+priv fn utf8_len(u: u32) -> u64 {
+    if u < 0x80 { 1 } else if u < 0x800 { 2 } else if u < 0x10000 { 3 } else { 4 }
+}
+
+/// A space: all Unicode separators, non-breaking ones included, and some controls.
+pub fn is_space(u: u32) -> bool {
+    u >= 0x09 && u <= 0x0D || u >= 0x1C && u <= 0x20 || u == 0xA0 || u == 0x1680 || u == 0x180E || u >= 0x2000 && u <= 0x200A
+        || u == 0x2028 || u == 0x2029 || u == 0x202F || u == 0x205F || u == 0x3000
+}
+
+pub fn is_blank(s: str) -> bool {
+    for c in s.chars() {
+        if !is_space(c) { return false }
+    }
+    true
+}
+
+pub fn trim(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let seen = false
+    for c in s.chars() {
+        let u: u32 = c
+        let next = at + utf8_len(u)
+        if !is_space(u) {
+            if !seen { start = at }
+            seen = true
+            end = next
+        }
+        at = next
+    }
+    s[start..end].clone()
+}
+
+/// Two lowercase digits per byte.
+pub fn hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    hex(digest)
+}

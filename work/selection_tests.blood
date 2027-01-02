@@ -1,0 +1,41 @@
+namespace work
+
+priv fn listed_as(name: str, mp3: bool, vtt: bool, md: bool) -> model.Recording {
+    let files: Vec<model.PhoneFile> = []
+    if mp3 { files.push(model.PhoneFile { file_name: "Note-$name.mp3", size: 3 }) }
+    if vtt { files.push(model.PhoneFile { file_name: "Note-$name.vtt", size: 3 }) }
+    if md { files.push(model.PhoneFile { file_name: "Note-$name.md", size: 3 }) }
+    let box_files: Vec<model.Entry> = []
+    records.merge_recordings(box_files.view_of(), files.view_of(), .None, Map.new(), model.Busy {}, { _a, _b => () })[0].clone()
+}
+
+test "a selection says what it leaves out" {
+    let all: Vec<model.Recording> = []
+    all.push(listed_as("20261111090000", false, true, false))
+    all.push(listed_as("20261111100000", true, true, true))
+    let none: Vec<str> = []
+    let message = synthesis_selection_message(all.view_of(), .Some(["20261111090000", "20261111100000"]), Map.new(), none.view_of(), .Missing)?
+    assert message.is_some()
+    if message is .Some(text) { assert text.starts_with("Sans MP3 exploitable sur le téléphone : ") }
+    let empty: Vec<model.Recording> = []
+    assert synthesis_selection_message(empty.view_of(), .None, Map.new(), none.view_of(), .Missing)?
+        == .Some("Aucun VTT ou MD à créer pour les enregistrements exploitables.")
+    let events = request_journal_events(all.view_of(), .Some(["20261111100000"]), Map.new(), none.view_of(), .RedoMd)?
+    assert events.len() == 1
+    assert events[0].message.ends_with("(MD à refaire)")
+}
+
+test "the exclusions of a creation are told one after the other, names in order" {
+    let all: Vec<model.Recording> = []
+    all.push(listed_as("20261111090000", false, true, false))
+    all.push(listed_as("20261111080000", false, true, false))
+    all.push(listed_as("20261111100000", true, true, true))
+    all.push(listed_as("20261111110000", true, false, false))
+    let names: Vec<str> = ["20261111100000", "20261111090000", "20261111110000", "20261111080000"]
+    let active: Vec<str> = ["20261111110000"]
+    assert synthesis_selection_message(all.view_of(), .Some(names), Map.new(), active.view_of(), .Missing)?
+        == .Some("Sans MP3 exploitable sur le téléphone : 20261111080000, 20261111090000. Déjà en cours : 20261111110000. VTT et MD déjà présents : 20261111100000.")
+    // Something is left to do: what is complete is not told.
+    let none: Vec<str> = []
+    assert synthesis_selection_message(all.view_of(), .Some(["20261111100000", "20261111110000"]), Map.new(), none.view_of(), .Missing)?.is_none()
+}

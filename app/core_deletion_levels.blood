@@ -1,0 +1,125 @@
+/// The phone and box levels of a deletion.
+namespace app
+
+
+priv fn phone_failure(message: str) -> model.Failed { model.Failed { why: .Phone, message: message.clone() } }
+
+priv fn out_of_range() -> model.Failed { model.Failed { why: .Session, message: "hors de portée" } }
+
+/// The transfer lock is already held by the whole deletion.
+priv fn unlocked(
+    _core: app.Core,
+    block: () -> Result<records.DeletionOutcome, model.Failed>,
+) -> Result<records.DeletionOutcome, model.Failed> { block() }
+
+/// `.None` when the folder changed or a name became busy. The caller holds the transfer lock.
+pub fn delete_on_phone(core: app.Core, folder: Option<str>, names: Vec<str>) -> Option<model.PhoneDeletionResult>
+needs { CoreMachine } fails { model.Failed } {
+    let .Some(chosen_folder) = folder else { fail phone_failure(PHONE_FOLDER_LOST) }
+    let recordings: Vec<model.Recording> = [r.clone() for r in current_model(core).recordings
+        if names.contains(r.name) && !r.phone_files.is_empty()]
+    // The phone lock wraps the whole orchestration, the transfer lock being already held.
+    let done = std.sync.Shared.with_mutex(core.phone_lock, { mut _n =>
+        try records.orchestrate_phone_deletion(
+            chosen_folder,
+            names,
+            { block => unlocked(core, block) },
+            { block => unlocked(core, block) },
+            { => try deletion_snapshot(core, chosen_folder) },
+            { p => try records.execute_phone_deletion(p, { name => try model.Folder.delete(p.folder_uri, name) }) },
+            { result => try reread_after_deletion(core, chosen_folder, recordings, result) },
+        )
+    })
+    let outcome = match move done {
+        .Ok(o) => o.clone()
+        .Err(e) => fail e.clone()
+    }
+    match move outcome {
+        .Completed { result, read_error } => {
+            let out = result.clone()
+            if read_error is .Some(error) { out.failures.insert("dossier", error.clone()) }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// Read again under both locks: the chosen_folder, the recordings and the busy names.
+priv fn deletion_snapshot(core: app.Core, folder_uri: str) -> records.DeletionSnapshot
+needs { CoreMachine } fails { model.Failed } {
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    let local = core.repo.get()
+    let folder = local.phone_tree_uri.clone()
+    if folder is .Some(f) && f == folder_uri {
+        let fresh = read_folder(f, core.live.with({ mut v => v.phone.clone() }))
+        core.live.update({ mut v => v.phone = fresh.clone() })
+        if !fresh.ok { fail phone_failure(PHONE_FOLDER_LOST) }
+    }
+    let current = current_model(core)
+    records.DeletionSnapshot {
+        folder
+        recordings: current.recordings.clone()
+        protected_names: protected_now(core, local)
+    }
+}
+
+/// The folder is read again, then the errors of what is gone are removed.
+priv fn reread_after_deletion(
+    core: app.Core,
+    folder_uri: str,
+    recordings: Vec<model.Recording>,
+    result: model.PhoneDeletionResult,
+) needs { CoreMachine } fails { model.Failed } {
+    let folder = core.repo.get().phone_tree_uri
+    if !(folder is .Some(f) && f == folder_uri) { fail phone_failure("Le dossier du téléphone a changé.") }
+    let fresh = read_folder(folder_uri, core.live.with({ mut v => v.phone.clone() })).after_promotion()
+    core.live.update({ mut v => v.phone = fresh.clone() })
+    if !fresh.ok { fail phone_failure("Lecture du dossier après suppression impossible.") }
+    let _ = core.repo.update_durably({ mut s =>
+        for r in recordings {
+            let mp3 = gone(result, r, .Mp3)
+            let vtt = gone(result, r, .Vtt)
+            if !mp3 && !vtt && !gone(result, r, .Md) { continue }
+            state.without_error(mut s, r.name, .Send)
+            if mp3 { state.without_error(mut s, r.name, .Recover) }
+            if vtt || mp3 { state.without_error(mut s, r.name, .Transcribe) }
+        }
+    })?
+}
+
+priv fn gone(result: model.PhoneDeletionResult, r: model.Recording, kind: model.FileKind) -> bool {
+    r.phone_files.get(kind) is .Some(file) && result.deleted.contains(file.file_name)
+}
+
+/// A wrong address or a failed connection is out of reach; the listing given back replaces the list.
+pub fn delete_on_box(core: app.Core, address: Option<str>, names: Vec<str>) -> model.BoxDeletionResult
+needs { CoreMachine } fails { model.Failed } {
+    let .Some(wanted) = address else { fail out_of_range() }
+    if core.repo.problem() is .Some(failure) { fail failure.clone() }
+    if !(core.repo.get().device_address is .Some(now) && now == wanted) { fail out_of_range() }
+    try { app.BoxHost.hold(wanted)? } catch {
+        e => {
+            if e.why == .Cancelled { fail e.clone() }
+            fail out_of_range()
+        }
+    }
+    let done = try box.run_deletion(
+        names.view_of(),
+        { name => try box.delete_record(name) },
+        { => try box.list_records() },
+        { entries => try keep_listing(core, wanted, entries) },
+    )
+    let failure: Option<model.Failed> = if done is .Err(e) { .Some(e.clone()) } else { .None }
+    app.BoxHost.done(failure)
+    let result = match move done {
+        .Ok(r) => r.clone()
+        .Err(e) => fail e.clone()
+    }
+    if result.error.is_some() || !core.gate.is_foreground() { app.BoxHost.disconnect()? }
+    move result
+}
+
+priv fn keep_listing(core: app.Core, address: str, entries: Vec<model.Entry>)
+needs { state.Disk, model.Bell } fails { model.Failed } {
+    let _ = core.repo.update_durably({ mut s => records.store_box_list(mut s, address, entries.view_of()) })?
+}

@@ -1,0 +1,74 @@
+/// Determinate and indeterminate progress, linear and circular.
+namespace screens
+
+/// The labelled 2 dp line: -1 is unknown and animates.
+pub fn progress_line(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, content: str, percent: i32, width: f32) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        label(mut v, k, "label", content, CAPTION, k.t.text_secondary)
+        progress_bar(mut v, k, "bar", percent, width)
+    }
+}
+
+/// The span of the filled part, in points.
+pub fn bar_span(percent: i32, width: f32, t: f32) -> (f32, f32) {
+    if percent == model.UNKNOWN_PERCENT {
+        let head = t * 1.6
+        let from = std.num.clamp<f32>(head - 0.4, 0.0, 1.0)
+        let to = std.num.clamp<f32>(head, 0.0, 1.0)
+        return (from * width, to * width)
+    }
+    (0.0, std.num.clamp<i32>(percent, 0, 100).to_f32() / 100.0 * width)
+}
+
+priv fn progress_bar(mut v: ui.View<screens.Act>, k: screens.Kit, key: str, percent: i32, width: f32) {
+    let track = screens.color(k.t.border)
+    let ink = screens.color(k.t.primary)
+    v.canvas(key, ui.Size { w: width, h: PROGRESS_HEIGHT }, |mut c, time| {
+        let phase = time.cycle_ns(1_800_000_000u64)
+        let (from, to) = bar_span(percent, width, phase)
+        let y = PROGRESS_HEIGHT / 2.0
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), ui.canvas.StrokeStyle { width: PROGRESS_HEIGHT, ink: track })
+        if to > from {
+            c.line(ui.canvas.Pt.new(from, y), ui.canvas.Pt.new(to, y), ui.canvas.StrokeStyle { width: PROGRESS_HEIGHT, ink })
+        }
+    })
+    if percent == model.UNKNOWN_PERCENT { told_busy(mut v) }
+}
+
+/// Names the last bar or circle, whose end is not known, in French.
+fn told_busy(mut v: ui.View<screens.Act>) {
+    v.describe_label("En cours")
+}
+
+/// Tells how far the last circle is, its end being known: a state and a range.
+fn told_progress(mut v: ui.View<screens.Act>, fraction: f32) {
+    v.describe_label("${told_percent(fraction)} pour cent.")
+    v.describe_range(fraction, 0.0, 1.0)
+}
+
+/// A circle of `size` points: -1 turns, else it fills to the percentage.
+pub fn spinner(mut v: ui.View<screens.Act>, key: str, size: f32, ink: u32, percent: i32, stroke: f32 = 0.0) {
+    let pen = screens.color(ink)
+    let width: f32 = if stroke > 0.0 { stroke } else if size >= 32.0 { 4.0 } else { 2.0 }
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, time| {
+        let turn = time.cycle_ns(1_200_000_000u64) * std.f32.TAU
+        let (from, sweep) = if percent == model.UNKNOWN_PERCENT { (turn, std.f32.TAU * 0.75) }
+            else { (-std.f32.TAU / 4.0, std.num.clamp<i32>(percent, 0, 100).to_f32() / 100.0 * std.f32.TAU) }
+        c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), (size - width) / 2.0, from, from + sweep,
+            ui.canvas.StrokeStyle { width, ink: pen, caps: ui.CAP_ROUND })
+    })
+}
+
+/// The bars of the running work, recovery, send then transcription; nothing takes no room.
+pub fn progress_bars(mut v: ui.View<screens.Act>, k: screens.Kit, width: f32, recovery: Option<model.Progress>,
+    send: Option<model.Progress>, transcription: Option<model.Progress>, transcription_label: Option<str>) {
+    if recovery is .None && send is .None && transcription is .None { return }
+    v.col("progress", ui.Box { gap: 10.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0 } }) { mut v =>
+        if recovery is .Some(p) { progress_line(mut v, k, "recovery", p.label(), p.percent, width - 32.0) }
+        if send is .Some(p) { progress_line(mut v, k, "send", p.label(), p.percent, width - 32.0) }
+        if transcription is .Some(p) {
+            let name = if transcription_label is .Some(l) { l } else { p.label() }
+            progress_line(mut v, k, "transcription", name, p.percent, width - 32.0)
+        }
+    }
+}

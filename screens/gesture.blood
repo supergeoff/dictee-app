@@ -1,0 +1,153 @@
+/// Tap, long press and swipe of one control, from its drag events and the clock: a pure rule, with the
+/// motion that follows (press scale, row going back).
+namespace screens
+
+pub const LONG_PRESS_NS: u64 = 500_000_000u64
+/// Past this the finger has moved: on what slides, neither tap nor long press.
+pub const SLOP: f32 = 8.0
+/// How far a row goes before its release acts.
+pub const SWIPE_THRESHOLD: f32 = 56.0
+/// A button shrinks to 98 % in 120 ms; a released row goes back in 300 ms.
+pub const PRESS_NS: u64 = 120_000_000u64
+pub const RETURN_NS: u64 = 300_000_000u64
+pub const PRESSED_SCALE: f32 = 0.98
+
+/// The long press of a control, as a screen reader offers it.
+pub const HOLD: str = "Appui long"
+/// The same on a button that sends.
+pub const HOLD_FORMATS: str = "Choisir les formats"
+
+/// `cubic-bezier(0.2, 0, 0, 1)` from 0 to 1 over `span` from `since`.
+pub fn stack_ease(now: u64, since: u64, span: u64) -> f32 {
+    motion.curve_window(now, since, span, motion.Ease.Bezier { x1: 0.2, y1: 0.0, x2: 0.0, y2: 1.0 })
+}
+
+/// What a swipe sends.
+pub struct Swipe {
+    pub right: screens.Act
+    pub left: screens.Act
+}
+
+/// What a control asks for when touched. It travels in the drag message.
+pub struct Touch {
+    pub key: u64
+    pub tap: screens.Act
+    pub long: Option<screens.Act> = .None
+    pub swipe: Option<screens.Swipe> = .None
+}
+
+pub struct Press {
+    pub touch: screens.Touch
+    pub since_ns: u64
+    pub dx: f32 = 0.0
+    pub moved: bool = false
+    pub fired: bool = false
+}
+
+@derive(Copy)
+pub struct Release {
+    pub key: u64
+    pub dx: f32
+    pub at_ns: u64
+}
+
+pub struct Gesture {
+    pub press: Option<screens.Press> = .None
+    pub released: Option<screens.Release> = .None
+    /// A long press has just come: the finger is to feel it, even when nothing is asked.
+    felt: bool = false
+}
+
+/// Whether the finger is still on the control, widened to 48 dp.
+fn in_reach(e: ui.DragEvent) -> bool {
+    let (x, y) = (std.num.max<f32>(TOUCH - e.rect.w, 0.0) / 2.0, std.num.max<f32>(TOUCH - e.rect.h, 0.0) / 2.0)
+    e.x >= e.rect.x - x && e.x <= e.rect.x + e.rect.w + x && e.y >= e.rect.y - y && e.y <= e.rect.y + e.rect.h + y
+}
+
+/// How far the row follows the finger: the slop is taken off.
+priv fn followed(dx: f32) -> f32 {
+    if dx > SLOP { dx - SLOP } else if dx < -SLOP { dx + SLOP } else { 0.0 }
+}
+
+/// A drag event of a control at time `now`; returns what it asks for.
+pub fn Gesture.drag(mut g: screens.Gesture, move touch: screens.Touch, e: ui.DragEvent, now: u64) -> Option<screens.Act> {
+    if e.kind is .Start {
+        g.released = .None
+        g.press = .Some(screens.Press { touch, since_ns: now })
+        return .None
+    }
+    let .Some(p) = std.mem.replace(mut g.press, .None) else { return .None }
+    // A row gives the finger to its swipe. A button keeps it until it leaves, for its long press as well.
+    let moved = p.moved || (if p.touch.swipe is .Some(_) { std.f32.abs(e.dx) > SLOP || std.f32.abs(e.dy) > SLOP } else { !in_reach(e) })
+    let dx = if p.touch.swipe is .Some(_) { followed(e.dx) } else { 0.0 }
+    if e.kind is .Move {
+        g.press = .Some(screens.Press { dx, moved, ..move p })
+        return .None
+    }
+    g.released = .Some(screens.Release { key: p.touch.key, dx, at_ns: now })
+    if p.fired { return .None }
+    if !moved { return if e.kind is .Cancel { .None } else { .Some(p.touch.tap) } }
+    if e.kind is .Cancel || std.f32.abs(dx) < SWIPE_THRESHOLD { return .None }
+    let .Some(s) = p.touch.swipe else { return .None }
+    .Some(if dx > 0.0 { s.right } else { s.left })
+}
+
+/// The finger is gone: a press left behind by a control that went away ends without asking anything.
+pub fn Gesture.lifted(mut g: screens.Gesture, now: u64) {
+    let .Some(p) = std.mem.replace(mut g.press, .None) else { return }
+    g.released = .Some(screens.Release { key: p.touch.key, dx: p.dx, at_ns: now })
+}
+
+/// The clock: a press held still long enough asks for its long action, once.
+pub fn Gesture.tick(mut g: screens.Gesture, now: u64) -> Option<screens.Act> {
+    let .Some(p) = std.mem.replace(mut g.press, .None) else { return .None }
+    let due = p.touch.long is .Some(_) && !p.fired && !p.moved && now >= p.since_ns + LONG_PRESS_NS
+    let msg = if due { p.touch.long.clone() } else { Option<screens.Act>.None }
+    if due { g.felt = true }
+    g.press = .Some(screens.Press { fired: p.fired || due, ..move p })
+    msg
+}
+
+/// Where the control `key` is drawn: under the finger, then on its way back.
+pub fn Gesture.offset(g: screens.Gesture, key: u64, now: u64) -> f32 {
+    if g.press is .Some(p) && p.touch.key == key { return p.dx }
+    if g.released is .Some(r) && r.key == key && now < r.at_ns + RETURN_NS { return r.dx * (1.0 - stack_ease(now, r.at_ns, RETURN_NS)) }
+    0.0
+}
+
+/// The control being pressed or just released, and its scale.
+pub fn Gesture.scale(g: screens.Gesture, now: u64) -> (u64, f32) {
+    let shrink = 1.0 - PRESSED_SCALE
+    if g.press is .Some(p) { return (p.touch.key, 1.0 - shrink * stack_ease(now, p.since_ns, PRESS_NS)) }
+    if g.released is .Some(r) {
+        return (r.key, PRESSED_SCALE + shrink * stack_ease(now, r.at_ns, PRESS_NS))
+    }
+    (0u64, 1.0)
+}
+
+/// Whether something of a gesture still moves or waits for the clock.
+pub fn Gesture.animating(g: screens.Gesture, now: u64) -> bool {
+    g.press is .Some(_) || (g.released is .Some(r) && now < r.at_ns + RETURN_NS)
+}
+
+/// The key of a control from its name on the page.
+pub fn control_id(key: str, name: str) -> u64 { ui.Id.child(ui.Id.child(ui.Id.none(), key), name).bits }
+
+priv fn touch_swipe(mut v: ui.View<screens.Act>, key: u64, move tap: screens.Act, move long: Option<screens.Act>,
+    move swipe: Option<screens.Swipe>, what: str = HOLD) {
+    // A screen reader activates without dragging, and asks for the long press by its name.
+    if long is .Some(_) {
+        v.on_click(.Held { tap: screens.Touch { key, tap: tap.clone() }, what: what.clone() })
+    } else {
+        v.on_click(tap.clone())
+    }
+    v.on_drag { e =>
+        .Some(screens.Act.Drag {
+            touch: screens.Touch { key, tap: tap.clone(), long: long.clone(), swipe: swipe.clone() }, event: e,
+        })
+    }
+}
+
+priv fn touch(mut v: ui.View<screens.Act>, key: u64, move tap: screens.Act, move long: Option<screens.Act>, what: str = HOLD) {
+    touch_swipe(mut v, key, tap, long, .None, what)
+}
